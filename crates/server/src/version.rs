@@ -130,6 +130,9 @@ fn tail(text: &str) -> String {
     chars[chars.len().saturating_sub(2000)..].iter().collect()
 }
 
+/// The longest a `hubness update` run from the web may take (a stalled one is stopped).
+const UPDATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 async fn update() -> ApiResult<(StatusCode, Json<Value>)> {
     let Some(exe) = UPDATER.get().cloned() else {
         return Err(HttpError::bad_request("This hub can't update itself: it doesn't run from an installed hubness binary"));
@@ -143,13 +146,21 @@ async fn update() -> ApiResult<(StatusCode, Json<Value>)> {
     }
     tokio::spawn(async move {
         // the hub's own binary, not an agent: it needs the hub settings (HUBNESS_RELEASE_URL, …)
-        let out = tokio::process::Command::new(&exe)
+        let run = tokio::process::Command::new(&exe)
             .args(["update", "--yes"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await;
+            .kill_on_drop(true)
+            .output();
+        // whatever happens to the download, the Update button is free again in the end
+        let Ok(out) = tokio::time::timeout(UPDATE_LIMIT, run).await else {
+            set_state(
+                HubUpdateStage::Failed,
+                Some(format!("the update took longer than {} minutes and was stopped", UPDATE_LIMIT.as_secs() / 60)),
+            );
+            return;
+        };
         // on success under systemd the service restarts and this process is gone by now
         match out {
             Ok(o) if o.status.success() => set_state(HubUpdateStage::Installed, Some(tail(&String::from_utf8_lossy(&o.stdout)))),

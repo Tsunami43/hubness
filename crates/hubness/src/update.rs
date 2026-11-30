@@ -138,14 +138,19 @@ fn latest_version(base: &str, timeout: Duration) -> anyhow::Result<String> {
 
 // ---------- downloads ----------
 
-/// The body of a URL (`file://` reads a local file); `timeout` bounds the whole request.
+/// The body of a URL (`file://` reads a local file); `timeout` bounds the whole request, and
+/// 30 s without a byte ends any of them.
 fn fetch(url: &str, timeout: Option<Duration>) -> anyhow::Result<Vec<u8>> {
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read(path).with_context(|| format!("can't read {path}"));
     }
     let url = url.to_string();
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
-        let mut client = reqwest::Client::builder().user_agent(format!("hubness/{VERSION}")).connect_timeout(Duration::from_secs(10));
+        // a download that stalls halfway fails instead of hanging (the web's Update stays busy until it ends)
+        let mut client = reqwest::Client::builder()
+            .user_agent(format!("hubness/{VERSION}"))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30));
         if let Some(t) = timeout {
             client = client.timeout(t);
         }

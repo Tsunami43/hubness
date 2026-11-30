@@ -19,7 +19,9 @@ export const MAX_AUDIO = 25 * 1024 * 1024;
 const KEY = 'settings.voice';
 const MODELS_BASE = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main';
 const WHISPER_REPO = 'https://github.com/ggml-org/whisper.cpp';
-const WHISPER_ARCHIVE = 'https://github.com/ggml-org/whisper.cpp/archive/refs/heads/master.tar.gz';
+/** A released whisper.cpp, not a moving branch: the same source on every build (bump on purpose). */
+const WHISPER_VERSION = 'v1.9.5';
+const WHISPER_ARCHIVE = `https://github.com/ggml-org/whisper.cpp/archive/refs/tags/${WHISPER_VERSION}.tar.gz`;
 /** The portable cmake the hub downloads when the host has none (Kitware's release archives). */
 const CMAKE_VERSION = '3.31.6';
 const PROVIDERS: VoiceProvider[] = ['off', 'local'];

@@ -33,7 +33,8 @@ pub const MAX_AUDIO: usize = 25 * 1024 * 1024;
 const KEY: &str = "settings.voice";
 const MODELS_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 const WHISPER_REPO: &str = "https://github.com/ggml-org/whisper.cpp";
-const WHISPER_ARCHIVE: &str = "https://github.com/ggml-org/whisper.cpp/archive/refs/heads/master.tar.gz";
+/// A released whisper.cpp, not a moving branch: the same source on every build (bump on purpose).
+const WHISPER_ARCHIVE: &str = "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz";
 /// The portable cmake the hub downloads when the host has none (Kitware's release archives).
 const CMAKE_VERSION: &str = "3.31.6";
 const DEFAULT_MODEL: &str = "large-v3-turbo-q5_0";
@@ -431,7 +432,7 @@ mod tests {
     #[test]
     fn build_script_needs_no_cmake_or_git() {
         let s = build_script("/d/whisper", "/d/whisper/bin/whisper-cli", 4);
-        assert!(s.contains("cmake-3.31.6-$A.tar.gz") && s.contains("archive/refs/heads/master.tar.gz"));
+        assert!(s.contains("cmake-3.31.6-$A.tar.gz") && s.contains("archive/refs/tags/v1.9.5.tar.gz"));
         assert!(!s.contains("git clone"));
         if let Ok(out) = std::env::var("HUBNESS_PRINT_BUILD_SCRIPT") {
             std::fs::write(out, &s).unwrap();
