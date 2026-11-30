@@ -9,6 +9,7 @@ mod service;
 mod update;
 mod webapp;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 #[cfg(feature = "server")]
@@ -127,11 +128,25 @@ fn main() -> anyhow::Result<()> {
         Command::User(cmd) => user(cmd),
         #[cfg(feature = "server")]
         Command::GitCredentialHelper { action } => git_credential_helper(&action),
-        Command::Tui(args) => args.run(),
+        Command::Tui(args) => tui(args),
         Command::Webapp(args) => webapp::run(args),
         Command::Update(args) => update::run(args),
         #[cfg(not(feature = "server"))]
         Command::Other(args) => client_only(&args),
+    }
+}
+
+/// The TUI; when it quits to match the hub's version, install that release and open the
+/// TUI again from the new binary on the same hub.
+fn tui(args: hubness_tui::cli::Args) -> anyhow::Result<()> {
+    match args.run(update::can_follow_hub())? {
+        hubness_tui::Outcome::Quit => Ok(()),
+        hubness_tui::Outcome::FollowHub { version, url } => {
+            let exe = update::follow_hub(&version)?;
+            use std::os::unix::process::CommandExt;
+            Err(std::process::Command::new(&exe).args(["tui", "--url", &url]).exec())
+                .with_context(|| format!("can't start {} again", exe.display()))
+        }
     }
 }
 
@@ -153,17 +168,11 @@ fn serve() -> anyhow::Result<()> {
     // the web's "Update" button runs `hubness update` from this binary; a cargo build
     // (target/debug, target/release) is a checkout and isn't replaced
     if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize())
-        && !is_cargo_build(&exe)
+        && !update::is_cargo_build(&exe)
     {
         hubness_server::version::set_updater(exe);
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(hubness_server::serve(config))
-}
-
-/// `…/target/debug/hubness`, `…/target/release/hubness`, `…/target/<triple>/release/hubness`.
-#[cfg(feature = "server")]
-fn is_cargo_build(exe: &std::path::Path) -> bool {
-    exe.ancestors().skip(1).take(3).any(|d| d.file_name().is_some_and(|n| n == "target"))
 }
 
 #[cfg(feature = "server")]

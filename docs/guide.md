@@ -66,6 +66,13 @@ Enter alone is this machine). It signs in if the hub has its account and remembe
 the next start opens it directly. `Space H` switches between saved hubs or adds one;
 `hubness tui --url <address>` opens another one from the command line.
 
+The TUI follows the hub's version, never the other way round: screens whose API changed
+between two versions may fail. On a hub that runs another hubness version the client build
+offers to install that version (newer or older, signed like `hubness update`) and reopens on
+the same hub; `n` keeps its own version until the hub changes again. The full build also runs
+this machine's hub, so it only says how: `hubness server restart` when its own hub still runs
+the binary from before an update, otherwise `hubness update --version X` or the client build.
+
 **Remote use.** The hub listens on `127.0.0.1` by default. The simplest way in keeps it
 there and forwards the port over SSH:
 

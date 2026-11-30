@@ -123,7 +123,9 @@ both servers, backed by a contract test.
   default feature `server` is the full build (feature `embed-web` compiles the web app in),
   `--no-default-features` the client build (tui, webapp, update; no server code — keep
   `cargo tree -p hubness --no-default-features` free of `hubness-server`). TUI flags live in
-  `hubness_tui::cli::Args`; saved hubs in `tui/src/hubs.rs`.
+  `hubness_tui::cli::Args`; saved hubs in `tui/src/hubs.rs`. The TUI follows the hub's version:
+  on another one the client build offers to switch to it (`hubness_tui::Outcome::FollowHub` →
+  `update::follow_hub`, then the TUI starts again); the server is never changed for a TUI.
 - `install.sh` (repo root) — POSIX `curl … | sh` installer of the GitHub Release archives
   (`--tui-only` for the client build, `--from-source`, `--version`, `--uninstall`;
   `HUBNESS_RELEASE_URL` points it at another release folder for tests).

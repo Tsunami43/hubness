@@ -5,8 +5,12 @@
 //!
 //! ```json
 //! { "last": "https://hub.example.com",
-//!   "hubs": [ { "url": "https://hub.example.com", "username": "alice", "token": "…" } ] }
+//!   "hubs": [ { "url": "https://hub.example.com", "username": "alice", "token": "…",
+//!               "keepVersion": "0.4.9" } ] }
 //! ```
+//!
+//! `keepVersion`: the hub's version for which the user chose to keep this TUI's own one (not
+//! asked again until the hub runs another version).
 //!
 //! The first versions kept `"hubs": { "<url>": { "token", "user" } }`; it is read and
 //! rewritten in the new shape on the next save.
@@ -23,6 +27,8 @@ pub struct Hub {
     pub url: String,
     pub username: Option<String>,
     pub token: Option<String>,
+    /// The hub's version this TUI was kept on without matching it (see the module docs).
+    pub keep_version: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,12 +64,20 @@ impl Store {
         let hubs = match &v["hubs"] {
             Value::Array(list) => list
                 .iter()
-                .filter_map(|h| Some(Hub { url: key(h["url"].as_str()?), username: str_of(&h["username"]), token: str_of(&h["token"]) }))
+                .filter_map(|h| {
+                    Some(Hub {
+                        url: key(h["url"].as_str()?),
+                        username: str_of(&h["username"]),
+                        token: str_of(&h["token"]),
+                        keep_version: str_of(&h["keepVersion"]),
+                    })
+                })
                 .collect(),
             // the first format: { "<url>": { "token", "user" } }
-            Value::Object(map) => {
-                map.iter().map(|(url, h)| Hub { url: key(url), username: str_of(&h["user"]), token: str_of(&h["token"]) }).collect()
-            }
+            Value::Object(map) => map
+                .iter()
+                .map(|(url, h)| Hub { url: key(url), username: str_of(&h["user"]), token: str_of(&h["token"]), ..Default::default() })
+                .collect(),
             _ => vec![],
         };
         Self { last: str_of(&v["last"]).map(|u| key(&u)), hubs }
@@ -81,7 +95,17 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
-        let hubs: Vec<Value> = self.hubs.iter().map(|h| json!({ "url": h.url, "username": h.username, "token": h.token })).collect();
+        let hubs: Vec<Value> = self
+            .hubs
+            .iter()
+            .map(|h| {
+                let mut v = json!({ "url": h.url, "username": h.username, "token": h.token });
+                if let Some(keep) = &h.keep_version {
+                    v["keepVersion"] = json!(keep);
+                }
+                v
+            })
+            .collect();
         let v = json!({ "last": self.last, "hubs": hubs });
         let tmp = path.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
@@ -135,6 +159,13 @@ impl Store {
 /// The stored session of a hub: (token, username).
 pub fn stored(url: &str) -> (Option<String>, Option<String>) {
     Store::load().get(url).map(|h| (h.token.clone(), h.username.clone())).unwrap_or_default()
+}
+
+/// Keep this TUI's version on a hub that runs `version` (don't offer to match it again).
+pub fn keep_version(url: &str, version: &str) {
+    let mut s = Store::load();
+    s.entry(url).keep_version = Some(version.to_string());
+    s.save();
 }
 
 /// Remember the session of a hub and open it next time.
@@ -252,12 +283,15 @@ mod tests {
         s.set_session("http://a:1", None, None);
         s.touch("https://c.example");
         s.set_session("https://c.example", Some("t2"), Some("bob"));
+        s.entry("https://c.example").keep_version = Some("0.4.9".into());
         s.save_to(&path).unwrap();
         let back = Store::load_from(&path);
         assert_eq!(back.get("http://a:1").unwrap().token, None);
         assert_eq!(back.get("http://a:1").unwrap().username.as_deref(), Some("alice"), "signing out keeps the name");
         assert_eq!(back.last.as_deref(), Some("https://c.example"));
         assert_eq!(back.hubs.len(), 3);
+        assert_eq!(back.get("https://c.example").unwrap().keep_version.as_deref(), Some("0.4.9"));
+        assert_eq!(back.get("http://a:1").unwrap().keep_version, None);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 
         let mut back = back;

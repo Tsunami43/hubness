@@ -114,19 +114,54 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    let name = archive_name(&wanted, TARGET, FLAVOR);
-    let url = format!("{base}/download/v{wanted}/{name}");
-    println!("downloading {name}");
-    let sums = signed_sums(&format!("{base}/download/v{wanted}"), &wanted, &release_keys())?;
-    let archive = fetch(&url, None).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
-    verify(&archive, &sums, &name)?;
-    let binary = extract(&archive)?;
-    install(&exe, &binary, &wanted)?;
+    install_release(&base, &wanted, &exe)?;
     save_cache(&wanted);
     println!("updated hubness {VERSION} → {wanted} ({FLAVOR}): {}", exe.display());
     println!("  changes: {link}");
     restart_service(&exe);
     Ok(())
+}
+
+/// Download the signed release `wanted` of this target and flavor and put it in place of `exe`.
+fn install_release(base: &str, wanted: &str, exe: &Path) -> anyhow::Result<()> {
+    let name = archive_name(wanted, TARGET, FLAVOR);
+    let url = format!("{base}/download/v{wanted}/{name}");
+    println!("downloading {name}");
+    let sums = signed_sums(&format!("{base}/download/v{wanted}"), wanted, &release_keys())?;
+    let archive = fetch(&url, None).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
+    verify(&archive, &sums, &name)?;
+    let binary = extract(&archive)?;
+    install(exe, &binary, wanted)
+}
+
+/// Whether the TUI may switch this binary to a hub's version: only the client build, which
+/// runs no hub of its own (the full build would change this machine's hub along with it),
+/// and not a cargo build (a checkout's `target/…` or `cargo install`).
+pub fn can_follow_hub() -> bool {
+    FLAVOR == "client"
+        && std::env::current_exe()
+            .ok()
+            .map(|e| e.canonicalize().unwrap_or(e))
+            .is_some_and(|e| !is_cargo_build(&e) && cargo_bin(&e).is_none())
+}
+
+/// The TUI asked (and the user agreed) to match the hub it is connected to: install the
+/// hub's version, newer or older than this one. Returns the binary to start again.
+pub fn follow_hub(version: &str) -> anyhow::Result<PathBuf> {
+    let wanted = version.trim().trim_start_matches('v');
+    Version::parse(wanted).with_context(|| format!("the hub reports no release version: {wanted}"))?;
+    let exe = std::env::current_exe().context("can't find the running hubness binary")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if compare(wanted, VERSION) != Ordering::Equal {
+        install_release(&releases_url(), wanted, &exe)?;
+        println!("switched hubness {VERSION} → {wanted} ({FLAVOR}) to match the hub: {}", exe.display());
+    }
+    Ok(exe)
+}
+
+/// `…/target/debug/hubness`, `…/target/release/hubness`, `…/target/<triple>/release/hubness`.
+pub fn is_cargo_build(exe: &Path) -> bool {
+    exe.ancestors().skip(1).take(3).any(|d| d.file_name().is_some_and(|n| n == "target"))
 }
 
 fn releases_url() -> String {
