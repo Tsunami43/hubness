@@ -6,6 +6,9 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 use hubness_client::Method;
+use hubness_core::{
+    ExtensionScope, SkillAgentInfo, SkillContent, SkillCreateInput, SkillImportInput, SkillImportPreview, SkillRow, SkillsResponse,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -16,7 +19,7 @@ use serde_json::{Value, json};
 use super::harness_ext::tilde;
 use super::kit::{MultiPick, Nav, TextView, click_items, click_select, clicked_row, s};
 use super::session::enc;
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Screen, decode};
 use crate::ui::theme::icon;
 use crate::ui::{Theme, block};
 
@@ -33,7 +36,7 @@ struct NewSkill {
 
 #[derive(Default)]
 pub struct SkillsTab {
-    data: Value,
+    data: Option<SkillsResponse>,
     error: Option<String>,
     nav: Nav,
     /// The column under the cursor: 0 — the skill itself, 1… — the agents.
@@ -43,7 +46,7 @@ pub struct SkillsTab {
     /// The last POST that answered 409 (sent again with `replace: true` when confirmed).
     retry: Option<(String, Value)>,
     /// The import being set up: its preview, then the skills and agents chosen.
-    preview: Value,
+    preview: Option<SkillImportPreview>,
     pick_skills: MultiPick,
     pick_agents: MultiPick,
     /// SKILL.md open over the matrix.
@@ -66,15 +69,15 @@ impl SkillsTab {
         ctx.get("skills", format!("/harness/skills{}", self.query()));
     }
 
-    fn skills(&self) -> Vec<Value> {
-        self.data["skills"].as_array().cloned().unwrap_or_default()
+    fn skills(&self) -> &[SkillRow] {
+        self.data.as_ref().map_or(&[], |d| &d.skills)
     }
 
-    fn agents(&self) -> Vec<Value> {
-        self.data["agents"].as_array().cloned().unwrap_or_default()
+    fn agents(&self) -> &[SkillAgentInfo] {
+        self.data.as_ref().map_or(&[], |d| &d.agents)
     }
 
-    fn selected(&self) -> Option<Value> {
+    fn selected(&self) -> Option<SkillRow> {
         self.nav.selected().and_then(|i| self.skills().get(i).cloned())
     }
 
@@ -88,9 +91,9 @@ impl SkillsTab {
         self.agents()
             .iter()
             .map(|a| {
-                let (kind, label) = (s(&a["kind"], ""), s(&a["label"], ""));
-                if a["supported"] == true {
-                    (kind.to_string(), format!("{label}  {}", tilde(s(&a["dir"], ""))))
+                let (kind, label) = (a.kind.as_str(), a.label.as_str());
+                if a.supported {
+                    (kind.to_string(), format!("{label}  {}", tilde(a.dir.as_deref().unwrap_or_default())))
                 } else {
                     (format!("!{kind}"), format!("{label} — the hub doesn't know its skills folder"))
                 }
@@ -100,11 +103,11 @@ impl SkillsTab {
 
     fn view(&mut self, ctx: &mut Ctx) {
         let Some(skill) = self.selected() else { return };
-        let name = s(&skill["name"], "").to_string();
-        let agent = (self.col > 0).then(|| self.agents().get(self.col - 1).map(|a| s(&a["kind"], "").to_string())).flatten();
+        let name = skill.name.clone();
+        let agent = (self.col > 0).then(|| self.agents().get(self.col - 1).map(|a| a.kind.clone())).flatten();
         let mut path = format!("/harness/skills/{}", enc(&name));
         let mut q = vec![];
-        if let Some(a) = agent.filter(|a| skill["agents"][a.as_str()].is_string()) {
+        if let Some(a) = agent.filter(|a| skill.agents.get(a).is_some_and(Option::is_some)) {
             q.push(format!("agent={}", enc(&a)));
         }
         if let Some((id, _)) = &self.project {
@@ -123,23 +126,16 @@ impl SkillsTab {
             return self.view(ctx);
         }
         let (Some(skill), Some(agent)) = (self.selected(), self.agents().get(self.col - 1).cloned()) else { return };
-        let (name, kind) = (s(&skill["name"], ""), s(&agent["kind"], ""));
-        let label = s(&agent["label"], kind);
-        match skill["agents"][kind].as_str() {
-            Some(scope @ ("project" | "plugin")) => {
-                let from = skill["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e["agent"] == kind && e["scope"] == scope)
-                    .map(|e| tilde(s(&e["path"], "")))
-                    .unwrap_or_default();
+        let (name, kind, label) = (skill.name.as_str(), agent.kind.as_str(), agent.label.as_str());
+        match skill.agents.get(kind).copied().flatten() {
+            Some(scope @ (ExtensionScope::Project | ExtensionScope::Plugin)) => {
+                let from = skill.entries.iter().find(|e| e.agent == kind && e.scope == scope).map(|e| tilde(&e.path)).unwrap_or_default();
                 ctx.info(format!(
                     "{name} comes from {} ({from}) — read-only here",
-                    if scope == "plugin" { "a plugin" } else { "the project" }
+                    if scope == ExtensionScope::Plugin { "a plugin" } else { "the project" }
                 ));
             }
-            Some(_) => {
+            Some(ExtensionScope::User) => {
                 ctx.info(format!("moving {name} of {label} to the hub trash…"));
                 ctx.send(
                     "changed",
@@ -149,7 +145,7 @@ impl SkillsTab {
                 );
             }
             None => {
-                if agent["supported"] != true {
+                if !agent.supported {
                     return ctx.error(format!("{label}: the hub doesn't know where this agent keeps skills"));
                 }
                 ctx.info(format!("copying {name} to {label}…"));
@@ -169,25 +165,23 @@ impl SkillsTab {
         ctx.send(key, Method::POST, path, body);
     }
 
-    fn cell(&self, skill: &Value, agent: &Value) -> (String, Style) {
+    fn cell(&self, skill: &SkillRow, agent: &SkillAgentInfo) -> (String, Style) {
         let t = Theme::get();
-        match skill["agents"][s(&agent["kind"], "")].as_str() {
-            Some("project") => (format!("{} project", icon("\u{f07b}", "+")), t.accent_style()),
-            Some("plugin") => (format!("{} plugin", icon("\u{f12e}", "+")), t.accent_style()),
-            Some(_) => (format!("{} on", icon("\u{f205}", "[x]")), Style::default().fg(t.ok)),
-            None if agent["supported"] != true => ("  n/a".into(), t.muted_style()),
+        match skill.agents.get(&agent.kind).copied().flatten() {
+            Some(ExtensionScope::Project) => (format!("{} project", icon("\u{f07b}", "+")), t.accent_style()),
+            Some(ExtensionScope::Plugin) => (format!("{} plugin", icon("\u{f12e}", "+")), t.accent_style()),
+            Some(ExtensionScope::User) => (format!("{} on", icon("\u{f205}", "[x]")), Style::default().fg(t.ok)),
+            None if !agent.supported => ("  n/a".into(), t.muted_style()),
             None => (format!("{} ·", icon("\u{f204}", "[ ]")), t.muted_style()),
         }
     }
 
-    fn details(&self, skill: &Value) -> Vec<Line<'static>> {
+    fn details(&self, skill: &SkillRow) -> Vec<Line<'static>> {
         let t = Theme::get();
-        let mut l = vec![Line::raw(format!(" {}", s(&skill["description"], "(no description)")))];
-        for e in skill["entries"].as_array().into_iter().flatten() {
-            l.push(Line::styled(
-                format!(" {:<12} {:<8} {}", s(&e["agent"], ""), s(&e["scope"], ""), tilde(s(&e["path"], ""))),
-                t.muted_style(),
-            ));
+        let desc = if skill.description.is_empty() { "(no description)" } else { skill.description.as_str() };
+        let mut l = vec![Line::raw(format!(" {desc}"))];
+        for e in &skill.entries {
+            l.push(Line::styled(format!(" {:<12} {:<8} {}", e.agent, e.scope.as_str(), tilde(&e.path)), t.muted_style()));
         }
         l
     }
@@ -236,7 +230,7 @@ impl Screen for SkillsTab {
             "r" => self.load(ctx),
             "x" => {
                 if let Some(skill) = self.selected() {
-                    let name = s(&skill["name"], "").to_string();
+                    let name = skill.name;
                     ctx.confirm(
                         &format!("delete:{name}"),
                         "Remove skill",
@@ -303,22 +297,22 @@ impl Screen for SkillsTab {
 
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
         match key {
-            "skills" => match result {
+            "skills" => match decode::<SkillsResponse>(result) {
                 Ok(v) => {
-                    self.data = v;
+                    self.data = Some(v);
                     self.error = None;
                 }
                 Err(e) => self.error = Some(e.to_string()),
             },
             "changed" => {
-                if let Some(v) = ctx.ok(result) {
-                    self.data = v;
+                if let Some(v) = ctx.parse::<SkillsResponse>(result) {
+                    self.data = Some(v);
                     ctx.info("saved to the agents' skills folders");
                 }
             }
-            "created" | "imported" => match result {
+            "created" | "imported" => match decode::<SkillsResponse>(result) {
                 Ok(v) => {
-                    self.data = v;
+                    self.data = Some(v);
                     self.retry = None;
                     ctx.info(if key == "created" { "skill written" } else { "skills imported" });
                 }
@@ -336,22 +330,11 @@ impl Screen for SkillsTab {
                     ctx.send(&k["replace:".len()..], Method::POST, path, body);
                 }
             }
-            "view" => match result {
+            "view" => match decode::<SkillContent>(result) {
                 Ok(v) => {
-                    let mut text = s(&v["content"], "").to_string();
-                    let files: Vec<String> = v["files"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|f| format!("  {} ({} B)", s(&f["path"], ""), f["size"].as_u64().unwrap_or(0)))
-                        .collect();
-                    text.push_str(&format!(
-                        "\n\n──── {} · {} · {}\n{}",
-                        s(&v["agent"], ""),
-                        s(&v["scope"], ""),
-                        tilde(s(&v["path"], "")),
-                        files.join("\n")
-                    ));
+                    let mut text = v.content;
+                    let files: Vec<String> = v.files.iter().map(|f| format!("  {} ({} B)", f.path, f.size)).collect();
+                    text.push_str(&format!("\n\n──── {} · {} · {}\n{}", v.agent, v.scope.as_str(), tilde(&v.path), files.join("\n")));
                     if let Some(view) = &mut self.viewer {
                         view.set(text);
                     }
@@ -399,8 +382,15 @@ impl Screen for SkillsTab {
                     return;
                 }
                 let d = std::mem::take(&mut self.draft);
-                let body = json!({ "name": d.name, "description": d.description, "body": d.body, "agents": self.pick_agents.chosen });
                 ctx.info(format!("writing {}…", d.name));
+                let input = SkillCreateInput {
+                    name: d.name,
+                    description: d.description,
+                    body: d.body,
+                    agents: self.pick_agents.chosen.clone(),
+                    replace: None,
+                };
+                let body = serde_json::to_value(input).unwrap_or_default();
                 self.post("created", format!("/harness/skills{}", self.query()), body, ctx);
             }
             // ---- import from git ----
@@ -414,19 +404,18 @@ impl Screen for SkillsTab {
                 ctx.send("imp-preview", Method::POST, "/harness/skills/import/preview", json!({ "url": url }));
             }
             "imp-preview" => {
-                let Some(v) = ctx.ok(result) else { return };
-                let items: Vec<(String, String)> = v["skills"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let Some(v) = ctx.parse::<SkillImportPreview>(result) else { return };
+                let items: Vec<(String, String)> = v
+                    .skills
+                    .iter()
                     .map(|sk| {
-                        let desc: String = s(&sk["description"], "").chars().take(70).collect();
-                        (s(&sk["name"], "").to_string(), format!("{} — {desc}", s(&sk["name"], "")))
+                        let desc: String = sk.description.chars().take(70).collect();
+                        (sk.name.clone(), format!("{} — {desc}", sk.name))
                     })
                     .collect();
-                ctx.info(format!("{} skills in {}", items.len(), s(&v["url"], "")));
+                ctx.info(format!("{} skills in {}", items.len(), v.url));
                 self.pick_skills = MultiPick::new("imp-skills", "Skills to import", items, vec![]);
-                self.preview = v;
+                self.preview = Some(v);
                 self.pick_skills.open(ctx, 1);
             }
             "imp-skills" => {
@@ -445,7 +434,14 @@ impl Screen for SkillsTab {
                 if self.pick_agents.answer(&result, ctx) != Some(true) {
                     return;
                 }
-                let body = json!({ "id": self.preview["id"], "skills": self.pick_skills.chosen, "agents": self.pick_agents.chosen });
+                let Some(preview) = &self.preview else { return };
+                let input = SkillImportInput {
+                    id: preview.id.clone(),
+                    skills: self.pick_skills.chosen.clone(),
+                    agents: self.pick_agents.chosen.clone(),
+                    replace: None,
+                };
+                let body = serde_json::to_value(input).unwrap_or_default();
                 ctx.info("importing…");
                 self.post("imported", format!("/harness/skills/import{}", self.query()), body, ctx);
             }
@@ -455,8 +451,8 @@ impl Screen for SkillsTab {
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         let t = Theme::get();
-        let skills = self.skills();
-        let agents = self.agents();
+        let skills = self.skills().to_vec();
+        let agents = self.agents().to_vec();
         let [hint, head, body, detail] =
             Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(4), Constraint::Length(8)]).areas(area);
         let project = self.project.as_ref().map(|(_, n)| format!("   project: {n}")).unwrap_or_default();
@@ -466,7 +462,7 @@ impl Screen for SkillsTab {
             v.draw(f, rest, "Esc closes");
             return;
         }
-        if self.data.is_null() {
+        if self.data.is_none() {
             let msg = self.error.clone().unwrap_or_else(|| "Loading…".into());
             f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }).block(block("Skills", true)), body);
             return;
@@ -477,7 +473,7 @@ impl Screen for SkillsTab {
         ctx.click(Rect { x: head.x + 1, y: head.y, width: NAME_W as u16, height: 1 }, Hit::Click("col:0".into()));
         let mut x = head.x + 1 + NAME_W as u16;
         for (i, a) in agents.iter().enumerate() {
-            let label: String = s(&a["label"], "").chars().take(CELL_W - 1).collect();
+            let label: String = a.label.chars().take(CELL_W - 1).collect();
             let style = if i + 1 == self.col { t.key_style() } else { t.dim_style() };
             spans.push(Span::styled(format!("{label:<w$}", w = CELL_W - 1), style));
             spans.push(Span::raw(" "));
@@ -495,7 +491,7 @@ impl Screen for SkillsTab {
             .iter()
             .enumerate()
             .map(|(r, sk)| {
-                let name: String = s(&sk["name"], "").chars().take(NAME_W - 1).collect();
+                let name: String = sk.name.chars().take(NAME_W - 1).collect();
                 let mut style = t.bold();
                 if selected == Some(r) && self.col == 0 {
                     style = style.add_modifier(Modifier::REVERSED);
@@ -547,7 +543,7 @@ impl Screen for SkillsTab {
 
         let mut lines = selected.and_then(|i| skills.get(i)).map(|sk| self.details(sk)).unwrap_or_default();
         if let Some(a) = self.col.checked_sub(1).and_then(|c| agents.get(c)) {
-            lines.push(Line::styled(format!(" {} skills folder: {}", s(&a["label"], ""), tilde(s(&a["dir"], "—"))), t.muted_style()));
+            lines.push(Line::styled(format!(" {} skills folder: {}", a.label, tilde(a.dir.as_deref().unwrap_or("—"))), t.muted_style()));
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block("details", false)), detail);
     }
