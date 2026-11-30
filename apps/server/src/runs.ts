@@ -327,8 +327,10 @@ export async function previewPortFor(p: Project, port: number): Promise<number> 
     return run.previewPort;
   }
   // a preview port (or the hub) as the app: the proxy would forward to itself, again and again
+  // (a container's ports are its own: the proxy goes to the container's address, no loop)
   if (previewKeyByPort(port)?.startsWith(`${p.id}:`)) return port;
-  if (inPreviewRange(port) || port === config.port) throw new HttpError(400, 'This port is a hub or preview port, not an app');
+  if (runtimeOf(p).environment !== 'docker' && (inPreviewRange(port) || port === config.port))
+    throw new HttpError(400, 'This port is a hub or preview port, not an app');
   const pp = await ensurePreview(`${p.id}:port:${port}`, previewTarget(p, port));
   if (!pp) throw new HttpError(503, 'No free preview ports (HUBNESS_PREVIEW_PORTS)');
   return pp;
