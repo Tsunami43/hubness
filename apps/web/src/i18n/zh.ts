@@ -268,6 +268,8 @@ export const zh: Record<MessageKey, string> = {
   'ap.customAnswer': '自定义回答',
   'ap.skip': '跳过',
   'ap.answer': '回答',
+  'ap.hub': '智能体请求修改中枢',
+  'ap.allowSession': '本会话内允许',
 
   // projects
   'projects.title': '项目',
@@ -867,6 +869,11 @@ export const zh: Record<MessageKey, string> = {
   'secrets.keyFile': '加密密钥：在 hubness 数据文件夹中生成（secret.key）。设置 HUBNESS_SECRET_KEY 可自行管理；请将密钥备份与数据库分开保存。',
   'languages.other': '其他',
   'ev.stopped': '已停止',
+  'ev.hubAllowed': '已允许：{what}',
+  'ev.hubRemembered': '本会话内已允许：{what}',
+  'ev.hubDenied': '已拒绝：{what}',
+  'ev.hubDeniedReason': '已拒绝：{what} — {reason}',
+  'ev.hubExpired': '未回答：{what}',
   'ws.resize': '拖动以调整大小',
   'ws.settings': '设置',
   'run.logsHint': '启动命令后，其输出将显示在这里。',

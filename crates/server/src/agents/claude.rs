@@ -80,10 +80,11 @@ fn build_args(turn: &Turn, mcp_file: Option<&str>) -> Vec<String> {
     }
     if let Some(file) = mcp_file {
         args.extend(["--mcp-config".into(), file.to_string()]);
-        // hub tools are safe (they only show a pane), so don't ask for permission
+        // the pane tools only show something; a hub_* change asks in the hub's own card — no prompt of the agent's
         args.push("--allowedTools".into());
         for m in &turn.mcp_servers {
             args.extend([format!("mcp__{}__open_pane", m.name), format!("mcp__{}__close_pane", m.name)]);
+            args.extend(crate::hub_tools::tool_names(&m.name));
         }
     }
     if let Some(id) = &s.agent_session_id {

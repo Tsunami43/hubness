@@ -268,6 +268,8 @@ export const tr: Record<MessageKey, string> = {
   'ap.customAnswer': 'Kendi yanıtınız',
   'ap.skip': 'Atla',
   'ap.answer': 'Yanıtla',
+  'ap.hub': 'Ajan hub’ı değiştirmek istiyor',
+  'ap.allowSession': 'Bu oturumda izin ver',
 
   // projects
   'projects.title': 'Projeler',
@@ -867,6 +869,11 @@ export const tr: Record<MessageKey, string> = {
   'secrets.keyFile': 'Şifreleme anahtarı: hubness veri klasöründe oluşturuldu (secret.key). Kendiniz yönetmek için HUBNESS_SECRET_KEY ayarlayın; anahtarın yedeklerini veritabanından ayrı tutun.',
   'languages.other': 'Diğer',
   'ev.stopped': 'Durduruldu',
+  'ev.hubAllowed': 'İzin verildi: {what}',
+  'ev.hubRemembered': 'Bu oturum için izin verildi: {what}',
+  'ev.hubDenied': 'Reddedildi: {what}',
+  'ev.hubDeniedReason': 'Reddedildi: {what} — {reason}',
+  'ev.hubExpired': 'Yanıtlanmadı: {what}',
   'ws.resize': 'Boyutlandırmak için sürükleyin',
   'ws.settings': 'Ayarlar',
   'run.logsHint': 'Çıktısını burada görmek için bir komut başlatın.',

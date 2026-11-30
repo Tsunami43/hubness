@@ -685,6 +685,58 @@ pub struct SshBinding {
     pub note: String,
 }
 
+// ---------- the hub MCP's hub_* tools ----------
+
+/// What an agent asks to change in the hub, as the approval card shows it (the approval
+/// event's `hub`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubActionInfo {
+    /// The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind for the session.
+    pub action: String,
+    /// One line: what happens.
+    pub title: String,
+    /// The details, one per line (values of secrets are never among them).
+    pub lines: Vec<String>,
+    /// Allowed without a question: the same kind was allowed "for this session" before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<bool>,
+}
+
+/// `POST /sessions/:id/hub`: a hub MCP tool call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HubToolCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// The answer to a hub tool call: its text, or a change waiting for the person (poll
+/// `GET /sessions/:id/hub/:requestId`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HubToolResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    /// The change waits for an answer in the feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+}
+
+impl HubToolResult {
+    pub fn text(t: impl Into<String>) -> Self {
+        Self { text: Some(t.into()), ..Default::default() }
+    }
+    pub fn error(t: impl Into<String>) -> Self {
+        Self { text: Some(t.into()), is_error: Some(true), pending: None }
+    }
+    pub fn pending(id: impl Into<String>) -> Self {
+        Self { pending: Some(id.into()), ..Default::default() }
+    }
+}
+
 /// `POST /api/ssh/:id/test`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

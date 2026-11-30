@@ -268,6 +268,8 @@ export const pt: Record<MessageKey, string> = {
   'ap.customAnswer': 'Sua própria resposta',
   'ap.skip': 'Pular',
   'ap.answer': 'Responder',
+  'ap.hub': 'O agente pede para alterar o hub',
+  'ap.allowSession': 'Permitir nesta sessão',
 
   // projects
   'projects.title': 'Projetos',
@@ -867,6 +869,11 @@ export const pt: Record<MessageKey, string> = {
   'secrets.keyFile': 'Chave de criptografia: gerada na pasta de dados do hubness (secret.key). Defina HUBNESS_SECRET_KEY para gerenciá-la você mesmo; guarde backups da chave separados do banco de dados.',
   'languages.other': 'Outras',
   'ev.stopped': 'Interrompido',
+  'ev.hubAllowed': 'Permitido: {what}',
+  'ev.hubRemembered': 'Permitido nesta sessão: {what}',
+  'ev.hubDenied': 'Recusado: {what}',
+  'ev.hubDeniedReason': 'Recusado: {what} — {reason}',
+  'ev.hubExpired': 'Sem resposta: {what}',
   'ws.resize': 'Arraste para redimensionar',
   'ws.settings': 'Configurações',
   'run.logsHint': 'Inicie um comando para ver a saída dele aqui.',

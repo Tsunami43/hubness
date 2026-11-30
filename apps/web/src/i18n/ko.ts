@@ -268,6 +268,8 @@ export const ko: Record<MessageKey, string> = {
   'ap.customAnswer': '직접 답변',
   'ap.skip': '건너뛰기',
   'ap.answer': '답변',
+  'ap.hub': '에이전트가 허브 변경을 요청합니다',
+  'ap.allowSession': '이 세션 동안 허용',
 
   // projects
   'projects.title': '프로젝트',
@@ -867,6 +869,11 @@ export const ko: Record<MessageKey, string> = {
   'secrets.keyFile': '암호화 키: hubness 데이터 폴더에 생성됨 (secret.key). 직접 관리하려면 HUBNESS_SECRET_KEY를 설정하세요. 키 백업은 데이터베이스와 따로 보관하세요.',
   'languages.other': '기타',
   'ev.stopped': '중지됨',
+  'ev.hubAllowed': '허용됨: {what}',
+  'ev.hubRemembered': '이 세션에서 허용됨: {what}',
+  'ev.hubDenied': '거부됨: {what}',
+  'ev.hubDeniedReason': '거부됨: {what} — {reason}',
+  'ev.hubExpired': '응답 없음: {what}',
   'ws.resize': '끌어서 크기 조정',
   'ws.settings': '설정',
   'run.logsHint': '명령을 시작하면 여기에 출력이 표시됩니다.',

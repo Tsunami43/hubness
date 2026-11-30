@@ -34,6 +34,13 @@ All notable changes to this project are documented here. The format follows
 - The TUI shows the hub's version in System → Overview, says when a newer release is out,
   and updates the hub with `U` where it can replace itself (`c` checks again).
 
+- Agents can read and change the hub through the hub MCP (`hub_*` tools): `hub_context`
+  tells what a project or group has — its SSH servers and what they are, git logins, the
+  names of its secrets, run commands — and the agent can attach, create and test SSH
+  connections, change a project or group and add run commands. Every change waits for a
+  card in the chat, in any permission mode; "Allow for this session" lets that kind of
+  change through until the hub restarts. No tool reveals a secret or a private key.
+
 ### Changed
 
 - The git logins API: `/api/git-credentials/:host` became `/api/git-logins` and

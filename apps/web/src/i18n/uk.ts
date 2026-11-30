@@ -268,6 +268,8 @@ export const uk: Record<MessageKey, string> = {
   'ap.customAnswer': 'Своя відповідь',
   'ap.skip': 'Пропустити',
   'ap.answer': 'Відповісти',
+  'ap.hub': 'Агент просить змінити хаб',
+  'ap.allowSession': 'Дозволяти в цій сесії',
 
   // projects
   'projects.title': 'Проєкти',
@@ -867,6 +869,11 @@ export const uk: Record<MessageKey, string> = {
   'secrets.keyFile': 'Ключ шифрування: згенеровано в папці даних hubness (secret.key). Задайте HUBNESS_SECRET_KEY, щоб керувати ним самостійно; зберігайте резервні копії ключа окремо від бази даних.',
   'languages.other': 'Інші',
   'ev.stopped': 'Зупинено',
+  'ev.hubAllowed': 'Дозволено: {what}',
+  'ev.hubRemembered': 'Дозволено для цієї сесії: {what}',
+  'ev.hubDenied': 'Відхилено: {what}',
+  'ev.hubDeniedReason': 'Відхилено: {what} — {reason}',
+  'ev.hubExpired': 'Без відповіді: {what}',
   'ws.resize': 'Перетягніть, щоб змінити розмір',
   'ws.settings': 'Налаштування',
   'run.logsHint': 'Запустіть команду, щоб побачити тут її вивід.',

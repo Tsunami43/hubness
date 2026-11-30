@@ -16,6 +16,7 @@ import { readFileSafe, safeJoin } from '../fsops.ts';
 import * as git from '../git.ts';
 import { attachmentPath, MAX_ATTACHMENT, removeSessionAttachments, resolveAttachments, saveAttachment } from '../attachments.ts';
 import { isActive, respondApproval, retire, sendMessage, sessionCwd, stopSession } from '../runtime.ts';
+import { callHubTool, forgetHubSession, HUB_TOOLS, pollHub, respondHub } from '../hub-tools.ts';
 import { browserAction, closeSessionBrowser } from '../browser.ts';
 import { previewPortFor } from '../runs.ts';
 import { AgentConfigSchema, parseBody, pumpSSE, shortText, validateAgent } from './http.ts';
@@ -48,7 +49,9 @@ const Approval = z.object({
   decision: z.enum(['allow', 'deny'], { error: 'decision: allow | deny' }),
   reason: z.string().max(10_000).optional(),
   answers: z.record(z.string(), z.string()).optional(),
+  remember: z.boolean().optional(),
 });
+const HubCall = z.object({ tool: z.string().max(200), args: z.record(z.string(), z.unknown()).optional() });
 const Convert = z.object({ name: shortText().default('') });
 const PaneBody = z.object({
   pane: z
@@ -185,6 +188,7 @@ sessionRoutes.patch('/sessions/:id', async (c) => {
 
 sessionRoutes.delete('/sessions/:id', (c) => {
   deleteSessionNow(c.req.param('id'), withFolder(c.req.query('folder')));
+  forgetHubSession(c.req.param('id'));
   return c.json({ ok: true });
 });
 
@@ -232,7 +236,9 @@ sessionRoutes.post('/sessions/:id/stop', (c) => c.json({ ok: stopSession(c.req.p
 
 sessionRoutes.post('/sessions/:id/approvals/:requestId', async (c) => {
   const b = await parseBody(c, Approval);
-  const ok = respondApproval(c.req.param('id'), c.req.param('requestId'), b);
+  const rid = c.req.param('requestId');
+  // a change to the hub the agent asked for through the hub MCP: the hub itself waits for it
+  const ok = rid.startsWith('hub:') ? await respondHub(c.req.param('id'), rid, b) : respondApproval(c.req.param('id'), rid, b);
   if (!ok) throw new HttpError(404, 'The request is no longer pending');
   return c.json({ ok: true });
 });
@@ -267,6 +273,18 @@ sessionRoutes.post('/sessions/:id/convert', async (c) => {
 });
 
 // ---------- pane next to the chat (MCP open_pane) ----------
+
+// ---------- the hub MCP's hub_* tools (hub-tools.ts) ----------
+
+sessionRoutes.get('/sessions/:id/hub/tools', (c) => {
+  sessionOr404(c.req.param('id'));
+  return c.json(HUB_TOOLS);
+});
+sessionRoutes.post('/sessions/:id/hub', async (c) => {
+  const b = await parseBody(c, HubCall);
+  return c.json(await callHubTool(c.req.param('id'), b.tool, b.args ?? {}));
+});
+sessionRoutes.get('/sessions/:id/hub/:requestId', (c) => c.json(pollHub(c.req.param('id'), c.req.param('requestId'))));
 
 sessionRoutes.post('/sessions/:id/pane', async (c) => {
   const id = sessionOr404(c.req.param('id')).id;

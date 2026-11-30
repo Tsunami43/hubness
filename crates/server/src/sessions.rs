@@ -48,6 +48,9 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/diff", get(pane_diff))
         .route("/sessions/{id}/pane", post(set_pane))
         .route("/sessions/{id}/browser", post(browser_route))
+        .route("/sessions/{id}/hub", post(hub_call))
+        .route("/sessions/{id}/hub/tools", get(hub_tools_list))
+        .route("/sessions/{id}/hub/{request_id}", get(hub_poll))
         .route("/sessions/{id}/stream", get(session_stream))
         .route("/stream", get(global_stream))
 }
@@ -264,6 +267,7 @@ fn delete_now(s: &AppState, db: &Connection, id: &str, folder: bool) -> ApiResul
     let cur = repo::get(db, id)?;
     // quietly, even mid-turn: a "Stopped" notice would be written for a session that is gone
     s.runtime.retire(id);
+    crate::hub_tools::forget(id);
     close_browser_page(id);
     // where the files are, read before the session and its events are gone
     let mut cwd = None;
@@ -384,10 +388,41 @@ async fn approval(
     {
         return Err(HttpError::bad_request("answers: values must be strings"));
     }
-    if !s.runtime.respond(&id, &request_id, b) {
+    // a change to the hub the agent asked for through the hub MCP: the hub itself waits for it
+    let ok = if request_id.starts_with("hub:") {
+        crate::hub_tools::respond(&s, &id, &request_id, &b).await
+    } else {
+        s.runtime.respond(&id, &request_id, b)
+    };
+    if !ok {
         return Err(HttpError::not_found("The request is no longer pending"));
     }
     Ok(axum::Json(json!({ "ok": true })))
+}
+
+// ---------- the hub MCP's hub_* tools (hub_tools.rs) ----------
+
+async fn hub_tools_list(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<axum::Json<Value>> {
+    session_or_404(&*s.db()?, &id)?;
+    Ok(axum::Json(crate::hub_tools::tools()))
+}
+
+async fn hub_call(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    JsonBody(b): JsonBody<hubness_core::HubToolCall>,
+) -> ApiResult<axum::Json<hubness_core::HubToolResult>> {
+    if b.tool.encode_utf16().count() > 200 {
+        return Err(HttpError::bad_request("tool: at most 200 characters"));
+    }
+    Ok(axum::Json(crate::hub_tools::call(&s, &id, &b.tool, &b.args.unwrap_or_default()).await?))
+}
+
+async fn hub_poll(
+    State(s): State<AppState>,
+    Path((id, request_id)): Path<(String, String)>,
+) -> ApiResult<axum::Json<hubness_core::HubToolResult>> {
+    Ok(axum::Json(crate::hub_tools::poll(&s, &id, &request_id)?))
 }
 
 // ---------- pane next to the chat (MCP open_pane) ----------

@@ -2,7 +2,10 @@
  * hubness MCP server (stdio, line-delimited JSON-RPC 2.0). The agent gets:
  * - open_pane / close_pane: show a site preview, a file, or a diff next to the chat;
  * - preview_*: its own headless browser (on the hub) to open the app it builds, look at
- *   screenshots, click, type, run JavaScript and read the console — to check its work.
+ *   screenshots, click, type, run JavaScript and read the console — to check its work;
+ * - hub_*: read and change the hub itself (projects, SSH connections, settings — hub-tools.ts).
+ *   Their list and their work are the hub's: this process forwards the calls, and waits for
+ *   the person's answer to a change by polling.
  * The hub server attaches this script to every agent session itself. The Rust `hubness mcp`
  * has the same tools (crates/server/src/mcp.rs).
  *
@@ -119,6 +122,36 @@ async function browser(args: Json, action: string) {
   if (r.screenshot) content.push({ type: 'image', data: r.screenshot, mimeType: 'image/png' });
   return { content, isError: false };
 }
+const POLL_MS = 1000;
+
+/** The hub's own tools (hub-tools.ts); none when the hub can't be asked (the others still work). */
+async function hubTools(): Promise<Json[]> {
+  if (!SESSION_ID) return [];
+  try {
+    const res = await fetch(`${HUB_URL}/api/sessions/${SESSION_ID}/hub/tools`);
+    const list = res.ok ? await res.json() : null;
+    return Array.isArray(list) ? (list as Json[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A hub_* call: forwarded; a change waits for the person's answer in the feed. */
+async function hubCall(tool: string, args: Json) {
+  if (!SESSION_ID) return text('hubness session is not set', true);
+  const post = await fetch(`${HUB_URL}/api/sessions/${SESSION_ID}/hub`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tool, args }) });
+  let r = (await post.json().catch(() => ({}))) as Json;
+  if (!post.ok) return text(r.error ?? `hub responded ${post.status}`, true);
+  while (r.pending) {
+    await new Promise((ok) => setTimeout(ok, POLL_MS));
+    const res = await fetch(`${HUB_URL}/api/sessions/${SESSION_ID}/hub/${encodeURIComponent(r.pending)}`);
+    const next = (await res.json().catch(() => ({}))) as Json;
+    if (!res.ok) return text(next.error ?? `hub responded ${res.status}`, true);
+    r = next;
+  }
+  return text(String(r.text ?? ''), Boolean(r.isError));
+}
+
 const send = (msg: Json) => process.stdout.write(JSON.stringify(msg) + '\n');
 const reply = (id: unknown, result: Json) => send({ jsonrpc: '2.0', id, result });
 const text = (t: string, isError = false) => ({ content: [{ type: 'text', text: t }], isError });
@@ -153,7 +186,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       case 'ping':
         return reply(m.id, {});
       case 'tools/list':
-        return reply(m.id, { tools: TOOLS });
+        return reply(m.id, { tools: [...TOOLS, ...(await hubTools())] });
       case 'tools/call': {
         const { name, arguments: args = {} } = m.params ?? {};
         if (name === 'open_pane') {
@@ -166,6 +199,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           return reply(m.id, text('Panel closed'));
         }
         if (typeof name === 'string' && name.startsWith('preview_')) return reply(m.id, await browser(args, name.slice('preview_'.length)));
+        if (typeof name === 'string' && name.startsWith('hub_')) return reply(m.id, await hubCall(name, args));
         return reply(m.id, text(`Unknown tool ${name}`, true));
       }
       default:

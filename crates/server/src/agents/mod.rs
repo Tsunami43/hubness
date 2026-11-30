@@ -128,6 +128,9 @@ pub struct ApprovalDecision {
     pub decision: Decision,
     pub reason: Option<String>,
     pub answers: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A hub change: allow this kind of change without asking for the rest of the session.
+    #[serde(default)]
+    pub remember: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

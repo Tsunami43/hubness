@@ -90,6 +90,11 @@ impl Runtime {
         true
     }
 
+    /// The session's running turn (also one that lingers after its answer), unless retired.
+    fn turn(&self, session_id: &str) -> Option<Arc<Turn>> {
+        self.active.lock().expect("runtime lock").get(session_id).map(|a| a.turn.clone()).filter(|t| !t.retired.load(Ordering::SeqCst))
+    }
+
     pub fn respond(&self, session_id: &str, request_id: &str, d: ApprovalDecision) -> bool {
         self.handle(session_id).is_some_and(|h| h.respond(request_id, d))
     }
@@ -278,6 +283,69 @@ impl Turn {
             db.query_row("SELECT data FROM events WHERE session_id = ? ORDER BY seq DESC LIMIT 1", [&sid], |r| r.get(0)).ok();
         last.and_then(|d| serde_json::from_str::<Value>(&d).ok()).is_some_and(|e| e["kind"] == "notice" && e["level"] == "error")
     }
+}
+
+// ---------- events the hub itself adds to a session (hub changes asked for) ----------
+
+/// Put an event into a session (the TS `sessionFeed`): through the running turn's feed (its
+/// sequence numbers), else straight to the store and the stream. Never call it with the
+/// database lock held.
+pub fn feed_put(state: &AppState, session_id: &str, uid: &str, body: Value) {
+    if let Some(t) = state.runtime.turn(session_id) {
+        return t.put(uid, body, true);
+    }
+    let Ok(db) = state.db() else { return };
+    let prev: Option<Value> = stored_event(&db, session_id, uid);
+    let seq = match prev.as_ref().and_then(|p| p["seq"].as_i64()) {
+        Some(s) => s,
+        None => repo::next_seq(&db, session_id).unwrap_or(0),
+    };
+    let ts = prev.as_ref().and_then(|p| p["ts"].as_str().map(String::from)).unwrap_or_else(db::now);
+    let mut ev = Map::new();
+    if let Value::Object(b) = body {
+        ev.extend(b);
+    }
+    ev.insert("uid".into(), json!(uid));
+    ev.insert("seq".into(), json!(seq));
+    ev.insert("ts".into(), json!(ts));
+    let ev = Value::Object(ev);
+    let _ = repo::put_event(&db, session_id, &ev);
+    drop(db);
+    state.bus.emit_session(session_id, SessionStreamMsg::Event { event: ev });
+}
+
+/// Update fields of a session's event (see `feed_put`).
+pub fn feed_patch(state: &AppState, session_id: &str, uid: &str, patch: Value) {
+    if let Some(t) = state.runtime.turn(session_id) {
+        return t.patch(uid, patch, true);
+    }
+    let prev = match state.db() {
+        Ok(db) => stored_event(&db, session_id, uid),
+        Err(_) => return,
+    };
+    let Some(Value::Object(mut prev)) = prev else { return };
+    for k in ["uid", "seq", "ts"] {
+        prev.shift_remove(k);
+    }
+    if let Value::Object(p) = patch {
+        for (k, v) in p {
+            prev.insert(k, v);
+        }
+    }
+    feed_put(state, session_id, uid, Value::Object(prev));
+}
+
+/// The running turn's status (waiting for the person, running again); nothing without a turn.
+pub fn feed_set_status(state: &AppState, session_id: &str, status: SessionStatus) {
+    if let Some(t) = state.runtime.turn(session_id) {
+        t.set_status(status);
+    }
+}
+
+fn stored_event(db: &Connection, session_id: &str, uid: &str) -> Option<Value> {
+    db.query_row("SELECT data FROM events WHERE session_id = ? AND uid = ?", [session_id, uid], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|d| serde_json::from_str(&d).ok())
 }
 
 fn announce(state: &AppState, s: &Session) {

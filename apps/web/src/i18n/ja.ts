@@ -268,6 +268,8 @@ export const ja: Record<MessageKey, string> = {
   'ap.customAnswer': '自分で回答',
   'ap.skip': 'スキップ',
   'ap.answer': '回答',
+  'ap.hub': 'エージェントがハブの変更を求めています',
+  'ap.allowSession': 'このセッション中は許可',
 
   // projects
   'projects.title': 'プロジェクト',
@@ -867,6 +869,11 @@ export const ja: Record<MessageKey, string> = {
   'secrets.keyFile': '暗号化キー: hubness のデータフォルダーに生成されています（secret.key）。自分で管理するには HUBNESS_SECRET_KEY を設定してください。キーのバックアップはデータベースとは別に保管してください。',
   'languages.other': 'その他',
   'ev.stopped': '停止しました',
+  'ev.hubAllowed': '許可: {what}',
+  'ev.hubRemembered': 'このセッションで許可済み: {what}',
+  'ev.hubDenied': '拒否: {what}',
+  'ev.hubDeniedReason': '拒否: {what} — {reason}',
+  'ev.hubExpired': '未回答: {what}',
   'ws.resize': 'ドラッグしてサイズを変更',
   'ws.settings': '設定',
   'run.logsHint': 'コマンドを開始すると、ここに出力が表示されます。',
