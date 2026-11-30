@@ -5,7 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod agents;
 mod system;
+pub use agents::*;
 pub use system::*;
 pub mod version;
 
