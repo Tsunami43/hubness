@@ -6,8 +6,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-
-use serde_json::{Map, Value, json};
+use hubness_core::{
+    AccountMode, AgentModelsResponse, ExtensionScope, HarnessActionId as Id, HarnessAuth, HarnessInfo, HarnessProtocol, LimitWindow,
+    ModelOption, ModelStyle, PluginInfo,
+};
+use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::agents::{Agent, AgentStatus, Started, StatePaths};
@@ -46,13 +49,16 @@ pub(super) fn claude_signed_in() -> bool {
 pub(super) const MODELS_KEY: &str = "claude.models";
 pub(super) const MODELS_TTL: Duration = Duration::from_secs(6 * 3600);
 
-pub(super) fn fallback_models() -> Vec<Value> {
-    vec![json!({ "id": "opus", "label": "Opus" }), json!({ "id": "sonnet", "label": "Sonnet" }), json!({ "id": "haiku", "label": "Haiku" })]
+pub(super) fn fallback_models() -> Vec<ModelOption> {
+    [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+        .into_iter()
+        .map(|(id, label)| ModelOption { id: id.into(), label: label.into(), description: None, resolved: None })
+        .collect()
 }
 
 /// Models as the CLI lists them (the /model picker): the `initialize` control request of
 /// stream-json mode returns `models`. No prompt is sent, so no tokens are spent.
-pub(super) async fn read_claude_models() -> Option<Vec<Value>> {
+pub(super) async fn read_claude_models() -> Option<Vec<ModelOption>> {
     let mut child = tokio::process::Command::new(claude_bin())
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         .current_dir(std::env::temp_dir())
@@ -81,22 +87,15 @@ pub(super) async fn read_claude_models() -> Option<Vec<Value>> {
             return Some(
                 models
                     .iter()
-                    .filter(|m| m["value"].is_string())
-                    .map(|m| {
+                    .filter_map(|m| {
+                        let id = m["value"].as_str()?.to_string();
                         let s = |k: &str| m[k].as_str().filter(|v| !v.is_empty()).map(String::from);
-                        let mut o = Map::new();
-                        o.insert("id".into(), m["value"].clone());
-                        o.insert(
-                            "label".into(),
-                            json!(s("displayName").unwrap_or_else(|| m["value"].as_str().unwrap_or_default().to_string())),
-                        );
-                        if let Some(d) = s("description") {
-                            o.insert("description".into(), json!(d));
-                        }
-                        if let Some(r) = s("resolvedModel") {
-                            o.insert("resolved".into(), json!(r));
-                        }
-                        Value::Object(o)
+                        Some(ModelOption {
+                            label: s("displayName").unwrap_or_else(|| id.clone()),
+                            id,
+                            description: s("description"),
+                            resolved: s("resolvedModel"),
+                        })
                     })
                     .collect(),
             );
@@ -110,13 +109,13 @@ pub(super) async fn read_claude_models() -> Option<Vec<Value>> {
 }
 
 /// Models offered by the installed Claude Code (cached 6 hours; refresh re-reads).
-pub(super) async fn claude_model_list(s: &AppState, refresh: bool) -> Vec<Value> {
-    let saved = s.db().ok().and_then(|db| kv_with_time(&db, MODELS_KEY));
+pub(super) async fn claude_model_list(s: &AppState, refresh: bool) -> Vec<ModelOption> {
+    let saved = s.db().ok().and_then(|db| kv_with_time::<Vec<ModelOption>>(&db, MODELS_KEY));
     if !refresh
         && let Some((v, at)) = &saved
         && fresh(at, MODELS_TTL)
     {
-        return v.as_array().cloned().unwrap_or_default();
+        return v.clone();
     }
     match read_claude_models().await.filter(|l| !l.is_empty()) {
         Some(list) => {
@@ -125,11 +124,12 @@ pub(super) async fn claude_model_list(s: &AppState, refresh: bool) -> Vec<Value>
             }
             list
         }
-        None => saved.and_then(|(v, _)| v.as_array().cloned()).unwrap_or_else(fallback_models),
+        None => saved.map(|(v, _)| v).unwrap_or_else(fallback_models),
     }
 }
 
-pub(super) fn kv_with_time(db: &rusqlite::Connection, key: &str) -> Option<(Value, String)> {
+/// A kv value with the time it was written (`None` when missing or not of type `T`).
+pub(super) fn kv_with_time<T: serde::de::DeserializeOwned>(db: &rusqlite::Connection, key: &str) -> Option<(T, String)> {
     db.query_row("SELECT value, updated_at FROM kv WHERE key = ?", [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .ok()
         .and_then(|(v, t)| serde_json::from_str(&v).ok().map(|v| (v, t)))
@@ -148,7 +148,7 @@ pub(super) fn human_tier(tier: Option<&str>) -> Option<String> {
     Some(tier.strip_prefix("default_").unwrap_or(tier).replace('_', " "))
 }
 
-pub(super) async fn claude_auth() -> Option<Value> {
+pub(super) async fn claude_auth() -> Option<HarnessAuth> {
     let out = run_cli(&claude_bin(), &["auth", "status"], Duration::from_secs(20), &[]).await?;
     let st: Value = serde_json::from_str(&out).unwrap_or_else(|_| json!({}));
     let oa = read_json(&claude_json()).map(|j| j["oauthAccount"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -160,36 +160,56 @@ pub(super) async fn claude_auth() -> Option<Value> {
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         })
     });
-    Some(json!({
-        "loggedIn": st["loggedIn"].as_bool().unwrap_or(false),
-        "method": st["authMethod"].as_str().filter(|m| !m.is_empty() && *m != "none"),
-        "plan": plan,
-        "planDetail": s(&oa["planDisplayName"]),
-        "email": s(&st["email"]).or_else(|| s(&oa["emailAddress"])),
-        "org": s(&st["orgName"]).or_else(|| s(&oa["organizationName"])),
-        "expiresAt": s(&st["loginExpiresAt"]),
-        "extraUsage": oa["hasExtraUsageEnabled"].as_bool(),
-    }))
+    // Claude Code reports every detail: unknown ones are null, never left out
+    Some(HarnessAuth {
+        logged_in: st["loggedIn"].as_bool().unwrap_or(false),
+        method: st["authMethod"].as_str().filter(|m| !m.is_empty() && *m != "none").map(String::from),
+        plan: Some(plan),
+        plan_detail: Some(s(&oa["planDisplayName"])),
+        email: Some(s(&st["email"]).or_else(|| s(&oa["emailAddress"]))),
+        org: Some(s(&st["orgName"]).or_else(|| s(&oa["organizationName"]))),
+        expires_at: Some(s(&st["loginExpiresAt"])),
+        extra_usage: Some(oa["hasExtraUsageEnabled"].as_bool()),
+    })
+}
+
+/// A reset time as the CLI wrote it (a string; anything else but null as its JSON text).
+fn resets_at(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
 }
 
 /// Limits from the CLI's own cache (.claude.json → cachedUsageUtilization), what /usage shows.
-pub(super) fn cli_cached_limits(claude_json: Option<&Value>) -> Option<(Vec<Value>, String)> {
+pub(super) fn cli_cached_limits(claude_json: Option<&Value>) -> Option<(Vec<LimitWindow>, String)> {
     let c = &claude_json?["cachedUsageUtilization"];
     let u = c.get("utilization").filter(|u| u.is_object())?;
-    let mut limits: Vec<Value> = u["limits"]
+    let mut limits: Vec<LimitWindow> = u["limits"]
         .as_array()
         .map(|ls| {
             ls.iter()
                 .filter(|l| l["percent"].is_number() && l["kind"].is_string())
                 .map(|l| {
                     let sc = &l["scope"];
-                    let scope = sc["model"]["display_name"].as_str().or(sc["surface"]["display_name"].as_str()).or(sc["surface"].as_str()).map(String::from);
+                    let scope = sc["model"]["display_name"]
+                        .as_str()
+                        .or(sc["surface"]["display_name"].as_str())
+                        .or(sc["surface"].as_str())
+                        .map(String::from);
                     let kind = l["kind"].as_str().unwrap_or_default();
                     let id = match &scope {
                         Some(s) => format!("{kind}:{s}"),
                         None => kind.to_string(),
                     };
-                    json!({ "id": id, "group": l.get("group").cloned().unwrap_or(Value::Null), "scope": scope, "utilization": l["percent"].as_f64().unwrap_or(0.0).round() as i64, "resetsAt": l.get("resets_at").cloned().unwrap_or(Value::Null) })
+                    LimitWindow {
+                        id,
+                        group: Some(l["group"].as_str().map(String::from)),
+                        scope: Some(scope),
+                        utilization: l["percent"].as_f64().unwrap_or(0.0).round(),
+                        resets_at: resets_at(l.get("resets_at")),
+                    }
                 })
                 .collect()
         })
@@ -198,7 +218,13 @@ pub(super) fn cli_cached_limits(claude_json: Option<&Value>) -> Option<(Vec<Valu
         limits = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
             .iter()
             .filter(|id| u[**id]["utilization"].is_number())
-            .map(|id| json!({ "id": id, "utilization": u[*id]["utilization"].as_f64().unwrap_or(0.0).round() as i64, "resetsAt": u[*id].get("resets_at").cloned().unwrap_or(Value::Null) }))
+            .map(|id| LimitWindow {
+                id: id.to_string(),
+                group: None,
+                scope: None,
+                utilization: u[*id]["utilization"].as_f64().unwrap_or(0.0).round(),
+                resets_at: resets_at(u[*id].get("resets_at")),
+            })
             .collect();
     }
     let at = crate::db::iso(jiff::Timestamp::from_millisecond(c["fetchedAtMs"].as_i64().unwrap_or(0)).ok()?);
@@ -206,37 +232,44 @@ pub(super) fn cli_cached_limits(claude_json: Option<&Value>) -> Option<(Vec<Valu
 }
 
 /// Our rate_limit_event windows → the CLI limit they update.
-pub(super) fn window_matches(ours: &str, l: &Value) -> Option<bool> {
+pub(super) fn window_matches(ours: &str, l: &LimitWindow) -> Option<bool> {
+    let group = l.group.as_ref().and_then(|g| g.as_deref());
+    let scope = l.scope.as_ref().and_then(|s| s.as_deref());
     match ours {
-        "seven_day" => Some(l["id"] == "seven_day" || l["id"] == "weekly_all"),
-        "five_hour" => Some(l["id"] == "five_hour" || (l["group"] == "session" && (l["scope"].is_null() || l["scope"] == ""))),
+        "seven_day" => Some(l.id == "seven_day" || l.id == "weekly_all"),
+        "five_hour" => Some(l.id == "five_hour" || (group == Some("session") && scope.is_none_or(str::is_empty))),
         _ => None,
     }
 }
 
 /// The CLI list (all windows) with fresher numbers from our own turns where they match.
-pub(super) fn merge_limits(cli: Option<(Vec<Value>, String)>, ours: Option<(Value, String)>) -> (Vec<Value>, Option<String>) {
-    let ours_list = ours.as_ref().and_then(|(v, _)| v.as_array().cloned()).unwrap_or_default();
-    let Some((cli_list, cli_at)) = cli else { return (ours_list, ours.map(|(_, t)| t)) };
-    let Some((_, ours_at)) = ours.filter(|(_, t)| *t > cli_at) else { return (cli_list, Some(cli_at)) };
-    let mut limits: Vec<Value> = cli_list
+pub(super) fn merge_limits(
+    cli: Option<(Vec<LimitWindow>, String)>,
+    ours: Option<(Vec<LimitWindow>, String)>,
+) -> (Vec<LimitWindow>, Option<String>) {
+    let Some((cli_list, cli_at)) = cli else {
+        return match ours {
+            Some((l, t)) => (l, Some(t)),
+            None => (vec![], None),
+        };
+    };
+    let Some((ours_list, ours_at)) = ours.filter(|(_, t)| *t > cli_at) else { return (cli_list, Some(cli_at)) };
+    let mut limits: Vec<LimitWindow> = cli_list
         .iter()
-        .map(|l| match ours_list.iter().find(|o| window_matches(o["id"].as_str().unwrap_or_default(), l) == Some(true)) {
-            Some(w) => {
-                let mut m = l.clone();
-                m["utilization"] = w["utilization"].clone();
-                if !w["resetsAt"].is_null() {
-                    m["resetsAt"] = w["resetsAt"].clone();
+        .map(|l| {
+            let mut m = l.clone();
+            if let Some(w) = ours_list.iter().find(|o| window_matches(&o.id, l) == Some(true)) {
+                m.utilization = w.utilization;
+                if w.resets_at.is_some() {
+                    m.resets_at = w.resets_at.clone();
                 }
-                m
             }
-            None => l.clone(),
+            m
         })
         .collect();
     // a window we saw that the CLI cache doesn't have yet
     for o in &ours_list {
-        let id = o["id"].as_str().unwrap_or_default();
-        if !cli_list.iter().any(|l| window_matches(id, l).unwrap_or(l["id"] == o["id"])) {
+        if !cli_list.iter().any(|l| window_matches(&o.id, l).unwrap_or(l.id == o.id)) {
             limits.push(o.clone());
         }
     }
@@ -244,8 +277,8 @@ pub(super) fn merge_limits(cli: Option<(Vec<Value>, String)>, ours: Option<(Valu
 }
 
 /// The headline limit goes first: the UI shows the first one in the stats row.
-pub(super) fn main_first(mut limits: Vec<Value>) -> Vec<Value> {
-    if let Some(i) = limits.iter().position(|w| w["id"] == "weekly_all" || w["id"] == "seven_day")
+pub(super) fn main_first(mut limits: Vec<LimitWindow>) -> Vec<LimitWindow> {
+    if let Some(i) = limits.iter().position(|w| w.id == "weekly_all" || w.id == "seven_day")
         && i > 0
     {
         let w = limits.remove(i);
@@ -278,7 +311,7 @@ pub(super) fn claude_update_command(real: Option<&Path>) -> String {
     }
 }
 
-pub(super) async fn claude_harness(s: &AppState, refresh: bool) -> Value {
+pub(super) async fn claude_harness(s: &AppState, refresh: bool) -> HarnessInfo {
     let bin = claude_bin();
     let installed = parse_version(run_cli(&bin, &["--version"], Duration::from_secs(20), &[]).await.as_deref());
     let real = resolve_bin(&bin);
@@ -291,32 +324,41 @@ pub(super) async fn claude_harness(s: &AppState, refresh: bool) -> Value {
     let b = shq(&bin);
     let actions = if installed.is_some() {
         vec![
-            act("update", &update),
-            act("login", &format!("{b} auth login")),
-            act("login-console", &format!("{b} auth login --console")),
-            act("logout", &format!("{b} auth logout")),
+            act(Id::Update, &update),
+            act(Id::Login, &format!("{b} auth login")),
+            act(Id::LoginConsole, &format!("{b} auth login --console")),
+            act(Id::Logout, &format!("{b} auth logout")),
         ]
     } else {
-        vec![act("install", "npm install -g @anthropic-ai/claude-code@latest")]
+        vec![act(Id::Install, "npm install -g @anthropic-ai/claude-code@latest")]
     };
     let auth = if installed.is_some() { claude_auth().await } else { None };
     let accounts = if installed.is_some() {
-        let a = auth.clone().unwrap_or(Value::Null);
-        vec![
-            json!({ "id": "default", "label": "claude.ai", "detail": a["email"], "loggedIn": a["loggedIn"].as_bool().unwrap_or(false), "active": true }),
-        ]
+        let email = auth.as_ref().and_then(|a| a.email.clone().flatten());
+        vec![single_account("default", "claude.ai", email, auth.as_ref().is_some_and(|a| a.logged_in))]
     } else {
         vec![]
     };
     let ours = s.db().ok().and_then(|db| kv_with_time(&db, "claude.limits"));
     let (limits, as_of) = merge_limits(cli_cached_limits(read_json(&claude_json()).as_ref()), ours);
     let models = if installed.is_some() { claude_model_list(s, refresh).await } else { vec![] };
-    json!({
-        "kind": CLAUDE, "label": "Claude Code", "protocol": "cli", "pinned": false,
-        "version": version, "actions": actions, "accounts": accounts, "auth": auth,
-        "accountMode": "single", "limits": main_first(limits), "limitsAsOf": as_of,
-        "models": models, "defaultModel": claude_default_model(), "defaultModelEdit": "options", "usage": null,
-    })
+    HarnessInfo {
+        kind: CLAUDE.into(),
+        label: "Claude Code".into(),
+        protocol: HarnessProtocol::Cli,
+        pinned: false,
+        version,
+        actions,
+        accounts,
+        auth,
+        account_mode: AccountMode::Single,
+        limits: Some(main_first(limits)),
+        limits_as_of: as_of,
+        models,
+        default_model: claude_default_model(),
+        default_model_edit: Some(ModelStyle::Options),
+        usage: None,
+    }
 }
 
 // ---------- the agent ----------
@@ -369,8 +411,8 @@ impl Agent for ClaudeCode {
         "Claude Code"
     }
 
-    fn model_style(&self) -> &'static str {
-        "options"
+    fn model_style(&self) -> ModelStyle {
+        ModelStyle::Options
     }
 
     fn status(&self) -> BoxFuture<'_, AgentStatus> {
@@ -386,15 +428,15 @@ impl Agent for ClaudeCode {
         })
     }
 
-    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value> {
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, AgentModelsResponse> {
         Box::pin(async move {
             // the list the CLI shows in /model; "default" = no --model, so it isn't offered as a choice
-            let options: Vec<Value> = claude_model_list(s, false).await.into_iter().filter(|m| m["id"] != "default").collect();
-            json!({ "models": options.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), "options": options })
+            let options: Vec<ModelOption> = claude_model_list(s, false).await.into_iter().filter(|m| m.id != "default").collect();
+            AgentModelsResponse { models: options.iter().map(|m| m.id.clone()).collect(), options: Some(options) }
         })
     }
 
-    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, Value> {
+    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, HarnessInfo> {
         Box::pin(claude_harness(s, refresh))
     }
 
@@ -409,10 +451,10 @@ impl Agent for ClaudeCode {
     fn extensions(&self, project: Option<&Path>) -> Layout {
         let base = config_dir();
         let mut l = Layout::standard(&base, ".claude", project, ["skills", "agents", "commands"]);
-        l.rules.push(Rules::new("CLAUDE.md", base.join("CLAUDE.md"), "user"));
+        l.rules.push(Rules::new("CLAUDE.md", base.join("CLAUDE.md"), ExtensionScope::User));
         if let Some(pr) = project {
-            l.rules.push(Rules::new("CLAUDE.md", pr.join("CLAUDE.md"), "project"));
-            l.rules.push(Rules::new("CLAUDE.local.md", pr.join("CLAUDE.local.md"), "project"));
+            l.rules.push(Rules::new("CLAUDE.md", pr.join("CLAUDE.md"), ExtensionScope::Project));
+            l.rules.push(Rules::new("CLAUDE.local.md", pr.join("CLAUDE.local.md"), ExtensionScope::Project));
         }
         // installed plugins (plugins/installed_plugins.json, v1 or v2) and their skills
         let enabled = read_json(&base.join("settings.json")).map(|s| s["enabledPlugins"].clone()).unwrap_or(Value::Null);
@@ -422,10 +464,14 @@ impl Agent for ClaudeCode {
             for (id, v) in installed {
                 let rec = if v.is_array() { v[0].clone() } else { v };
                 let Some(install) = rec["installPath"].as_str() else { continue };
-                l.plugins.push(json!({
-                    "name": id, "version": rec["version"].as_str(), "enabled": enabled[&id] == true, "path": install, "scope": "plugin",
-                }));
-                l.skills.push((PathBuf::from(install).join("skills"), "plugin"));
+                l.plugins.push(PluginInfo {
+                    enabled: enabled[&id] == true,
+                    name: id,
+                    version: rec["version"].as_str().map(String::from),
+                    path: install.to_string(),
+                    scope: ExtensionScope::Plugin,
+                });
+                l.skills.push((PathBuf::from(install).join("skills"), ExtensionScope::Plugin));
             }
         }
         l

@@ -1024,7 +1024,7 @@ impl Screen for Connection {
         } else {
             "not required (no accounts yet: open to the hub's machine only)".into()
         };
-        let agents = ctx.shared.agents["agents"].as_array().map_or(0, |a| a.len());
+        let agents = ctx.shared.agent_list().len();
         let lines = vec![
             Line::styled("Hub", t.accent_style()),
             row("URL", ctx.shared.base_url.clone(), W),

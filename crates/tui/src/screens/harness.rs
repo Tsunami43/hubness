@@ -14,12 +14,17 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
 
+use hubness_core::{
+    AccountMode, AgentsResponse, HarnessAction, HarnessActionId as Id, HarnessInfo, HarnessOneResponse, HarnessProtocol, LimitWindow,
+    ModelOption, ModelStyle, VersionStatus,
+};
+
 use super::harness_ext::{ExtView, SECTIONS};
 use super::harness_mcp::McpTab;
 use super::harness_skills::SkillsTab;
-use super::kit::{bar_with, copy, num, report, row, s, since, until};
+use super::kit::{bar_with, copy, report, row, since, until};
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Screen, decode};
 use crate::ui::term::JobTerm;
 use crate::ui::{Theme, block};
 
@@ -36,19 +41,13 @@ impl HarnessScreen {
     }
 
     /// Build the tabs from the agent list (`GET /api/agents`, in the server's order).
-    fn build(&mut self, agents: &Value, ctx: &mut Ctx) {
-        let list = agents["agents"].as_array().cloned().unwrap_or_default();
-        if list.is_empty() {
+    fn build(&mut self, agents: &AgentsResponse, ctx: &mut Ctx) {
+        if agents.agents.is_empty() {
             return;
         }
         let mut tabs: Vec<Tab> =
             vec![Tab::new("mcp", "MCP", Box::new(McpTab::new())), Tab::new("skills", "Skills", Box::new(SkillsTab::new()))];
-        tabs.extend(list.iter().map(|a| {
-            let kind = s(&a["kind"], "").to_string();
-            let id = kind.clone();
-            let label = s(&a["label"], &kind).to_string();
-            Tab::new(id, label, Box::new(AgentTab::new(&kind)))
-        }));
+        tabs.extend(agents.agents.iter().map(|a| Tab::new(a.kind.clone(), a.label.clone(), Box::new(AgentTab::new(&a.kind)))));
         let mut tabs = Tabs::new(tabs);
         if let Some(i) = self.initial.as_deref().and_then(|k| tabs.tabs.iter().position(|t| t.id == k)) {
             tabs.active = i;
@@ -69,9 +68,10 @@ impl Screen for HarnessScreen {
     fn on_show(&mut self, ctx: &mut Ctx) {
         match &mut self.tabs {
             Some(t) => t.on_show(ctx),
-            None if ctx.shared.agents["agents"].as_array().is_some_and(|a| !a.is_empty()) => {
-                let agents = ctx.shared.agents.clone();
-                self.build(&agents, ctx);
+            None if !ctx.shared.agent_list().is_empty() => {
+                if let Some(agents) = ctx.shared.agents.clone() {
+                    self.build(&agents, ctx);
+                }
             }
             None => ctx.get("agents", "/agents"),
         }
@@ -100,12 +100,12 @@ impl Screen for HarnessScreen {
             None => result,
         };
         if key == "agents"
-            && let Some(v) = ctx.ok(result)
+            && let Some(agents) = ctx.parse::<AgentsResponse>(result)
         {
-            ctx.shared.agents = v.clone();
             if self.tabs.is_none() {
-                self.build(&v, ctx);
+                self.build(&agents, ctx);
             }
+            ctx.shared.agents = Some(agents);
         }
     }
 
@@ -165,8 +165,8 @@ impl Screen for HarnessScreen {
 // ---------- labels ----------
 
 /// «Weekly · all models», «Weekly · Fable», «Session (5 h)», «Daily»… as /usage names them.
-pub fn limit_label(w: &Value) -> String {
-    if let Some(g) = w["group"].as_str() {
+pub fn limit_label(w: &LimitWindow) -> String {
+    if let Some(g) = w.group.as_ref().and_then(|g| g.as_deref()) {
         let base = match g {
             "session" => "Session (5 h)".to_string(),
             "daily" => "Daily".into(),
@@ -174,13 +174,13 @@ pub fn limit_label(w: &Value) -> String {
             "monthly" => "Monthly".into(),
             other => other.to_string(),
         };
-        return match w["scope"].as_str() {
+        return match w.scope.as_ref().and_then(|s| s.as_deref()) {
             Some(scope) => format!("{base} · {scope}"),
             None if g == "weekly" => format!("{base} · all models"),
             None => base,
         };
     }
-    match s(&w["id"], "") {
+    match w.id.as_str() {
         "five_hour" => "5-hour window".into(),
         "seven_day" => "Weekly".into(),
         "seven_day_opus" => "Weekly · Opus".into(),
@@ -201,38 +201,49 @@ fn limit_color(pct: f64) -> Color {
     }
 }
 
+/// A percentage as the web app prints it: whole numbers without decimals.
+fn pct_text(pct: f64) -> String {
+    if pct.fract() == 0.0 { format!("{}", pct as i64) } else { format!("{pct:.1}") }
+}
+
 /// The version badge: text and color.
-fn badge(status: &str) -> (&'static str, Color) {
+fn badge(status: VersionStatus) -> (&'static str, Color) {
     let t = Theme::get();
     match status {
-        "up-to-date" => ("✓ Up to date", t.ok),
-        "update-available" => ("↑ Update", t.warn),
-        "not-installed" => ("✗ Not installed", t.danger),
-        _ => ("? Unknown", t.muted),
+        VersionStatus::UpToDate => ("✓ Up to date", t.ok),
+        VersionStatus::UpdateAvailable => ("↑ Update", t.warn),
+        VersionStatus::NotInstalled => ("✗ Not installed", t.danger),
+        VersionStatus::Unknown => ("? Unknown", t.muted),
     }
 }
 
 /// What an action is called in the UI.
-fn action_label(id: &str) -> &'static str {
+fn action_label(id: Id) -> &'static str {
     match id {
-        "install" => "Install",
-        "update" => "Update",
-        "login" => "Sign in",
-        "login-console" => "Sign in with an API key",
-        "logout" => "Sign out",
-        _ => "Run",
+        Id::Install => "Install",
+        Id::Update => "Update",
+        Id::Login => "Sign in",
+        Id::LoginConsole => "Sign in with an API key",
+        Id::Logout => "Sign out",
     }
 }
 
 /// The key of an action.
-fn action_key(id: &str) -> Option<&'static str> {
+fn action_key(id: Id) -> &'static str {
     match id {
-        "install" => Some("i"),
-        "update" => Some("U"),
-        "login" => Some("L"),
-        "login-console" => Some("K"),
-        "logout" => Some("o"),
-        _ => None,
+        Id::Install => "i",
+        Id::Update => "U",
+        Id::Login => "L",
+        Id::LoginConsole => "K",
+        Id::Logout => "o",
+    }
+}
+
+/// A model of the `options` list is the current default (`default` stands for none set).
+fn is_current(m: &ModelOption, current: Option<&str>) -> bool {
+    match current {
+        Some(c) => m.id == c || m.resolved.as_deref() == Some(c),
+        None => m.id == "default",
     }
 }
 
@@ -250,7 +261,7 @@ pub fn last_link(text: &str) -> Option<String> {
 
 struct Job {
     term: JobTerm,
-    action: String,
+    action: Id,
     /// Typed input not sent yet: one request at a time keeps keystrokes in order.
     pending: String,
     sending: bool,
@@ -276,7 +287,7 @@ impl Job {
 
 pub struct AgentTab {
     kind: String,
-    data: Value,
+    data: Option<HarnessOneResponse>,
     error: Option<String>,
     refreshing: bool,
     scroll: usize,
@@ -295,7 +306,7 @@ impl AgentTab {
     fn new(kind: &str) -> Self {
         Self {
             kind: kind.to_string(),
-            data: Value::Null,
+            data: None,
             error: None,
             refreshing: false,
             scroll: 0,
@@ -308,8 +319,13 @@ impl AgentTab {
         }
     }
 
-    fn info(&self) -> &Value {
-        &self.data["info"]
+    fn info(&self) -> Option<&HarnessInfo> {
+        self.data.as_ref().map(|d| &d.info)
+    }
+
+    /// The agent's name: its label once the harness is read.
+    fn label(&self) -> String {
+        self.info().map_or_else(|| self.kind.clone(), |i| i.label.clone())
     }
 
     fn load(&mut self, ctx: &Ctx, refresh: bool) {
@@ -319,66 +335,70 @@ impl AgentTab {
 
     /// The action `id`; a runnable one first (install may come as a script and a root
     /// package command).
-    fn action(&self, id: &str) -> Option<&Value> {
-        let all = self.info()["actions"].as_array()?;
-        all.iter().find(|a| a["id"] == id && a["runnable"] == true).or_else(|| all.iter().find(|a| a["id"] == id))
+    fn action(&self, id: Id) -> Option<&HarnessAction> {
+        let all = &self.info()?.actions;
+        all.iter().find(|a| a.id == id && a.runnable).or_else(|| all.iter().find(|a| a.id == id))
     }
 
     fn installed(&self) -> bool {
-        self.info()["version"]["status"] != "not-installed"
+        self.info().is_some_and(|i| i.version.status != VersionStatus::NotInstalled)
+    }
+
+    fn providers(&self) -> bool {
+        self.info().is_some_and(|i| i.account_mode == AccountMode::Providers)
     }
 
     /// The actions the card offers now (as the web app shows them).
-    fn offered(&self) -> Vec<&'static str> {
-        let info = self.info();
-        let status = s(&info["version"]["status"], "");
-        let signed_in = info["auth"]["loggedIn"] == true;
-        let providers = info["accountMode"] == "providers";
+    fn offered(&self) -> Vec<Id> {
+        let Some(info) = self.info() else { return vec![] };
+        let signed_in = info.auth.as_ref().is_some_and(|a| a.logged_in);
+        let providers = self.providers();
         let mut out = vec![];
-        if !self.installed() && self.action("install").is_some() {
-            out.push("install");
+        if !self.installed() && self.action(Id::Install).is_some() {
+            out.push(Id::Install);
         }
         if self.installed() {
-            if status == "update-available" && self.action("update").is_some() {
-                out.push("update");
+            if info.version.status == VersionStatus::UpdateAvailable && self.action(Id::Update).is_some() {
+                out.push(Id::Update);
             }
-            if self.action("login").is_some() && (providers || !signed_in) {
-                out.push("login");
+            if self.action(Id::Login).is_some() && (providers || !signed_in) {
+                out.push(Id::Login);
             }
-            if self.action("login-console").is_some() && !signed_in && !providers {
-                out.push("login-console");
+            if self.action(Id::LoginConsole).is_some() && !signed_in && !providers {
+                out.push(Id::LoginConsole);
             }
-            if self.action("logout").is_some() && signed_in && !providers {
-                out.push("logout");
+            if self.action(Id::Logout).is_some() && signed_in && !providers {
+                out.push(Id::Logout);
             }
         }
         out
     }
 
-    fn run(&mut self, id: &str, ctx: &mut Ctx) {
+    fn run(&mut self, id: Id, ctx: &mut Ctx) {
         let Some(a) = self.action(id).cloned() else {
             ctx.error(format!("{}: not available", action_label(id)));
             return;
         };
-        if a["runnable"] != true {
+        if !a.runnable {
             ctx.message(
                 "Needs root",
                 format!(
                     "The hub doesn’t run root commands. Run this in a terminal on the server:\n\n$ {}\n\n(c copies a command)",
-                    s(&a["command"], "")
+                    a.command
                 ),
             );
             return;
         }
         let (cols, rows) = JobTerm::size_for(self.area);
-        ctx.info(format!("{} {}…", action_label(id), s(&self.info()["label"], &self.kind)));
+        ctx.info(format!("{} {}…", action_label(id), self.label()));
+        let id = id.as_str();
         ctx.send(format!("job:{id}"), Method::POST, format!("/harness/{}/actions/{id}", self.kind), json!({ "cols": cols, "rows": rows }));
     }
 
     fn close_job(&mut self, ctx: &mut Ctx) {
         if let Some(job) = self.job.take() {
             // a sign-in nobody finishes would hang forever: closing stops it (installs keep running)
-            if job.term.running && job.action.starts_with("log") {
+            if job.term.running && matches!(job.action, Id::Login | Id::LoginConsole | Id::Logout) {
                 ctx.send("killed", Method::POST, format!("/jobs/{}/kill", job.term.id), Value::Null);
             }
             ctx.close_stream("job");
@@ -387,35 +407,30 @@ impl AgentTab {
     }
 
     fn pick_model(&self, ctx: &mut Ctx) {
-        let info = self.info();
-        let current = info["defaultModel"].as_str();
-        let models = info["models"].as_array().cloned().unwrap_or_default();
+        let Some(info) = self.info() else { return };
+        let current = info.default_model.as_deref();
+        let models = &info.models;
         let mark = |on: bool| if on { "✓ " } else { "  " };
         let mut items: Vec<(String, String)> = vec![];
-        match info["defaultModelEdit"].as_str() {
-            Some("options") => {
-                let is_current = |m: &Value| match current {
-                    Some(c) => m["id"] == c || m["resolved"] == c,
-                    None => m["id"] == "default",
-                };
-                if let Some(c) = current.filter(|_| !models.iter().any(is_current)) {
+        match info.default_model_edit {
+            Some(ModelStyle::Options) => {
+                if let Some(c) = current.filter(|_| !models.iter().any(|m| is_current(m, current))) {
                     items.push((c.to_string(), format!("✓ {c}")));
                 }
-                for m in &models {
-                    let desc = m["description"].as_str().map(|d| format!(" — {d}")).unwrap_or_default();
-                    let resolved = m["resolved"].as_str().map(|r| format!("  ({r})")).unwrap_or_default();
-                    items.push((s(&m["id"], "").to_string(), format!("{}{}{desc}{resolved}", mark(is_current(m)), s(&m["label"], ""))));
+                for m in models {
+                    let desc = m.description.as_deref().map(|d| format!(" — {d}")).unwrap_or_default();
+                    let resolved = m.resolved.as_deref().map(|r| format!("  ({r})")).unwrap_or_default();
+                    items.push((m.id.clone(), format!("{}{}{desc}{resolved}", mark(is_current(m, current)), m.label)));
                 }
             }
-            Some("search") => {
+            Some(ModelStyle::Search) => {
                 items.push(("__clear".into(), format!("{}Agent default (no model set)", mark(current.is_none()))));
                 items.push(("__custom".into(), "  Type a model id…".into()));
-                for m in &models {
-                    let id = s(&m["id"], "");
-                    items.push((id.to_string(), format!("{}{id}", mark(current == Some(id)))));
+                for m in models {
+                    items.push((m.id.clone(), format!("{}{}", mark(current == Some(m.id.as_str())), m.id)));
                 }
             }
-            _ => {
+            None => {
                 ctx.info("this agent's default model can't be set from the hub");
                 return;
             }
@@ -429,25 +444,25 @@ impl AgentTab {
 
     fn lines(&self, ctx: &Ctx) -> Vec<Line<'static>> {
         let t = Theme::get();
-        let info = self.info();
         let mut l: Vec<Line<'static>> = vec![];
-        let v = &info["version"];
-        let (btext, bcolor) = badge(s(&v["status"], ""));
-        let mut head = vec![Span::styled(s(&info["label"], &self.kind).to_string(), t.bold())];
-        if let Some(ver) = v["installed"].as_str() {
+        let (Some(data), Some(info)) = (&self.data, self.info()) else { return l };
+        let v = &info.version;
+        let (btext, bcolor) = badge(v.status);
+        let mut head = vec![Span::styled(info.label.clone(), t.bold())];
+        if let Some(ver) = &v.installed {
             head.push(Span::styled(format!("  v{ver}"), t.muted_style()));
         }
         head.push(Span::styled(format!("   {btext}"), Style::default().fg(bcolor)));
-        if let Some(latest) = v["latest"].as_str() {
+        if let Some(latest) = &v.latest {
             head.push(Span::styled(format!("  (latest {latest})"), t.muted_style()));
         }
         l.push(Line::from(head));
-        let checked = self.data["checkedAt"].as_str().map(|c| format!("   checked {}", since(c))).unwrap_or_default();
-        let src = if self.installed() { format!("Installed via {}", s(&v["source"], "?")) } else { "Not installed".into() };
+        let checked = format!("   checked {}", since(&data.checked_at));
+        let src = if self.installed() { format!("Installed via {}", v.source) } else { "Not installed".into() };
         l.push(Line::styled(format!("{src}{checked}{}", if self.refreshing { "   checking…" } else { "" }), t.muted_style()));
-        let cmd = |a: &Value, key: Option<&str>| -> Line<'static> {
-            let mut spans = vec![Span::styled("  $ ", t.muted_style()), Span::raw(s(&a["command"], "").to_string())];
-            if a["runnable"] != true {
+        let cmd = |a: &HarnessAction, key: Option<&str>| -> Line<'static> {
+            let mut spans = vec![Span::styled("  $ ", t.muted_style()), Span::raw(a.command.clone())];
+            if !a.runnable {
                 spans.push(Span::styled("   [needs root — copy it into a terminal]", Style::default().fg(t.warn)));
             } else if let Some(k) = key {
                 spans.push(Span::styled(format!("   {k} run"), t.accent_style()));
@@ -456,7 +471,7 @@ impl AgentTab {
         };
 
         if !self.installed() {
-            let installs: Vec<&Value> = info["actions"].as_array().into_iter().flatten().filter(|a| a["id"] == "install").collect();
+            let installs: Vec<&HarnessAction> = info.actions.iter().filter(|a| a.id == Id::Install).collect();
             if !installs.is_empty() {
                 l.push(Line::raw(""));
                 l.push(Line::raw("Not installed on this server. Install it here or copy the command into a terminal."));
@@ -466,59 +481,67 @@ impl AgentTab {
             }
             return l;
         }
-        if v["status"] == "update-available"
-            && let Some(a) = self.action("update")
+        if v.status == VersionStatus::UpdateAvailable
+            && let Some(a) = self.action(Id::Update)
         {
             l.push(Line::raw(""));
-            l.push(Line::styled(format!("Update available: {}", s(&v["latest"], "")), Style::default().fg(t.warn)));
+            l.push(Line::styled(format!("Update available: {}", v.latest.as_deref().unwrap_or_default()), Style::default().fg(t.warn)));
             l.push(cmd(a, Some("U")));
         }
-        if info["pinned"] == true {
+        if info.pinned {
             l.push(Line::styled("Adapter version is pinned", t.muted_style()));
         }
 
         // stats
-        let a = &info["auth"];
-        let signed_in = a["loggedIn"] == true;
-        let limits = info["limits"].as_array();
-        let as_of = info["limitsAsOf"].as_str().map(|x| format!("as of {}", since(x)));
+        let auth = info.auth.as_ref();
+        let signed_in = auth.is_some_and(|a| a.logged_in);
+        let as_of = info.limits_as_of.as_deref().map(|x| format!("as of {}", since(x)));
         l.push(Line::raw(""));
         l.push(Line::styled("Overview", t.accent_style()));
         const W: usize = 18;
-        if signed_in && a.get("plan").is_some() {
-            let detail = a["planDetail"].as_str().map(|d| format!("  ({d})")).unwrap_or_default();
-            l.push(row("Plan", format!("{}{detail}", s(&a["plan"], "—")), W));
-        }
-        if !a.is_null() {
-            let value = if signed_in { s(&a["method"], "on").to_string() } else { "No".into() };
-            let until_ =
-                a["expiresAt"].as_str().filter(|_| signed_in).map(|e| format!("  until {}", &e[..e.len().min(10)])).unwrap_or_default();
+        if let Some(a) = auth {
+            // a detail left out is one the agent doesn't report; null — unknown
+            if signed_in && let Some(plan) = &a.plan {
+                let detail = a.plan_detail.clone().flatten().map(|d| format!("  ({d})")).unwrap_or_default();
+                l.push(row("Plan", format!("{}{detail}", plan.as_deref().unwrap_or("—")), W));
+            }
+            let value = if signed_in { a.method.clone().unwrap_or_else(|| "on".into()) } else { "No".into() };
+            let until_ = a
+                .expires_at
+                .clone()
+                .flatten()
+                .filter(|_| signed_in)
+                .map(|e| format!("  until {}", e.chars().take(10).collect::<String>()))
+                .unwrap_or_default();
             l.push(row("Signed in", format!("{value}{until_}"), W));
         }
-        if info["accountMode"] == "providers" {
-            let accounts = info["accounts"].as_array().cloned().unwrap_or_default();
-            let mut provs: Vec<&str> = accounts.iter().filter_map(|x| x["provider"].as_str()).collect();
+        if self.providers() {
+            let mut provs: Vec<&str> = info.accounts.iter().filter_map(|x| x.provider.as_deref()).collect();
             provs.sort();
             provs.dedup();
-            let names: Vec<&str> = accounts.iter().filter_map(|x| x["providerName"].as_str()).collect();
+            let names: Vec<&str> = info.accounts.iter().filter_map(|x| x.provider_name.as_deref()).collect();
             l.push(row("Providers", format!("{}  {}", provs.len(), names.join(", ")), W));
         }
-        let models = info["models"].as_array().cloned().unwrap_or_default();
-        let def = info["defaultModel"].as_str().map(|m| format!("  default: {}", m.rsplit('/').next().unwrap_or(m))).unwrap_or_default();
+        let models = &info.models;
+        let def = info.default_model.as_deref().map(|m| format!("  default: {}", m.rsplit('/').next().unwrap_or(m))).unwrap_or_default();
         let models_value =
             if models.is_empty() { "—  Listed after the first session".to_string() } else { format!("{}{def}", models.len()) };
         l.push(row("Models", models_value, W));
-        if let Some(u) = info["usage"].as_object() {
-            let tokens = u.get("tokens").and_then(|x| x.as_str()).map(|x| format!("{x} tokens")).unwrap_or("—".into());
-            let n = |k: &str| u.get(k).map(num).unwrap_or("—".into());
-            l.push(row("Usage this year", format!("{tokens} · {} sessions · {} prompts", n("sessions"), n("prompts")), W));
+        if let Some(u) = &info.usage {
+            let tokens = u.tokens.as_deref().map(|x| format!("{x} tokens")).unwrap_or("—".into());
+            let n = |x: Option<i64>| x.map_or_else(|| "—".to_string(), |v| v.to_string());
+            l.push(row("Usage this year", format!("{tokens} · {} sessions · {} prompts", n(u.sessions), n(u.prompts)), W));
         }
-        let pinned = if info["pinned"] == true { "  (adapter version is pinned)" } else { "" };
-        l.push(row("Protocol", format!("{}{pinned}", s(&info["protocol"], "").to_uppercase()), W));
+        let pinned = if info.pinned { "  (adapter version is pinned)" } else { "" };
+        let protocol = match info.protocol {
+            HarnessProtocol::Acp => "ACP",
+            HarnessProtocol::Cli => "CLI",
+        };
+        l.push(row("Protocol", format!("{protocol}{pinned}"), W));
 
         // account(s)
-        let accounts = info["accounts"].as_array().cloned().unwrap_or_default();
-        if info["accountMode"] == "providers" {
+        let accounts = &info.accounts;
+        if self.providers() {
             l.push(Line::raw(""));
             l.push(Line::from(vec![
                 Span::styled("Providers", t.accent_style()),
@@ -527,51 +550,51 @@ impl AgentTab {
             if accounts.is_empty() {
                 l.push(Line::styled("  No providers connected yet", t.muted_style()));
             }
-            for acc in &accounts {
-                let many = accounts.iter().filter(|x| x["provider"] == acc["provider"]).count() > 1;
-                let mut spans = vec![Span::raw(format!("  {}", s(&acc["providerName"], s(&acc["label"], ""))))];
-                if many && acc["active"] == true && acc["loggedIn"] == true {
+            for acc in accounts {
+                let many = accounts.iter().filter(|x| x.provider == acc.provider).count() > 1;
+                let mut spans = vec![Span::raw(format!("  {}", acc.provider_name.as_deref().unwrap_or(&acc.label)))];
+                if many && acc.active && acc.logged_in {
                     spans.push(Span::styled("  active", Style::default().fg(t.ok)));
                 }
-                if acc["loggedIn"] != true {
+                if !acc.logged_in {
                     spans.push(Span::styled("  signed out", Style::default().fg(t.warn)));
                 }
-                let detail =
-                    if many { format!("{} · {}", s(&acc["label"], ""), s(&acc["detail"], "")) } else { s(&acc["detail"], "").to_string() };
+                let d = acc.detail.as_deref().unwrap_or_default();
+                let detail = if many { format!("{} · {d}", acc.label) } else { d.to_string() };
                 if !detail.is_empty() {
                     spans.push(Span::styled(format!("  {detail}"), t.muted_style()));
                 }
                 l.push(Line::from(spans));
             }
-        } else if signed_in && a.get("email").is_some() {
+        } else if signed_in && let Some(a) = auth.filter(|a| a.email.is_some()) {
             l.push(Line::raw(""));
             l.push(Line::styled("Account", t.accent_style()));
-            l.push(row("Email", s(&a["email"], "—").to_string(), W));
-            if let Some(org) = a["org"].as_str() {
-                l.push(row("Organization", org.to_string(), W));
+            l.push(row("Email", a.email.clone().flatten().unwrap_or_else(|| "—".into()), W));
+            if let Some(org) = a.org.clone().flatten() {
+                l.push(row("Organization", org, W));
             }
-            if let Some(x) = a["extraUsage"].as_bool() {
+            if let Some(x) = a.extra_usage.flatten() {
                 l.push(row("Extra usage", if x { "on" } else { "off" }, W));
             }
-            if self.action("logout").is_some() {
+            if self.action(Id::Logout).is_some() {
                 l.push(Line::styled("  o sign out", t.accent_style()));
             }
         } else if !accounts.is_empty() {
             l.push(Line::raw(""));
             l.push(Line::styled("Account", t.accent_style()));
-            for acc in &accounts {
-                let mut spans = vec![Span::raw(format!("  {}", s(&acc["label"], "")))];
-                if acc["loggedIn"] != true {
+            for acc in accounts {
+                let mut spans = vec![Span::raw(format!("  {}", acc.label))];
+                if !acc.logged_in {
                     spans.push(Span::styled("  signed out", Style::default().fg(t.warn)));
                 }
-                if let Some(d) = acc["detail"].as_str() {
+                if let Some(d) = &acc.detail {
                     spans.push(Span::styled(format!("  {d}"), t.muted_style()));
                 }
                 l.push(Line::from(spans));
             }
-            if !signed_in && let Some(login) = self.action("login") {
+            if !signed_in && let Some(login) = self.action(Id::Login) {
                 l.push(cmd(login, Some("l")));
-                if self.action("login-console").is_some() {
+                if self.action(Id::LoginConsole).is_some() {
                     l.push(Line::styled("  K sign in with an API key (pay per use) instead", t.accent_style()));
                 }
             }
@@ -581,7 +604,7 @@ impl AgentTab {
         }
 
         // limits
-        if let Some(limits) = limits.filter(|_| signed_in) {
+        if let Some(limits) = info.limits.as_ref().filter(|_| signed_in) {
             l.push(Line::raw(""));
             l.push(Line::from(vec![
                 Span::styled("Usage limits", t.accent_style()),
@@ -592,11 +615,11 @@ impl AgentTab {
             }
             let now = super::kit::now_ms();
             for w in limits {
-                let pct = w["utilization"].as_f64().unwrap_or(0.0);
+                let pct = w.utilization;
                 let mut spans = vec![Span::raw(format!("  {:<28} ", limit_label(w)))];
                 spans.extend(bar_with(pct, 30, limit_color(pct)));
-                spans.push(Span::styled(format!(" {:>3}%", num(&w["utilization"])), t.bold()));
-                if let Some(r) = w["resetsAt"].as_str() {
+                spans.push(Span::styled(format!(" {:>3}%", pct_text(pct)), t.bold()));
+                if let Some(r) = &w.resets_at {
                     spans.push(Span::styled(format!("   resets {}", until(r, now)), t.muted_style()));
                 }
                 l.push(Line::from(spans));
@@ -604,8 +627,8 @@ impl AgentTab {
         }
 
         // default model / models
-        let edit = info["defaultModelEdit"].as_str();
-        if edit.is_some() && (edit == Some("search") || !models.is_empty()) {
+        let edit = info.default_model_edit;
+        if edit.is_some() && (edit == Some(ModelStyle::Search) || !models.is_empty()) {
             l.push(Line::raw(""));
             let hint = if self.kind == "claude-code" {
                 "written to ~/.claude/settings.json, like Enter in /model"
@@ -616,25 +639,21 @@ impl AgentTab {
                 Span::styled("Default model", t.accent_style()),
                 Span::styled(format!("  {hint} — m change"), t.muted_style()),
             ]));
-            let current = info["defaultModel"].as_str();
-            if edit == Some("options") {
-                let is_current = |m: &Value| match current {
-                    Some(c) => m["id"] == c || m["resolved"] == c,
-                    None => m["id"] == "default",
-                };
-                if let Some(c) = current.filter(|_| !models.iter().any(is_current)) {
+            let current = info.default_model.as_deref();
+            if edit == Some(ModelStyle::Options) {
+                if let Some(c) = current.filter(|_| !models.iter().any(|m| is_current(m, current))) {
                     l.push(Line::styled(format!("  ✓ {c}"), t.accent_style()));
                 }
-                for m in &models {
-                    let on = is_current(m);
+                for m in models {
+                    let on = is_current(m, current);
                     let mut spans = vec![Span::styled(
-                        format!("  {} {}", if on { "✓" } else { " " }, s(&m["label"], "")),
+                        format!("  {} {}", if on { "✓" } else { " " }, m.label),
                         if on { t.accent_style() } else { Style::default() },
                     )];
-                    if let Some(d) = m["description"].as_str() {
+                    if let Some(d) = &m.description {
                         spans.push(Span::styled(format!("  {d}"), t.muted_style()));
                     }
-                    if let Some(r) = m["resolved"].as_str() {
+                    if let Some(r) = &m.resolved {
                         spans.push(Span::styled(format!("  ({r})"), t.muted_style()));
                     }
                     l.push(Line::from(spans));
@@ -646,7 +665,7 @@ impl AgentTab {
         } else if !models.is_empty() {
             l.push(Line::raw(""));
             l.push(Line::styled("Available models", t.accent_style()));
-            let names: Vec<String> = models.iter().map(|m| s(&m["label"], s(&m["id"], "")).to_string()).collect();
+            let names: Vec<&str> = models.iter().map(|m| if m.label.is_empty() { m.id.as_str() } else { m.label.as_str() }).collect();
             l.push(Line::raw(format!("  {}", names.join(" · "))));
         }
 
@@ -750,23 +769,19 @@ impl Screen for AgentTab {
         }
         let mut a = vec![Action::new("r", "Refresh (re-check version, update, sign-in)")];
         a.extend(sections);
-        if self.data.is_null() {
-            return a;
-        }
+        let Some(info) = self.info() else { return a };
         for id in self.offered() {
-            if let Some(k) = action_key(id) {
-                let label = if id == "login" && self.info()["accountMode"] == "providers" { "Connect provider" } else { action_label(id) };
-                a.push(Action::new(k, label));
-            }
+            let label = if id == Id::Login && self.providers() { "Connect provider" } else { action_label(id) };
+            a.push(Action::new(action_key(id), label));
         }
-        if self.info()["accountMode"] == "providers" && self.info()["accounts"].as_array().is_some_and(|x| !x.is_empty()) {
+        if self.providers() && !info.accounts.is_empty() {
             a.push(Action::new("p", "Provider account: use / sign out"));
         }
-        let edit = self.info()["defaultModelEdit"].as_str();
-        if edit == Some("search") || (edit == Some("options") && self.info()["models"].as_array().is_some_and(|m| !m.is_empty())) {
+        let edit = info.default_model_edit;
+        if edit == Some(ModelStyle::Search) || (edit == Some(ModelStyle::Options) && !info.models.is_empty()) {
             a.push(Action::new("m", "Default model"));
         }
-        if self.info()["actions"].as_array().is_some_and(|x| !x.is_empty()) {
+        if !info.actions.is_empty() {
             a.push(Action::new("c", "Copy a command"));
         }
         a
@@ -800,16 +815,18 @@ impl Screen for AgentTab {
         }
         match key {
             "r" => self.load(ctx, true),
-            "o" => ctx.confirm("logout", "Sign out", format!("Sign out of {}?", s(&self.info()["label"], &self.kind)), true),
+            "o" => ctx.confirm("logout", "Sign out", format!("Sign out of {}?", self.label()), true),
             "p" => {
-                let accounts = self.info()["accounts"].as_array().cloned().unwrap_or_default();
-                let items = accounts
+                let Some(info) = self.info() else { return };
+                let items = info
+                    .accounts
                     .iter()
                     .map(|a| {
-                        let state = if a["active"] == true { " (active)" } else { "" };
+                        let state = if a.active { " (active)" } else { "" };
+                        let provider = a.provider.as_deref().unwrap_or_default();
                         (
-                            format!("{}\u{1f}{}", s(&a["provider"], ""), s(&a["id"], "")),
-                            format!("{} — {}{state}", s(&a["providerName"], s(&a["provider"], "")), s(&a["label"], "")),
+                            format!("{provider}\u{1f}{}", a.id),
+                            format!("{} — {}{state}", a.provider_name.as_deref().unwrap_or(provider), a.label),
                         )
                     })
                     .collect();
@@ -817,19 +834,19 @@ impl Screen for AgentTab {
             }
             "m" => self.pick_model(ctx),
             "c" => {
-                let items = self.info()["actions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let Some(info) = self.info() else { return };
+                let items = info
+                    .actions
+                    .iter()
                     .map(|a| {
-                        let root = if a["runnable"] == true { "" } else { "  [needs root]" };
-                        (s(&a["command"], "").to_string(), format!("{}: {}{root}", action_label(s(&a["id"], "")), s(&a["command"], "")))
+                        let root = if a.runnable { "" } else { "  [needs root]" };
+                        (a.command.clone(), format!("{}: {}{root}", action_label(a.id), a.command))
                     })
                     .collect();
                 ctx.pick("copy", "Copy a command", items);
             }
             k => {
-                if let Some(id) = self.offered().into_iter().find(|id| action_key(id) == Some(k)) {
+                if let Some(id) = self.offered().into_iter().find(|id| action_key(*id) == k) {
                     self.run(id, ctx);
                 }
             }
@@ -924,17 +941,17 @@ impl Screen for AgentTab {
         match key {
             "info" => {
                 self.refreshing = false;
-                match result {
+                match decode::<HarnessOneResponse>(result) {
                     Ok(v) => {
-                        self.data = v;
+                        self.data = Some(v);
                         self.error = None;
                     }
                     Err(e) => self.error = Some(e.to_string()),
                 }
             }
             "agents" => {
-                if let Ok(v) = result {
-                    ctx.shared.agents = v;
+                if let Ok(v) = decode::<AgentsResponse>(result) {
+                    ctx.shared.agents = Some(v);
                 }
                 if self.job.is_none() {
                     self.load(ctx, false);
@@ -952,19 +969,20 @@ impl Screen for AgentTab {
             }
             "logout" => {
                 if matches!(result, Ok(Value::Bool(true))) {
-                    self.run("logout", ctx);
+                    self.run(Id::Logout, ctx);
                 }
             }
             k if k.starts_with("job:") => {
+                let Some(action) = Id::parse(&k[4..]) else { return };
                 let Some(v) = ctx.ok(result) else { return };
                 if v["id"].is_string() {
                     let term = JobTerm::new(&v);
                     ctx.stream("job", term.stream_path());
-                    self.job = Some(Job { term, action: k[4..].to_string(), pending: String::new(), sending: false, focused: true });
+                    self.job = Some(Job { term, action, pending: String::new(), sending: false, focused: true });
                     ctx.info("typing goes to the terminal · Ctrl+] leaves it (then w closes, x stops)");
                 } else {
                     // an action that finished at once: `{ok, output}`
-                    report(ctx, action_label(&k[4..]), &v);
+                    report(ctx, action_label(action), &v);
                     self.load(ctx, false);
                 }
             }
@@ -1020,9 +1038,11 @@ impl Screen for AgentTab {
             "model" => {
                 if let Ok(Value::String(id)) = result {
                     match id.as_str() {
-                        "__custom" => {
-                            ctx.prompt("model-id", "Model id (provider/model)", self.info()["defaultModel"].as_str().unwrap_or_default())
-                        }
+                        "__custom" => ctx.prompt(
+                            "model-id",
+                            "Model id (provider/model)",
+                            self.info().and_then(|i| i.default_model.clone()).unwrap_or_default(),
+                        ),
                         "__clear" | "default" => self.set_model(None, ctx),
                         m => self.set_model(Some(m), ctx),
                     }
@@ -1076,7 +1096,7 @@ impl Screen for AgentTab {
             return;
         }
         self.area = area;
-        if self.data.is_null() {
+        if self.data.is_none() {
             let text = self.error.clone().unwrap_or_else(|| "Checking the harness…".into());
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block(self.kind.clone(), false)), area);
             return;
@@ -1085,7 +1105,7 @@ impl Screen for AgentTab {
         if let Some(e) = &self.error {
             lines.insert(0, Line::styled(e.clone(), Style::default().fg(t.danger)));
         }
-        let b = block(s(&self.info()["label"], &self.kind).to_string(), true);
+        let b = block(self.label(), true);
         let inner = b.inner(area);
         // wrap ourselves, so scrolling knows the real height
         let wrapped: Vec<Line> = lines.into_iter().flat_map(|l| crate::ui::wrap(l, inner.width as usize)).collect();
@@ -1099,13 +1119,21 @@ impl Screen for AgentTab {
 mod tests {
     use super::*;
 
+    fn window(v: Value) -> LimitWindow {
+        let mut v = v;
+        v["utilization"] = json!(0);
+        v["resetsAt"] = Value::Null;
+        serde_json::from_value(v).unwrap()
+    }
+
     #[test]
     fn limit_labels() {
-        assert_eq!(limit_label(&json!({ "id": "weekly_all", "group": "weekly" })), "Weekly · all models");
-        assert_eq!(limit_label(&json!({ "id": "w", "group": "weekly", "scope": "Fable" })), "Weekly · Fable");
-        assert_eq!(limit_label(&json!({ "id": "session", "group": "session" })), "Session (5 h)");
-        assert_eq!(limit_label(&json!({ "id": "seven_day_opus" })), "Weekly · Opus");
-        assert_eq!(limit_label(&json!({ "id": "some_window" })), "some window");
+        assert_eq!(limit_label(&window(json!({ "id": "weekly_all", "group": "weekly", "scope": null }))), "Weekly · all models");
+        assert_eq!(limit_label(&window(json!({ "id": "w", "group": "weekly", "scope": "Fable" }))), "Weekly · Fable");
+        assert_eq!(limit_label(&window(json!({ "id": "session", "group": "session" }))), "Session (5 h)");
+        assert_eq!(limit_label(&window(json!({ "id": "seven_day_opus" }))), "Weekly · Opus");
+        assert_eq!(limit_label(&window(json!({ "id": "some_window" }))), "some window");
+        assert_eq!((pct_text(40.0), pct_text(12.5)), ("40".to_string(), "12.5".to_string()));
     }
 
     #[test]
@@ -1117,18 +1145,27 @@ mod tests {
 
     #[test]
     fn offered_actions_follow_the_state() {
+        let info = |version: Value, actions: Value, auth: Value| -> Option<HarnessOneResponse> {
+            let v = json!({ "checkedAt": "2026-01-01T00:00:00.000Z", "info": {
+                "kind": "x", "label": "X", "protocol": "acp", "pinned": false,
+                "version": version, "actions": actions, "accounts": [], "auth": auth, "accountMode": "single",
+                "limits": null, "limitsAsOf": null, "models": [], "defaultModel": null, "defaultModelEdit": null, "usage": null,
+            }});
+            Some(serde_json::from_value(v).unwrap())
+        };
+        let action = |id: &str| json!({ "id": id, "command": "x", "runnable": true, "interactive": true });
         let mut tab = AgentTab::new("x");
-        tab.data = json!({ "info": {
-            "version": { "status": "not-installed" },
-            "actions": [{ "id": "install", "command": "npm i -g x", "runnable": true }],
-            "auth": null, "accountMode": "single"
-        }});
-        assert_eq!(tab.offered(), vec!["install"]);
-        tab.data = json!({ "info": {
-            "version": { "status": "update-available", "installed": "1", "latest": "2" },
-            "actions": [{ "id": "update", "runnable": true }, { "id": "login", "runnable": true }, { "id": "logout", "runnable": true }],
-            "auth": { "loggedIn": true }, "accountMode": "single"
-        }});
-        assert_eq!(tab.offered(), vec!["update", "logout"]);
+        tab.data = info(
+            json!({ "installed": null, "latest": null, "status": "not-installed", "source": "—", "updateCommand": null }),
+            json!([action("install")]),
+            Value::Null,
+        );
+        assert_eq!(tab.offered(), vec![Id::Install]);
+        tab.data = info(
+            json!({ "installed": "1", "latest": "2", "status": "update-available", "source": "npm", "updateCommand": "x" }),
+            json!([action("update"), action("login"), action("logout")]),
+            json!({ "loggedIn": true, "method": null }),
+        );
+        assert_eq!(tab.offered(), vec![Id::Update, Id::Logout]);
     }
 }

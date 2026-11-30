@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use hubness_core::{
+    AccountMode, AgentModelsResponse, ExtensionScope, HarnessActionId as Id, HarnessAuth, HarnessInfo, HarnessProtocol, ModelOption,
+};
 use serde_json::{Value, json};
 
 use crate::agents::{Agent, AgentStatus, Started, StatePaths, acp};
@@ -38,7 +41,7 @@ pub(super) fn grok_models(s: &AppState) -> Vec<String> {
     if cached.is_empty() { kv_models(s, GROK) } else { cached }
 }
 
-pub(super) async fn grok_harness(s: &AppState) -> Value {
+pub(super) async fn grok_harness(s: &AppState) -> HarnessInfo {
     let installed = grok_version().await;
     let logged_in = installed.is_some() && grok_logged_in();
     let latest = if installed.is_some() {
@@ -54,26 +57,30 @@ pub(super) async fn grok_harness(s: &AppState) -> Value {
     let b = shq(&grok_bin());
     let update = format!("{b} update");
     let actions = if installed.is_some() {
-        vec![act("update", &update), act("login", &format!("{b} login --device-auth")), act("logout", &format!("{b} logout"))]
+        vec![act(Id::Update, &update), act(Id::Login, &format!("{b} login --device-auth")), act(Id::Logout, &format!("{b} logout"))]
     } else {
-        vec![act("install", "curl -fsSL https://x.ai/cli/install.sh | bash")]
+        vec![act(Id::Install, "curl -fsSL https://x.ai/cli/install.sh | bash")]
     };
-    let accounts = if installed.is_some() {
-        vec![
-            json!({ "id": "grok", "label": "grok.com", "detail": if logged_in { Some("session") } else { None }, "loggedIn": logged_in, "active": true }),
-        ]
-    } else {
-        vec![]
-    };
-    json!({
-        "kind": GROK, "label": "Grok CLI", "protocol": "acp", "pinned": false,
-        "version": version_info(installed.as_deref(), latest.as_deref(), if installed.is_some() { "grok installer" } else { "—" }, installed.as_ref().map(|_| update.as_str())),
-        "actions": actions, "accounts": accounts,
-        "auth": { "loggedIn": logged_in, "method": if logged_in { Some("grok.com account") } else { None } },
-        "accountMode": "single", "limits": null, "limitsAsOf": null,
-        "models": grok_models(s).into_iter().map(|id| json!({ "id": id, "label": id })).collect::<Vec<_>>(),
-        "defaultModel": null, "defaultModelEdit": null, "usage": null,
-    })
+    let accounts =
+        if installed.is_some() { vec![single_account("grok", "grok.com", logged_in.then(|| "session".into()), logged_in)] } else { vec![] };
+    let source = if installed.is_some() { "grok installer" } else { "—" };
+    HarnessInfo {
+        kind: GROK.into(),
+        label: "Grok CLI".into(),
+        protocol: HarnessProtocol::Acp,
+        pinned: false,
+        version: version_info(installed.as_deref(), latest.as_deref(), source, installed.as_ref().map(|_| update.as_str())),
+        actions,
+        accounts,
+        auth: Some(HarnessAuth { logged_in, method: logged_in.then(|| "grok.com account".into()), ..Default::default() }),
+        account_mode: AccountMode::Single,
+        limits: None,
+        limits_as_of: None,
+        models: grok_models(s).into_iter().map(ModelOption::plain).collect(),
+        default_model: None,
+        default_model_edit: None,
+        usage: None,
+    }
 }
 
 // ---------- the agent ----------
@@ -111,11 +118,11 @@ impl Agent for Grok {
         })
     }
 
-    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value> {
-        Box::pin(async move { json!({ "models": grok_models(s) }) })
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, AgentModelsResponse> {
+        Box::pin(async move { AgentModelsResponse { models: grok_models(s), options: None } })
     }
 
-    fn harness<'a>(&'a self, s: &'a AppState, _refresh: bool) -> BoxFuture<'a, Value> {
+    fn harness<'a>(&'a self, s: &'a AppState, _refresh: bool) -> BoxFuture<'a, HarnessInfo> {
         Box::pin(grok_harness(s))
     }
 
@@ -130,9 +137,9 @@ impl Agent for Grok {
     fn extensions(&self, project: Option<&Path>) -> Layout {
         let base = grok_home();
         let mut l = Layout::standard(&base, ".grok", project, ["skills", "agents", "commands"]);
-        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), "user"));
+        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), ExtensionScope::User));
         if let Some(pr) = project {
-            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), "project"));
+            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), ExtensionScope::Project));
         }
         l
     }

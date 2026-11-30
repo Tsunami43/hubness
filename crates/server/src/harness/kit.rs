@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use hubness_core::{HarnessAccount, HarnessAction, HarnessActionId, HarnessVersion, McpTransport, VersionStatus};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -64,22 +65,33 @@ pub(super) fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-pub(super) fn version_info(installed: Option<&str>, latest: Option<&str>, source: &str, update: Option<&str>) -> Value {
+pub(super) fn version_info(installed: Option<&str>, latest: Option<&str>, source: &str, update: Option<&str>) -> HarnessVersion {
     let status = match (installed, latest) {
-        (None, _) => "not-installed",
-        (Some(_), None) => "unknown",
-        (Some(i), Some(l)) if cmp_version(i, l).is_lt() => "update-available",
-        _ => "up-to-date",
+        (None, _) => VersionStatus::NotInstalled,
+        (Some(_), None) => VersionStatus::Unknown,
+        (Some(i), Some(l)) if cmp_version(i, l).is_lt() => VersionStatus::UpdateAvailable,
+        _ => VersionStatus::UpToDate,
     };
-    json!({ "installed": installed, "latest": latest, "status": status, "source": source, "updateCommand": update })
+    HarnessVersion {
+        installed: installed.map(String::from),
+        latest: latest.map(String::from),
+        status,
+        source: source.to_string(),
+        update_command: update.map(String::from),
+    }
 }
 
-pub(super) fn action(id: &str, command: &str, runnable: bool, interactive: bool) -> Value {
-    json!({ "id": id, "command": command, "runnable": runnable, "interactive": interactive })
+pub(super) fn action(id: HarnessActionId, command: &str, runnable: bool, interactive: bool) -> HarnessAction {
+    HarnessAction { id, command: command.to_string(), runnable, interactive }
 }
 
-pub(super) fn act(id: &str, command: &str) -> Value {
+pub(super) fn act(id: HarnessActionId, command: &str) -> HarnessAction {
     action(id, command, true, true)
+}
+
+/// The agent's one login as an account row (`accountMode: single`).
+pub(super) fn single_account(id: &str, label: &str, detail: Option<String>, logged_in: bool) -> HarnessAccount {
+    HarnessAccount { id: id.to_string(), label: label.to_string(), detail, logged_in, active: true, provider: None, provider_name: None }
 }
 
 pub(super) fn not_found(bin: &str) -> String {
@@ -151,7 +163,7 @@ pub(super) fn env_dir(k: &str) -> Option<PathBuf> {
 }
 
 /// The transports most agents support.
-pub(super) const ALL_TRANSPORTS: &[&str] = &["stdio", "http", "sse"];
+pub(super) const ALL_TRANSPORTS: &[McpTransport] = &McpTransport::ALL;
 
 /// Models an ACP agent declared in its last session (stored in kv).
 pub(super) fn kv_models(s: &AppState, kind: &str) -> Vec<String> {

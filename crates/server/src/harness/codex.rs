@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use serde_json::{Value, json};
+use hubness_core::{
+    AccountMode, AgentModelsResponse, ExtensionScope, HarnessActionId as Id, HarnessAuth, HarnessInfo, HarnessProtocol, HarnessVersion,
+    McpTransport, ModelOption, VersionStatus,
+};
 
 use crate::AppState;
 use crate::agents::{Agent, AgentStatus, Started, StatePaths, acp};
@@ -85,7 +88,7 @@ pub(super) fn codex_ready() -> (Option<String>, bool, Option<String>) {
     (acp, custom, installed)
 }
 
-pub(super) async fn codex_harness(s: &AppState) -> Value {
+pub(super) async fn codex_harness(s: &AppState) -> HarnessInfo {
     let (_, custom, installed) = codex_ready();
     let writable = npm_global_writable();
     let latest = if installed.is_some() && !custom { cached_latest(CODEX, "npm", || npm_latest(CODEX_ACP_PKG)).await } else { None };
@@ -93,7 +96,13 @@ pub(super) async fn codex_harness(s: &AppState) -> Value {
     let method = installed.as_ref().and_then(|_| codex_auth());
     let version = if custom {
         let cmd = codex_override().unwrap_or_default().join(" ");
-        json!({ "installed": null, "latest": null, "status": "unknown", "source": format!("HUBNESS_CODEX_ACP ({cmd})"), "updateCommand": null })
+        HarnessVersion {
+            installed: None,
+            latest: None,
+            status: VersionStatus::Unknown,
+            source: format!("HUBNESS_CODEX_ACP ({cmd})"),
+            update_command: None,
+        }
     } else {
         version_info(
             installed.as_deref(),
@@ -105,27 +114,33 @@ pub(super) async fn codex_harness(s: &AppState) -> Value {
     let actions = if installed.is_some() {
         let mut a = vec![];
         if let Some(u) = update.as_deref().filter(|_| !custom) {
-            a.push(action("update", u, writable, true));
+            a.push(action(Id::Update, u, writable, true));
         }
-        a.push(act("login", "codex login --device-auth"));
-        a.push(act("logout", "codex logout"));
+        a.push(act(Id::Login, "codex login --device-auth"));
+        a.push(act(Id::Logout, "codex logout"));
         a
     } else {
-        vec![action("install", &codex_install_command(CODEX_ACP_VERSION), writable, true)]
+        vec![action(Id::Install, &codex_install_command(CODEX_ACP_VERSION), writable, true)]
     };
-    let accounts = if installed.is_some() {
-        vec![json!({ "id": "codex", "label": "OpenAI", "detail": method, "loggedIn": method.is_some(), "active": true })]
-    } else {
-        vec![]
-    };
-    let models: Vec<Value> = kv_models(s, CODEX).into_iter().map(|id| json!({ "id": id, "label": id })).collect();
-    json!({
-        "kind": CODEX, "label": "Codex", "protocol": "acp", "pinned": true,
-        "version": version, "actions": actions, "accounts": accounts,
-        "auth": { "loggedIn": method.is_some(), "method": method },
-        "accountMode": "single", "limits": null, "limitsAsOf": null,
-        "models": models, "defaultModel": null, "defaultModelEdit": null, "usage": null,
-    })
+    let accounts =
+        if installed.is_some() { vec![single_account("codex", "OpenAI", method.map(String::from), method.is_some())] } else { vec![] };
+    HarnessInfo {
+        kind: CODEX.into(),
+        label: "Codex".into(),
+        protocol: HarnessProtocol::Acp,
+        pinned: true,
+        version,
+        actions,
+        accounts,
+        auth: Some(HarnessAuth { logged_in: method.is_some(), method: method.map(String::from), ..Default::default() }),
+        account_mode: AccountMode::Single,
+        limits: None,
+        limits_as_of: None,
+        models: kv_models(s, CODEX).into_iter().map(ModelOption::plain).collect(),
+        default_model: None,
+        default_model_edit: None,
+        usage: None,
+    }
 }
 
 // ---------- the agent ----------
@@ -164,11 +179,11 @@ impl Agent for Codex {
         })
     }
 
-    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value> {
-        Box::pin(async move { json!({ "models": kv_models(s, CODEX) }) })
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, AgentModelsResponse> {
+        Box::pin(async move { AgentModelsResponse { models: kv_models(s, CODEX), options: None } })
     }
 
-    fn harness<'a>(&'a self, s: &'a AppState, _refresh: bool) -> BoxFuture<'a, Value> {
+    fn harness<'a>(&'a self, s: &'a AppState, _refresh: bool) -> BoxFuture<'a, HarnessInfo> {
         Box::pin(codex_harness(s))
     }
 
@@ -176,24 +191,24 @@ impl Agent for Codex {
         McpStore {
             format: McpFormat::Toml { headers: "http_headers", project_file: ".codex/config.toml" },
             user_file: codex_dir().join("config.toml"),
-            transports: &["stdio", "http"],
+            transports: &[McpTransport::Stdio, McpTransport::Http],
         }
     }
 
     fn extensions(&self, project: Option<&Path>) -> Layout {
         let base = codex_dir();
         let mut l = Layout::default();
-        l.skills.push((base.join("skills"), "user"));
+        l.skills.push((base.join("skills"), ExtensionScope::User));
         if let Some(pr) = project {
-            l.skills.push((pr.join(".codex").join("skills"), "project"));
-            l.skills.push((pr.join(".agents").join("skills"), "project"));
+            l.skills.push((pr.join(".codex").join("skills"), ExtensionScope::Project));
+            l.skills.push((pr.join(".agents").join("skills"), ExtensionScope::Project));
         }
-        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), "user"));
-        l.rules.push(Rules::new("AGENTS.override.md", base.join("AGENTS.override.md"), "user").if_exists());
+        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), ExtensionScope::User));
+        l.rules.push(Rules::new("AGENTS.override.md", base.join("AGENTS.override.md"), ExtensionScope::User).if_exists());
         if let Some(pr) = project {
-            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), "project"));
+            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), ExtensionScope::Project));
         }
-        l.commands.push((base.join("prompts"), "user"));
+        l.commands.push((base.join("prompts"), ExtensionScope::User));
         l
     }
 

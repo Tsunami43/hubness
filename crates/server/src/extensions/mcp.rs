@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hubness_core::{McpAgentInfo, McpAgentScope, McpEntry, McpResponse, McpScope, McpServerInfo, McpTransport};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, Item, Table, value};
@@ -32,7 +33,7 @@ pub(crate) enum McpFormat {
 pub(crate) struct McpStore {
     pub(crate) format: McpFormat,
     pub(crate) user_file: PathBuf,
-    pub(crate) transports: &'static [&'static str],
+    pub(crate) transports: &'static [McpTransport],
 }
 
 // ---------- MCP definitions ----------
@@ -41,7 +42,7 @@ pub(crate) struct McpStore {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct McpDef {
     pub(super) name: String,
-    pub(super) transport: &'static str,
+    pub(super) transport: McpTransport,
     pub(super) command: Option<String>,
     pub(super) args: Vec<String>,
     pub(super) env: Vec<(String, String)>,
@@ -70,10 +71,10 @@ pub(super) fn map_value(m: &[(String, String)]) -> Value {
 pub(super) fn claude_def(name: &str, v: &Value) -> McpDef {
     let url = str_of(&v["url"]);
     let transport = match v["type"].as_str() {
-        Some("sse") => "sse",
-        Some("http") => "http",
-        _ if url.is_some() && v.get("command").is_none_or(|c| c.is_null() || c == "") => "http",
-        _ => "stdio",
+        Some("sse") => McpTransport::Sse,
+        Some("http") => McpTransport::Http,
+        _ if url.is_some() && v.get("command").is_none_or(|c| c.is_null() || c == "") => McpTransport::Http,
+        _ => McpTransport::Stdio,
     };
     McpDef {
         name: name.into(),
@@ -88,7 +89,7 @@ pub(super) fn claude_def(name: &str, v: &Value) -> McpDef {
 }
 
 pub(super) fn claude_value(d: &McpDef) -> Value {
-    if d.transport == "stdio" {
+    if d.transport == McpTransport::Stdio {
         return json!({ "type": "stdio", "command": d.command, "args": d.args, "env": map_value(&d.env) });
     }
     let mut m = Map::new();
@@ -106,7 +107,7 @@ pub(super) fn opencode_def(name: &str, v: &Value) -> McpDef {
     if v["type"] == "remote" || (v["url"].is_string() && v["type"] != "local") {
         return McpDef {
             name: name.into(),
-            transport: "http",
+            transport: McpTransport::Http,
             command: None,
             args: vec![],
             env: vec![],
@@ -118,7 +119,7 @@ pub(super) fn opencode_def(name: &str, v: &Value) -> McpDef {
     let cmd = str_list(&v["command"]);
     McpDef {
         name: name.into(),
-        transport: "stdio",
+        transport: McpTransport::Stdio,
         command: cmd.first().cloned(),
         args: cmd.iter().skip(1).cloned().collect(),
         env: str_map(&v["environment"]),
@@ -130,7 +131,7 @@ pub(super) fn opencode_def(name: &str, v: &Value) -> McpDef {
 
 pub(super) fn opencode_value(d: &McpDef) -> Value {
     let mut m = Map::new();
-    if d.transport == "stdio" {
+    if d.transport == McpTransport::Stdio {
         m.insert("type".into(), json!("local"));
         let mut cmd = vec![d.command.clone().unwrap_or_default()];
         cmd.extend(d.args.iter().cloned());
@@ -179,11 +180,11 @@ pub(super) fn toml_defs(doc: &DocumentMut, headers: &str) -> Vec<McpDef> {
             let t = item.as_table_like()?;
             let url = toml_str(t.get("url"));
             let transport = if toml_str(t.get("type")).as_deref() == Some("sse") {
-                "sse"
+                McpTransport::Sse
             } else if url.is_some() && t.get("command").is_none() {
-                "http"
+                McpTransport::Http
             } else {
-                "stdio"
+                McpTransport::Stdio
             };
             Some(McpDef {
                 name: name.to_string(),
@@ -208,14 +209,14 @@ pub(super) fn toml_table(d: &McpDef, headers: &str) -> Table {
         value(t)
     };
     let mut t = Table::new();
-    if d.transport == "stdio" {
+    if d.transport == McpTransport::Stdio {
         t["command"] = value(d.command.clone().unwrap_or_default());
         t["args"] = value(d.args.iter().map(String::as_str).collect::<toml_edit::Array>());
         if !d.env.is_empty() {
             t["env"] = inline(&d.env);
         }
     } else {
-        if d.transport == "sse" {
+        if d.transport == McpTransport::Sse {
             t["type"] = value("sse");
         }
         t["url"] = value(d.url.clone().unwrap_or_default());
@@ -329,82 +330,96 @@ pub(super) fn remove_def(format: McpFormat, file: &Path, name: &str) -> ApiResul
 
 pub(super) struct Found {
     kind: &'static str,
-    scope: &'static str,
+    scope: McpScope,
     source: String,
     def: McpDef,
 }
 
-pub(super) fn scan(project: Option<&Path>) -> (Vec<Found>, Vec<Value>) {
+pub(super) fn scan(project: Option<&Path>) -> (Vec<Found>, Vec<McpAgentInfo>) {
     let mut found = vec![];
     let mut agents = vec![];
     for a in AGENTS {
         let kind = a.kind();
         let store = a.mcp_store();
         let user = &store.user_file;
-        let mut error = Value::Null;
+        let mut error = None;
         match read_user(store.format, user) {
-            Ok(defs) => found.extend(defs.into_iter().map(|def| Found { kind, scope: "user", source: p(user), def })),
-            Err(e) => error = json!(e.message),
+            Ok(defs) => found.extend(defs.into_iter().map(|def| Found { kind, scope: McpScope::User, source: p(user), def })),
+            Err(e) => error = Some(e.message),
         }
-        agents.push(json!({ "kind": kind, "label": a.label(), "supported": true, "configPath": p(user), "transports": store.transports, "error": error }));
+        agents.push(McpAgentInfo {
+            kind: kind.to_string(),
+            label: a.label().to_string(),
+            supported: true,
+            config_path: Some(p(user)),
+            transports: store.transports.to_vec(),
+            error,
+        });
         if let Some(dir) = project {
             for (source, defs) in read_project(&store, dir) {
-                found.extend(defs.into_iter().map(|def| Found { kind, scope: "project", source: source.clone(), def }));
+                found.extend(defs.into_iter().map(|def| Found { kind, scope: McpScope::Project, source: source.clone(), def }));
             }
         }
     }
     (found, agents)
 }
 
-pub(super) fn builtin_row() -> Value {
-    let agents: Map<String, Value> = AGENTS.iter().map(|a| (a.kind().to_string(), json!("builtin"))).collect();
-    json!({
-        "name": BUILTIN_MCP, "transport": "stdio", "command": null, "args": [], "env": ["HUB_URL", "HUB_SESSION_ID"],
-        "url": null, "headers": [], "builtIn": true, "agents": agents, "entries": [],
-    })
+pub(super) fn builtin_row() -> McpServerInfo {
+    McpServerInfo {
+        name: BUILTIN_MCP.into(),
+        transport: McpTransport::Stdio,
+        command: None,
+        args: vec![],
+        env: vec!["HUB_URL".into(), "HUB_SESSION_ID".into()],
+        url: None,
+        headers: vec![],
+        built_in: true,
+        agents: AGENTS.iter().map(|a| (a.kind().to_string(), Some(McpAgentScope::Builtin))).collect(),
+        entries: vec![],
+    }
 }
 
-pub(super) fn matrix(found: &[Found], agents: Vec<Value>) -> Value {
+pub(super) fn matrix(found: &[Found], agents: Vec<McpAgentInfo>) -> McpResponse {
     let mut names: Vec<&str> = found.iter().map(|f| f.def.name.as_str()).filter(|n| *n != BUILTIN_MCP).collect();
     names.sort();
     names.dedup();
-    let mut rows = vec![builtin_row()];
+    let mut servers = vec![builtin_row()];
     for name in names {
         let all: Vec<&Found> = found.iter().filter(|f| f.def.name == name).collect();
         // the definition shown: the first user-scope one (agents in registry order)
-        let main = &all.iter().find(|f| f.scope == "user").unwrap_or(&all[0]).def;
-        let mut entries = vec![];
+        let main = &all.iter().find(|f| f.scope == McpScope::User).unwrap_or(&all[0]).def;
+        let mut entries: Vec<McpEntry> = vec![];
         for kind in AGENTS.iter().map(|a| a.kind()) {
-            for scope in ["user", "project"] {
+            for scope in [McpScope::User, McpScope::Project] {
                 for f in all.iter().filter(|f| f.kind == kind && f.scope == scope) {
-                    entries.push(json!({ "agent": kind, "scope": scope, "source": f.source, "enabled": f.def.enabled }));
+                    entries.push(McpEntry { agent: kind.to_string(), scope, source: f.source.clone(), enabled: f.def.enabled });
                 }
             }
         }
-        let per_agent: Map<String, Value> = AGENTS
+        let per_agent = AGENTS
             .iter()
             .map(|a| {
                 let k = a.kind();
-                (k.to_string(), entries.iter().find(|e| e["agent"] == k).map(|e| e["scope"].clone()).unwrap_or(Value::Null))
+                (k.to_string(), entries.iter().find(|e| e.agent == k).map(|e| McpAgentScope::from(e.scope)))
             })
             .collect();
-        rows.push(json!({
-            "name": name,
-            "transport": main.transport,
-            "command": main.command,
-            "args": main.args,
-            "env": main.env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            "url": main.url,
-            "headers": main.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            "builtIn": false,
-            "agents": per_agent,
-            "entries": entries,
-        }));
+        servers.push(McpServerInfo {
+            name: name.to_string(),
+            transport: main.transport,
+            command: main.command.clone(),
+            args: main.args.clone(),
+            env: main.env.iter().map(|(k, _)| k.clone()).collect(),
+            url: main.url.clone(),
+            headers: main.headers.iter().map(|(k, _)| k.clone()).collect(),
+            built_in: false,
+            agents: per_agent,
+            entries,
+        });
     }
-    json!({ "servers": rows, "agents": agents })
+    McpResponse { servers, agents }
 }
 
-pub(super) fn mcp_matrix(project: Option<&Path>) -> Value {
+pub(super) fn mcp_matrix(project: Option<&Path>) -> McpResponse {
     let (found, agents) = scan(project);
     matrix(&found, agents)
 }
@@ -454,17 +469,9 @@ pub(super) fn check_map(m: &[(String, String)], ok: fn(&str) -> bool, what: &str
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Transport {
-    Stdio,
-    Http,
-    Sse,
-}
-
-#[derive(Deserialize)]
 pub(super) struct McpBody {
     name: String,
-    transport: Transport,
+    transport: McpTransport,
     command: Option<String>,
     args: Option<Vec<String>>,
     env: Option<Map<String, Value>>,
@@ -495,7 +502,7 @@ pub(super) fn def_of(b: McpBody) -> ApiResult<(McpDef, Vec<String>)> {
     let env = string_map(b.env, "env")?;
     let headers = string_map(b.headers, "headers")?;
     let def = match b.transport {
-        Transport::Stdio => {
+        McpTransport::Stdio => {
             let command = b.command.as_deref().unwrap_or_default().trim().to_string();
             if command.is_empty() || len(&command) > 1000 || command.contains(['\r', '\n', '\0']) {
                 return Err(HttpError::bad_request("command is required for a stdio server"));
@@ -505,16 +512,24 @@ pub(super) fn def_of(b: McpBody) -> ApiResult<(McpDef, Vec<String>)> {
                 return Err(HttpError::bad_request("args: at most 100, 2000 characters each"));
             }
             check_map(&env, env_name_ok, "env")?;
-            McpDef { name: b.name, transport: "stdio", command: Some(command), args, env, url: None, headers: vec![], enabled: true }
+            McpDef {
+                name: b.name,
+                transport: McpTransport::Stdio,
+                command: Some(command),
+                args,
+                env,
+                url: None,
+                headers: vec![],
+                enabled: true,
+            }
         }
-        t => {
+        transport => {
             let url = b.url.as_deref().unwrap_or_default().trim().to_string();
             let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
             if !rest.is_some_and(|r| !r.is_empty() && !r.chars().any(char::is_whitespace)) || len(&url) > 2000 {
                 return Err(HttpError::bad_request("url: an http(s) URL is required"));
             }
             check_map(&headers, header_name_ok, "headers")?;
-            let transport = if matches!(t, Transport::Sse) { "sse" } else { "http" };
             McpDef { name: b.name, transport, command: None, args: vec![], env: vec![], url: Some(url), headers, enabled: true }
         }
     };
@@ -522,10 +537,10 @@ pub(super) fn def_of(b: McpBody) -> ApiResult<(McpDef, Vec<String>)> {
 }
 
 /// The agent `kind` (404 unknown), checked to support `transport`.
-pub(super) fn supporting(kind: &str, transport: &str) -> ApiResult<&'static dyn Agent> {
+pub(super) fn supporting(kind: &str, transport: McpTransport) -> ApiResult<&'static dyn Agent> {
     let a = agents::get(kind)?;
     if !a.mcp_store().transports.contains(&transport) {
-        return Err(HttpError::bad_request(format!("{} does not support {} MCP servers", a.label(), transport.to_uppercase())));
+        return Err(HttpError::bad_request(format!("{} does not support {} MCP servers", a.label(), transport.as_str().to_uppercase())));
     }
     Ok(a)
 }
@@ -534,7 +549,7 @@ pub(super) fn supporting(kind: &str, transport: &str) -> ApiResult<&'static dyn 
 
 /// Add a server to (or replace it in) each selected agent. All configs are checked before any
 /// is written.
-pub(super) fn mcp_add(b: McpBody, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn mcp_add(b: McpBody, project: Option<&Path>) -> ApiResult<McpResponse> {
     let (def, kinds) = def_of(b)?;
     if kinds.is_empty() {
         return Err(HttpError::bad_request("agents: pick at least one agent"));
@@ -557,16 +572,16 @@ pub(super) fn mcp_add(b: McpBody, project: Option<&Path>) -> ApiResult<Value> {
 }
 
 /// Connect an existing server to one more agent: its definition is copied from another agent.
-pub(super) fn mcp_connect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn mcp_connect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<McpResponse> {
     check_name(name)?;
     let (found, agents) = scan(project);
     let target = agents::get(kind)?;
-    if found.iter().any(|f| f.kind == target.kind() && f.scope == "user" && f.def.name == name) {
+    if found.iter().any(|f| f.kind == target.kind() && f.scope == McpScope::User && f.def.name == name) {
         return Ok(matrix(&found, agents));
     }
     let from = found
         .iter()
-        .find(|f| f.def.name == name && f.scope == "user")
+        .find(|f| f.def.name == name && f.scope == McpScope::User)
         .or_else(|| found.iter().find(|f| f.def.name == name))
         .ok_or_else(|| HttpError::not_found("MCP server not found"))?;
     supporting(kind, from.def.transport)?;
@@ -577,7 +592,7 @@ pub(super) fn mcp_connect(name: &str, kind: &str, project: Option<&Path>) -> Api
 }
 
 /// Remove a server from one agent's user config.
-pub(super) fn mcp_disconnect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn mcp_disconnect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<McpResponse> {
     check_name(name)?;
     let agent = agents::get(kind)?;
     let store = agent.mcp_store();
@@ -594,7 +609,7 @@ pub(super) fn mcp_disconnect(name: &str, kind: &str, project: Option<&Path>) -> 
 }
 
 /// Remove a server from every agent's user config (unreadable configs are left alone).
-pub(super) fn mcp_delete(name: &str, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn mcp_delete(name: &str, project: Option<&Path>) -> ApiResult<McpResponse> {
     check_name(name)?;
     let mut removed = false;
     for a in AGENTS {
