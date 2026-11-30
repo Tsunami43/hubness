@@ -667,8 +667,8 @@ pub struct User {
     pub created_at: String,
 }
 
-/// `GET /api/auth/status`: `required` — the hub has accounts and asks for a sign-in;
-/// `setup` — no accounts yet (the first one can be created from this machine);
+/// `GET /api/auth/status`: `required` — the hub asks for a sign-in (always, on a server with
+/// accounts); `setup` — the account doesn't exist yet (it can be created from this machine);
 /// `user` — who is signed in with this request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

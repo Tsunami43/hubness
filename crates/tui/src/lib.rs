@@ -175,7 +175,11 @@ async fn open_hub(
             hubs::remember(url, None, None);
             client.set_token(None);
         }
-        Some(login::LoginForm::new(user.as_deref().or(saved.username.as_deref()), None))
+        // a hub without its account answers nothing until it is made (web app or CLI)
+        let hint = status.as_ref().is_some_and(|s| s.setup).then(|| {
+            "This hub has no account yet: create it in the web app on the hub's machine or with `hubness user add <name>`".to_string()
+        });
+        Some(login::LoginForm::new(user.as_deref().or(saved.username.as_deref()), hint))
     } else {
         None
     };

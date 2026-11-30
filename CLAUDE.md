@@ -13,8 +13,11 @@ Supported agents (the "harness"): Claude Code, Codex (via ACP), OpenCode and Gro
 launches their CLIs as child processes, normalizes their output into one event feed, and
 relays permission requests to the UI.
 
-There is no authentication yet: the server binds to `127.0.0.1` by default. Never change
-defaults in a way that exposes the hub on a public interface.
+The Rust server always requires its one account (created at the first visit from the hub's
+own machine, or with `hubness user add`), also on loopback: a sandboxed agent shares the host
+network. The TypeScript server has no authentication and is for development only. Both bind
+to `127.0.0.1` by default. Never change defaults in a way that exposes the hub on a public
+interface.
 
 ## Repository layout
 

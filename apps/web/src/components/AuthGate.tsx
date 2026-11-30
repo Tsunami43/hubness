@@ -6,9 +6,6 @@ import { Button, ErrorLine, Field, inputCls, Spinner } from './ui';
 /** Fired by the API client on a 401: the session is gone, sign in again. */
 export const UNAUTHORIZED_EVENT = 'hubness:unauthorized';
 
-/** The first-account form was skipped on this browser (the hub stays open to its own machine). */
-const SKIP_SETUP_KEY = 'hubness.skipSetup';
-
 type State = 'checking' | 'open' | 'login' | 'setup' | 'unreachable';
 
 interface Auth {
@@ -25,19 +22,11 @@ const AuthContext = createContext<Auth>({ user: null, required: false, logout: a
 
 export const useAuth = () => useContext(AuthContext);
 
-const skipped = () => {
-  try {
-    return localStorage.getItem(SKIP_SETUP_KEY) === '1';
-  } catch {
-    return false;
-  }
-};
-
 /**
- * Sign-in for a hub with accounts. The session lives in an HttpOnly cookie, which also covers
- * live streams and preview ports. A hub without accounts shows a form for the first one
- * (it can be skipped: the hub then stays open to its own machine only); a server without
- * /api/auth shows the app right away.
+ * Sign-in. The session lives in an HttpOnly cookie, which also covers live streams and preview
+ * ports. A hub without its account shows the form that creates it (there is no way around it:
+ * the hub answers nothing else until then); a server without /api/auth (the TypeScript dev
+ * server) shows the app right away.
  */
 export function AuthGate({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State>('checking');
@@ -56,7 +45,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       const s = (await res.json()) as AuthStatus;
       setStatus(s);
       if (s.user || (!s.required && !s.setup)) setState('open');
-      else if (s.setup) setState(skipped() ? 'open' : 'setup');
+      else if (s.setup) setState('setup');
       else setState('login');
     } catch {
       setState(lost);
@@ -65,15 +54,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refresh();
-    const onUnauthorized = () => {
-      // accounts may have just been turned on: ask the hub what it wants
-      try {
-        localStorage.removeItem(SKIP_SETUP_KEY);
-      } catch {
-        /* storage unavailable */
-      }
-      void refresh();
-    };
+    // the session is gone: ask the hub what it wants
+    const onUnauthorized = () => void refresh();
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, [refresh]);
@@ -83,15 +65,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
     // a clean start: queries and live streams are dropped with the session
     window.location.reload();
   }, []);
-
-  const skip = () => {
-    try {
-      localStorage.setItem(SKIP_SETUP_KEY, '1');
-    } catch {
-      /* storage unavailable: skip for this page only */
-    }
-    setState('open');
-  };
 
   if (state === 'checking')
     return (
@@ -115,11 +88,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
     );
   if (state === 'open')
     return <AuthContext.Provider value={{ user: status?.user ?? null, required: status?.required ?? false, logout, refresh }}>{children}</AuthContext.Provider>;
-  return <SignInForm setup={state === 'setup'} onSkip={skip} />;
+  return <SignInForm setup={state === 'setup'} />;
 }
 
 /** Username + password; for the first account (`setup`) the password is typed twice. */
-function SignInForm({ setup, onSkip }: { setup: boolean; onSkip: () => void }) {
+function SignInForm({ setup }: { setup: boolean }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [repeat, setRepeat] = useState('');
@@ -188,11 +161,6 @@ function SignInForm({ setup, onSkip }: { setup: boolean; onSkip: () => void }) {
         <Button type="submit" variant="primary" className="w-full" loading={busy} disabled={!ready}>
           {setup ? t('auth.createAccount') : t('auth.signIn')}
         </Button>
-        {setup ? (
-          <button type="button" onClick={onSkip} className="w-full text-center text-xs text-muted hover:text-fg">
-            {t('auth.skip')}
-          </button>
-        ) : null}
       </form>
     </div>
   );

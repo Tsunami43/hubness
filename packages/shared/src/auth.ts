@@ -12,8 +12,8 @@ export interface PasswordChange {
 }
 
 /**
- * `GET /api/auth/status`: `required` — the hub has its account and asks for a sign-in; `setup` —
- * no account yet (it can be created from the hub's own machine); `user` — who is
+ * `GET /api/auth/status`: `required` — the hub asks for a sign-in (always, on a server with
+ * accounts); `setup` — no account yet (it can be created from the hub's own machine); `user` — who is
  * signed in with this request.
  */
 export interface AuthStatus {

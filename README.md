@@ -45,7 +45,7 @@ builds; elsewhere add `--from-source`.
 hubness server start     # the hub as a service: http://127.0.0.1:8787
 hubness webapp           # open it in the browser
 hubness tui              # or in the terminal
-hubness user add alice   # the hub's account — needed before it listens beyond this machine
+hubness user add alice   # the hub's account (or create it at the first visit in the browser)
 ```
 
 You need git and at least one agent CLI (`claude`, `codex`, `opencode`, `grok`) — the
