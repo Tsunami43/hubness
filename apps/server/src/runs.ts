@@ -1,10 +1,11 @@
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JobInfo, Project, RunConfig, RunState, RunSuggestion } from '@hubness/shared';
 import { runConfigs } from './db/index.ts';
 import { HttpError } from './errors.ts';
 import { containerIp, execCommand, runtimeOf, type Scope } from './environments.ts';
-import { config } from './config.ts';
+import { childEnv, config } from './config.ts';
 import { closePreview, closePreviewsWithPrefix, ensurePreview, inPreviewRange, previewKeyByPort, previewPort } from './preview.ts';
 import { secretEnv } from './secrets.ts';
 import { exposePreview } from './tailscale.ts';
@@ -214,18 +215,38 @@ export function listRuns(p: Project): RunState[] {
   return runConfigs.list(p.id).map((r) => state(p, r));
 }
 
+/**
+ * `docker compose … up` (or `docker-compose … up`) → the same compose with `stop`: on Stop the
+ * containers must go too. The daemon owns them; the compose client is killed after 3 s, long
+ * before compose's own 10 s stop timeout, and the containers would keep running and holding
+ * their ports. Global options before `up` (-f, -p, --profile…) are kept; null for anything else.
+ */
+export function composeStopCommand(command: string): string | null {
+  const m = /(?:^|[;&|(]\s*)(docker\s+compose|docker-compose)((?:\s+(?!up(?:$|[\s;&|)]))[^\s;&|]+)*)\s+up(?=$|[\s;&|)])/.exec(command);
+  return m ? `${m[1]}${m[2]} stop` : null;
+}
+
 export async function startRun(p: Project, id: string, size: { cols?: number; rows?: number }): Promise<RunState> {
   const r = runOr404(p, id);
   const cur = running.get(id);
   if (cur && getJob(cur.jobId)?.info.status === 'running') return state(p, r);
   // Docker commands (compose) run without the sandbox: the Docker socket is hidden inside it
   const spec = execCommand({ kind: 'project', project: p }, r.command, secretEnv(p.id), { noSandbox: r.docker });
+  // compose on this machine (in a docker-environment project the command runs in the container)
+  const composeStop = runtimeOf(p).environment === 'docker' ? null : composeStopCommand(r.command);
+  const onKill = composeStop
+    ? () => {
+        spec.onKill?.();
+        // on its own: it outlives the compose client that is being killed
+        spawn('bash', ['-lc', composeStop], { cwd: spec.cwd, env: { ...childEnv(), ...spec.env }, detached: true, stdio: 'ignore' }).unref();
+      }
+    : spec.onKill;
   const entry: Running = { jobId: '', detectedPort: null, tail: '' };
   const job = startJob({
     title: `${p.name} · ${r.name}`,
     command: spec.command,
     display: r.command,
-    onKill: spec.onKill,
+    onKill,
     cwd: spec.cwd,
     env: spec.env,
     cols: size.cols,
