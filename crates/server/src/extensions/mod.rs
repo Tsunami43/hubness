@@ -53,7 +53,9 @@ fn claude_json() -> PathBuf {
     }
 }
 
-fn codex_home() -> PathBuf {
+/// Codex's own folder: CODEX_HOME (an empty value counts as unset), else ~/.codex. The one
+/// place it is worked out.
+pub(crate) fn codex_home() -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| home().join(".codex"))
 }
 
@@ -61,7 +63,9 @@ fn opencode_dir() -> PathBuf {
     env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("opencode")
 }
 
-fn grok_home() -> PathBuf {
+/// Grok's own folder: GROK_HOME (an empty value counts as unset), else ~/.grok. The one place
+/// it is worked out.
+pub(crate) fn grok_home() -> PathBuf {
     env_dir("GROK_HOME").unwrap_or_else(|| home().join(".grok"))
 }
 

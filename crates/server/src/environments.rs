@@ -68,14 +68,13 @@ pub fn project_sandbox(db: &Connection, p: &Project) -> rusqlite::Result<bool> {
 /// Agent state folders — writable (login, history, caches) for every registered agent.
 fn agent_state(config: &Config) -> Vec<PathBuf> {
     let h = home();
-    let codex = std::env::var("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|_| h.join(".codex"));
     let mut out: Vec<PathBuf> = [".cache", ".npm", ".bun"].iter().map(|d| h.join(d)).collect();
     // claude-code
     out.extend([h.join(".claude"), h.join(".claude.json"), config.data_dir.join("claude-profiles")]);
     // codex, opencode, grok
-    out.push(codex);
+    out.push(crate::extensions::codex_home());
     out.extend([".config/opencode", ".local/share/opencode", ".local/state/opencode"].iter().map(|d| h.join(d)));
-    out.push(h.join(".grok"));
+    out.push(crate::extensions::grok_home());
     out
 }
 

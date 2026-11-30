@@ -9,7 +9,9 @@ import type { ExtensionLayout } from '../types.ts';
  * skills and custom prompts. A project may add .codex/config.toml.
  */
 
-const home = () => process.env.CODEX_HOME || join(homedir(), '.codex');
+/** Codex's own folder: CODEX_HOME (an empty value counts as unset), else ~/.codex. The one place it is worked out. */
+export const codexHome = () => process.env.CODEX_HOME || join(homedir(), '.codex');
+const home = codexHome;
 
 export const codexMcp = tomlStore({
   headersKey: 'http_headers',

@@ -10,7 +10,9 @@ import type { ExtensionDir, ExtensionLayout } from '../types.ts';
  * add .grok/config.toml and the same folders under .grok/.
  */
 
-const home = () => process.env.GROK_HOME || join(homedir(), '.grok');
+/** Grok's own folder: GROK_HOME (an empty value counts as unset), else ~/.grok. The one place it is worked out. */
+export const grokHome = () => process.env.GROK_HOME || join(homedir(), '.grok');
+const home = grokHome;
 
 export const grokMcp = tomlStore({
   headersKey: 'headers',

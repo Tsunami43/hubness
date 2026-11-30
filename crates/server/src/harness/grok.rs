@@ -19,13 +19,13 @@ pub(super) async fn grok_version() -> Option<String> {
 }
 
 pub(super) fn grok_logged_in() -> bool {
-    home().join(".grok").join("auth.json").exists()
+    crate::extensions::grok_home().join("auth.json").exists()
 }
 
-/// Models from the CLI's own cache (~/.grok/models_cache.json), otherwise those declared in
+/// Models from the CLI's own cache (GROK_HOME/models_cache.json), otherwise those declared in
 /// the last session.
 pub(super) fn grok_models(s: &AppState) -> Vec<String> {
-    let cached: Vec<String> = read_json(&home().join(".grok/models_cache.json"))
+    let cached: Vec<String> = read_json(&crate::extensions::grok_home().join("models_cache.json"))
         .and_then(|d| d["models"].as_object().map(|m| m.keys().cloned().collect()))
         .unwrap_or_default();
     if cached.is_empty() { kv_models(s, GROK) } else { cached }
