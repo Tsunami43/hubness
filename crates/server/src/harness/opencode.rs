@@ -1,13 +1,17 @@
 //! OpenCode: version and install source, provider accounts, models, default model, stats.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::agents;
+use crate::AppState;
+use crate::agents::{self, Agent, AgentStatus, Started, StatePaths, acp};
 use crate::error::{ApiResult, HttpError};
+use crate::extensions::{Layout, McpFormat, McpStore, Rules, cut, p};
+use crate::runtime::Turn;
 
 use super::kit::*;
 
@@ -256,4 +260,107 @@ pub(super) async fn opencode_harness() -> Value {
     o.insert("models".into(), json!(models.iter().map(|id| json!({ "id": id, "label": id })).collect::<Vec<_>>()));
     o.insert("usage".into(), parse_stats(stats.as_deref()));
     info
+}
+
+// ---------- the agent ----------
+
+/// The config folder the extensions are read from: $XDG_CONFIG_HOME/opencode.
+fn config_dir() -> PathBuf {
+    env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("opencode")
+}
+
+/// opencode.json, or opencode.jsonc when only that one exists.
+fn config_file() -> PathBuf {
+    let (json, jsonc) = (config_dir().join("opencode.json"), config_dir().join("opencode.jsonc"));
+    if !json.exists() && jsonc.exists() { jsonc } else { json }
+}
+
+pub(crate) struct Opencode;
+
+impl Agent for Opencode {
+    fn kind(&self) -> &'static str {
+        OPENCODE
+    }
+
+    fn label(&self) -> &'static str {
+        "Opencode"
+    }
+
+    fn status(&self) -> BoxFuture<'_, AgentStatus> {
+        Box::pin(async {
+            let v = opencode_version().await;
+            let detail = v.as_ref().map(|v| format!("CLI {v}")).unwrap_or_else(|| not_found(&opencode_bin()));
+            AgentStatus { available: v.is_some(), detail, version: parse_version(v.as_deref()), signed_in: None }
+        })
+    }
+
+    fn models<'a>(&'a self, _s: &'a AppState) -> BoxFuture<'a, Value> {
+        Box::pin(async { json!({ "models": connected_models(None).await }) })
+    }
+
+    fn harness<'a>(&'a self, _s: &'a AppState, _refresh: bool) -> BoxFuture<'a, Value> {
+        Box::pin(opencode_harness())
+    }
+
+    fn set_default_model(&self, model: Option<&str>) -> ApiResult<()> {
+        set_opencode_default_model(model)
+    }
+
+    fn accounts_cli(&self) -> Option<String> {
+        Some(opencode_bin())
+    }
+
+    fn mcp_store(&self) -> McpStore {
+        McpStore { format: McpFormat::Opencode, user_file: config_file(), transports: ALL_TRANSPORTS }
+    }
+
+    fn extensions(&self, project: Option<&Path>) -> Layout {
+        let base = config_dir();
+        let mut l = Layout::default();
+        for (dirs, name) in [(&mut l.skills, "skill"), (&mut l.agents, "agent"), (&mut l.commands, "command")] {
+            dirs.push((base.join(name), "user"));
+            dirs.push((base.join(format!("{name}s")), "user"));
+            if let Some(pr) = project {
+                dirs.push((pr.join(".opencode").join(name), "project"));
+                dirs.push((pr.join(".opencode").join(format!("{name}s")), "project"));
+            }
+        }
+        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), "user"));
+        if let Some(pr) = project {
+            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), "project"));
+        }
+        // agents and plugins listed in the config itself
+        let file = config_file();
+        let cfg = read_json(&file).unwrap_or(Value::Null);
+        if let Some(agents) = cfg["agent"].as_object() {
+            for (name, a) in agents {
+                if !a.is_object() {
+                    continue;
+                }
+                l.more_agents.push(json!({
+                    "name": name,
+                    "description": a["description"].as_str().map(|d| cut(d, 1000)).unwrap_or_default(),
+                    "model": a["model"].as_str(),
+                    "path": p(&file),
+                    "scope": "user",
+                }));
+            }
+        }
+        for name in cfg["plugin"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            l.plugins.push(json!({ "name": name, "version": null, "enabled": true, "path": p(&file), "scope": "user" }));
+        }
+        l
+    }
+
+    fn state_paths(&self, h: &Path, _data_dir: &Path) -> StatePaths {
+        // config, plugins, agents — and the tools it downloads into bin and runs outside the sandbox too
+        StatePaths {
+            writable: [".local/share/opencode", ".local/state/opencode"].iter().map(|d| h.join(d)).collect(),
+            read_only: [".config/opencode", ".local/share/opencode/bin"].iter().map(|d| h.join(d)).collect(),
+        }
+    }
+
+    fn start(&self, turn: Arc<Turn>) -> Result<Started, String> {
+        acp::start(&acp::OPENCODE, turn)
+    }
 }

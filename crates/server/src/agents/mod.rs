@@ -1,23 +1,95 @@
-//! Agents known to the hub. The core talks to agents only through `start` and `RunHandle`
-//! (the TS `AgentModule`/`AgentAdapter`): Claude Code (stream-json) and the ACP agents
-//! Codex, OpenCode and Grok.
+//! Agents known to the hub. The core talks to agents only through the `Agent` trait (the TS
+//! `AgentModule`) and `RunHandle` (`AgentAdapter`): Claude Code (stream-json) and the ACP
+//! agents Codex, OpenCode and Grok. Each agent is one `Agent` impl (in `harness/<kind>.rs`)
+//! plus one line in `AGENTS`.
 
 pub mod acp;
 pub mod claude;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use hubness_core::{AgentConfig, PermissionMode};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::task::JoinHandle;
 
+use crate::AppState;
+use crate::error::{ApiResult, HttpError};
+use crate::extensions::{Layout, McpStore};
+use crate::harness::{claude::ClaudeCode, codex::Codex, grok::Grok, opencode::Opencode};
 use crate::runtime::Turn;
 
-/// Registered agent kinds, in the order of the TS registry.
-pub const KINDS: &[&str] = &["opencode", "claude-code", "grok", "codex"];
+/// Registered agents in UI order (the order of the TS registry).
+pub(crate) static AGENTS: &[&dyn Agent] = &[&Opencode, &ClaudeCode, &Grok, &Codex];
+
+/// The agent new sessions get when none is chosen.
+pub const DEFAULT_KIND: &str = crate::harness::claude::CLAUDE;
+
+/// Cheap availability check of an agent, for pickers.
+#[derive(Debug, Clone)]
+pub struct AgentStatus {
+    pub available: bool,
+    pub detail: String,
+    pub version: Option<String>,
+    /// `None` when the agent has no sign-in of its own (or isn't installed).
+    pub signed_in: Option<bool>,
+}
+
+/// An agent's folders on a host home, for the sandbox: state it writes while it works (login,
+/// history, caches) and its own config, read-only — the agent runs that config outside the
+/// sandbox too. Only existing paths are mounted.
+#[derive(Debug, Default)]
+pub struct StatePaths {
+    pub writable: Vec<PathBuf>,
+    pub read_only: Vec<PathBuf>,
+}
+
+/// One agent: identity, harness data (status, models, the Harness page), where it keeps its
+/// config (MCP servers, skills, rules…) and state, and how a turn is started.
+pub(crate) trait Agent: Sync {
+    fn kind(&self) -> &'static str;
+    fn label(&self) -> &'static str;
+    /// How the model picker offers models: `options` (the agent's own list) or `search`.
+    fn model_style(&self) -> &'static str {
+        "search"
+    }
+    fn status(&self) -> BoxFuture<'_, AgentStatus>;
+    /// `{ models, options? }` for the model picker.
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value>;
+    /// The full info of the Harness page; `refresh` also re-reads what is cached for hours.
+    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, Value>;
+    /// Save the agent's default model in its own config.
+    fn set_default_model(&self, _model: Option<&str>) -> ApiResult<()> {
+        Err(HttpError::not_found("This agent has no default model setting"))
+    }
+    /// The CLI that manages provider accounts (`accountMode: providers`) with
+    /// `<cli> auth switch|logout <provider> <account>`.
+    fn accounts_cli(&self) -> Option<String> {
+        None
+    }
+    /// Where and in which format the agent keeps its MCP servers.
+    fn mcp_store(&self) -> McpStore;
+    /// The folders and files of skills, rules, subagents, commands and plugins.
+    fn extensions(&self, project: Option<&Path>) -> Layout;
+    /// Its folders on the home `h` (`data_dir`: the hub data, for legacy profiles).
+    fn state_paths(&self, h: &Path, data_dir: &Path) -> StatePaths;
+    /// Start a turn. `Err` — a message for the feed.
+    fn start(&self, turn: Arc<Turn>) -> Result<Started, String>;
+}
+
+pub(crate) fn find(kind: &str) -> Option<&'static dyn Agent> {
+    AGENTS.iter().copied().find(|a| a.kind() == kind)
+}
+
+/// The agent `kind`, or a 404.
+pub(crate) fn get(kind: &str) -> ApiResult<&'static dyn Agent> {
+    find(kind).ok_or_else(|| HttpError::not_found("Unknown agent"))
+}
 
 pub fn is_known(kind: &str) -> bool {
-    KINDS.contains(&kind)
+    find(kind).is_some()
 }
 
 /// Agent config of a new session: a registered agent; no mode → the hub default. New
@@ -75,12 +147,9 @@ pub type Started = (Arc<dyn RunHandle>, JoinHandle<()>);
 
 /// Start a turn with the session's agent. `Err` — a message for the feed.
 pub fn start(kind: &str, turn: Arc<Turn>) -> Result<Started, String> {
-    match kind {
-        "claude-code" => claude::start(turn),
-        "codex" => acp::start(&acp::CODEX, turn),
-        "opencode" => acp::start(&acp::OPENCODE, turn),
-        "grok" => acp::start(&acp::GROK, turn),
-        k => Err(format!("Agent “{k}” is not supported anymore — start a new session")),
+    match find(kind) {
+        Some(agent) => agent.start(turn),
+        None => Err(format!("Agent “{kind}” is not supported anymore — start a new session")),
     }
 }
 

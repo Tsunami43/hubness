@@ -2,19 +2,24 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use futures_util::future::BoxFuture;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 
+use crate::agents::{Agent, AgentStatus, Started, StatePaths};
 use crate::db::kv;
 use crate::error::{ApiResult, HttpError};
+use crate::extensions::{Layout, McpFormat, McpStore, Rules};
+use crate::runtime::Turn;
 use crate::{AppState, agents};
 
 use super::kit::*;
 
-pub(super) const CLAUDE: &str = "claude-code";
+pub(crate) const CLAUDE: &str = "claude-code";
 
 pub(super) fn claude_bin() -> String {
     agents::claude::claude_bin()
@@ -312,4 +317,138 @@ pub(super) async fn claude_harness(s: &AppState, refresh: bool) -> Value {
         "accountMode": "single", "limits": main_first(limits), "limitsAsOf": as_of,
         "models": models, "defaultModel": claude_default_model(), "defaultModelEdit": "options", "usage": null,
     })
+}
+
+// ---------- the agent ----------
+
+/// The config folder: CLAUDE_CONFIG_DIR, else ~/.claude.
+fn config_dir() -> PathBuf {
+    env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home().join(".claude"))
+}
+
+/// .claude.json (MCP servers): in CLAUDE_CONFIG_DIR when set, else in the home folder.
+fn mcp_file() -> PathBuf {
+    match env_dir("CLAUDE_CONFIG_DIR") {
+        Some(d) => d.join(".claude.json"),
+        None => home().join(".claude.json"),
+    }
+}
+
+/// What Claude Code writes while it works (transcripts, todos, login refresh…) — writable in the
+/// sandbox; the rest of its config folder (settings with hooks and the scripts they run, plugins,
+/// skills) and ~/.claude.json (MCP servers) stay read-only.
+const RUNTIME_DIRS: [&str; 17] = [
+    "projects",
+    "sessions",
+    "session-env",
+    "todos",
+    "tasks",
+    "plans",
+    "shell-snapshots",
+    "file-history",
+    "statsig",
+    "telemetry",
+    "debug",
+    "logs",
+    "ide",
+    "cache",
+    "paste-cache",
+    "image-cache",
+    "backups",
+];
+const RUNTIME_FILES: [&str; 3] = [".credentials.json", "history.jsonl", "stats-cache.json"];
+
+pub(crate) struct ClaudeCode;
+
+impl Agent for ClaudeCode {
+    fn kind(&self) -> &'static str {
+        CLAUDE
+    }
+
+    fn label(&self) -> &'static str {
+        "Claude Code"
+    }
+
+    fn model_style(&self) -> &'static str {
+        "options"
+    }
+
+    fn status(&self) -> BoxFuture<'_, AgentStatus> {
+        Box::pin(async {
+            let v = claude_version().await;
+            let detail = v.as_ref().map(|v| format!("CLI {v}")).unwrap_or_else(|| not_found(&claude_bin()));
+            AgentStatus {
+                available: v.is_some(),
+                detail,
+                version: parse_version(v.as_deref()),
+                signed_in: v.as_ref().map(|_| claude_signed_in()),
+            }
+        })
+    }
+
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            // the list the CLI shows in /model; "default" = no --model, so it isn't offered as a choice
+            let options: Vec<Value> = claude_model_list(s, false).await.into_iter().filter(|m| m["id"] != "default").collect();
+            json!({ "models": options.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), "options": options })
+        })
+    }
+
+    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, Value> {
+        Box::pin(claude_harness(s, refresh))
+    }
+
+    fn set_default_model(&self, model: Option<&str>) -> ApiResult<()> {
+        set_claude_default_model(model)
+    }
+
+    fn mcp_store(&self) -> McpStore {
+        McpStore { format: McpFormat::Claude, user_file: mcp_file(), transports: ALL_TRANSPORTS }
+    }
+
+    fn extensions(&self, project: Option<&Path>) -> Layout {
+        let base = config_dir();
+        let mut l = Layout::standard(&base, ".claude", project, ["skills", "agents", "commands"]);
+        l.rules.push(Rules::new("CLAUDE.md", base.join("CLAUDE.md"), "user"));
+        if let Some(pr) = project {
+            l.rules.push(Rules::new("CLAUDE.md", pr.join("CLAUDE.md"), "project"));
+            l.rules.push(Rules::new("CLAUDE.local.md", pr.join("CLAUDE.local.md"), "project"));
+        }
+        // installed plugins (plugins/installed_plugins.json, v1 or v2) and their skills
+        let enabled = read_json(&base.join("settings.json")).map(|s| s["enabledPlugins"].clone()).unwrap_or(Value::Null);
+        if let Some(installed) = read_json(&base.join("plugins").join("installed_plugins.json"))
+            .and_then(|j| j.get("plugins").and_then(Value::as_object).cloned())
+        {
+            for (id, v) in installed {
+                let rec = if v.is_array() { v[0].clone() } else { v };
+                let Some(install) = rec["installPath"].as_str() else { continue };
+                l.plugins.push(json!({
+                    "name": id, "version": rec["version"].as_str(), "enabled": enabled[&id] == true, "path": install, "scope": "plugin",
+                }));
+                l.skills.push((PathBuf::from(install).join("skills"), "plugin"));
+            }
+        }
+        l
+    }
+
+    fn state_paths(&self, h: &Path, data_dir: &Path) -> StatePaths {
+        let mut p = StatePaths::default();
+        // legacy CLAUDE_CONFIG_DIR profiles live in the hub data
+        let profiles = data_dir.join("claude-profiles");
+        let mut dirs = vec![h.join(".claude")];
+        dirs.extend(std::fs::read_dir(&profiles).into_iter().flatten().flatten().map(|e| e.path()));
+        for dir in dirs.into_iter().filter(|d| d.exists()) {
+            // a folder missing under a read-only one can't be created inside the sandbox
+            for d in RUNTIME_DIRS {
+                let _ = std::fs::create_dir_all(dir.join(d));
+            }
+            p.writable.extend(RUNTIME_DIRS.iter().chain(&RUNTIME_FILES).map(|e| dir.join(e)));
+        }
+        p.read_only.extend([h.join(".claude"), h.join(".claude.json"), profiles]);
+        p
+    }
+
+    fn start(&self, turn: Arc<Turn>) -> Result<Started, String> {
+        agents::claude::start(turn)
+    }
 }

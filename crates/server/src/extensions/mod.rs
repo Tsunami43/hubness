@@ -20,72 +20,21 @@ use serde_json::{Map, Value, json};
 use toml_edit::DocumentMut;
 
 use crate::AppState;
+use crate::agents::{self, AGENTS};
 use crate::db::projects;
 use crate::error::{ApiResult, HttpError};
 use crate::http::JsonBody;
-use crate::paths::home;
 
 use items::*;
 use mcp::*;
 
-const CLAUDE: &str = "claude-code";
-const CODEX: &str = "codex";
-const OPENCODE: &str = "opencode";
-const GROK: &str = "grok";
+pub(crate) use items::{Layout, Rules, cut};
+pub(crate) use mcp::{McpFormat, McpStore};
 
 /// The hub's own server: attached to every hub session by the hub itself.
 const BUILTIN_MCP: &str = "hub";
 
-// ---------- where the agents keep their config ----------
-
-fn env_dir(k: &str) -> Option<PathBuf> {
-    std::env::var(k).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-fn claude_dir() -> PathBuf {
-    env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home().join(".claude"))
-}
-
-fn claude_json() -> PathBuf {
-    match env_dir("CLAUDE_CONFIG_DIR") {
-        Some(d) => d.join(".claude.json"),
-        None => home().join(".claude.json"),
-    }
-}
-
-/// Codex's own folder: CODEX_HOME (an empty value counts as unset), else ~/.codex. The one
-/// place it is worked out.
-pub(crate) fn codex_home() -> PathBuf {
-    codex_home_in(&home())
-}
-
-/// `codex_home` for the home folder `h` (tests, the sandbox's mounts).
-pub(crate) fn codex_home_in(h: &Path) -> PathBuf {
-    env_dir("CODEX_HOME").unwrap_or_else(|| h.join(".codex"))
-}
-
-fn opencode_dir() -> PathBuf {
-    env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("opencode")
-}
-
-/// Grok's own folder: GROK_HOME (an empty value counts as unset), else ~/.grok. The one place
-/// it is worked out.
-pub(crate) fn grok_home() -> PathBuf {
-    grok_home_in(&home())
-}
-
-/// `grok_home` for the home folder `h` (tests, the sandbox's mounts).
-pub(crate) fn grok_home_in(h: &Path) -> PathBuf {
-    env_dir("GROK_HOME").unwrap_or_else(|| h.join(".grok"))
-}
-
-/// opencode.json, or opencode.jsonc when only that one exists.
-fn opencode_file() -> PathBuf {
-    let (json, jsonc) = (opencode_dir().join("opencode.json"), opencode_dir().join("opencode.jsonc"));
-    if !json.exists() && jsonc.exists() { jsonc } else { json }
-}
-
-fn p(path: &Path) -> String {
+pub(crate) fn p(path: &Path) -> String {
     crate::paths::to_string(path)
 }
 
@@ -228,7 +177,7 @@ async fn catalog_get(Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> 
 /// Every agent's extensions at once (the cross-agent Rules / Subagents / Commands / Plugins pages).
 async fn extensions_all(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
     let dir = project_dir(&s, &q)?;
-    let agents: Vec<Value> = crate::harness::LABELS.iter().map(|(kind, _, _)| extensions_of(kind, dir.as_deref())).collect();
+    let agents: Vec<Value> = AGENTS.iter().map(|a| extensions_of(*a, dir.as_deref())).collect();
     Ok(axum::Json(json!({ "agents": agents })))
 }
 
@@ -303,15 +252,15 @@ async fn extensions_route(
     UrlPath(kind): UrlPath<String>,
     Query(q): Query<ExtQuery>,
 ) -> ApiResult<axum::Json<Value>> {
-    let kind = agent_or_404(&kind)?;
+    let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
-    Ok(axum::Json(extensions_of(kind, dir.as_deref())))
+    Ok(axum::Json(extensions_of(agent, dir.as_deref())))
 }
 
 async fn rules_get(State(s): State<AppState>, UrlPath(kind): UrlPath<String>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
-    let kind = agent_or_404(&kind)?;
+    let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
-    let path = listed_rules(kind, dir.as_deref(), q.path.as_deref())?;
+    let path = listed_rules(agent, dir.as_deref(), q.path.as_deref())?;
     if !path.exists() {
         return Ok(axum::Json(json!({ "path": p(&path), "exists": false, "content": "" })));
     }
@@ -325,10 +274,10 @@ async fn rules_get(State(s): State<AppState>, UrlPath(kind): UrlPath<String>, Qu
 /// A skill, subagent or command file the listing names, read-only (markdown files only: an
 /// agent defined inside a JSON config is never served, the config may hold secrets).
 async fn file_get(State(s): State<AppState>, UrlPath(kind): UrlPath<String>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
-    let kind = agent_or_404(&kind)?;
+    let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
     let path = q.path.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| HttpError::bad_request("path is required"))?;
-    let ext = extensions_of(kind, dir.as_deref());
+    let ext = extensions_of(agent, dir.as_deref());
     let listed = ["skills", "agents", "commands"].iter().any(|k| ext[*k].as_array().is_some_and(|a| a.iter().any(|x| x["path"] == path)));
     if !listed || !path.ends_with(".md") {
         return Err(HttpError::new(403, "Not an extension file of this agent"));
@@ -355,9 +304,9 @@ async fn rules_put(
     Query(q): Query<ExtQuery>,
     JsonBody(b): JsonBody<RulesBody>,
 ) -> ApiResult<axum::Json<Value>> {
-    let kind = agent_or_404(&kind)?;
+    let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
-    let path = listed_rules(kind, dir.as_deref(), q.path.as_deref())?;
+    let path = listed_rules(agent, dir.as_deref(), q.path.as_deref())?;
     if b.content.len() as u64 > MAX_RULES {
         return Err(HttpError::new(413, "content: at most 1 MB"));
     }
@@ -401,15 +350,16 @@ mod tests {
             headers: vec![("Authorization".into(), "t".into())],
             enabled: true,
         };
-        put_def(CODEX, &file, &def).expect("put");
-        assert!(remove_def(CODEX, &file, "a").expect("remove"));
+        let codex = agents::get("codex").expect("codex").mcp_store().format;
+        put_def(codex, &file, &def).expect("put");
+        assert!(remove_def(codex, &file, "a").expect("remove"));
         let text = std::fs::read_to_string(&file).expect("read");
         assert!(text.contains("# top") && text.contains("# keep me") && text.contains("[profiles.p]"), "{text}");
         assert!(!text.contains("mcp_servers.a"), "{text}");
-        let defs = read_user(CODEX, &file).expect("read");
+        let defs = read_user(codex, &file).expect("read");
         assert_eq!(defs, vec![def]);
         assert!(std::fs::read_to_string(dir.path().join("config.toml.hubness.bak")).expect("bak").contains("[mcp_servers.a]"));
         std::fs::write(&file, "broken = \n").expect("write");
-        assert_eq!(put_def(CODEX, &file, &defs[0]).map_err(|e| e.status.as_u16()), Err(409));
+        assert_eq!(put_def(codex, &file, &defs[0]).map_err(|e| e.status.as_u16()), Err(409));
     }
 }

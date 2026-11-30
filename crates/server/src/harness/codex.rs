@@ -1,10 +1,16 @@
 //! Codex (via codex-acp): installed adapter and CLI, sign-in method, update commands.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::agents::{Agent, AgentStatus, Started, StatePaths, acp};
+use crate::environments::config_in;
+use crate::extensions::{Layout, McpFormat, McpStore, Rules};
+use crate::runtime::Turn;
 
 use super::kit::*;
 
@@ -54,8 +60,9 @@ pub(super) fn codex_install_command(acp: &str) -> String {
     format!("npm i -g {CODEX_ACP_PKG}@{acp} {CODEX_CLI_PKG}@{CODEX_CLI_VERSION}")
 }
 
+/// Codex's own folder: CODEX_HOME, else ~/.codex.
 pub(super) fn codex_dir() -> PathBuf {
-    crate::extensions::codex_home()
+    codex_home_in(&home())
 }
 
 /// How Codex is authenticated: ChatGPT subscription (auth.json) or an API key.
@@ -119,4 +126,90 @@ pub(super) async fn codex_harness(s: &AppState) -> Value {
         "accountMode": "single", "limits": null, "limitsAsOf": null,
         "models": models, "defaultModel": null, "defaultModelEdit": null, "usage": null,
     })
+}
+
+// ---------- the agent ----------
+
+/// Codex's own folder on the home `h`: CODEX_HOME, else <h>/.codex.
+fn codex_home_in(h: &Path) -> PathBuf {
+    env_dir("CODEX_HOME").unwrap_or_else(|| h.join(".codex"))
+}
+
+pub(crate) struct Codex;
+
+impl Agent for Codex {
+    fn kind(&self) -> &'static str {
+        CODEX
+    }
+
+    fn label(&self) -> &'static str {
+        "Codex"
+    }
+
+    fn status(&self) -> BoxFuture<'_, AgentStatus> {
+        Box::pin(async {
+            let (acp, custom, installed) = codex_ready();
+            let method = codex_auth();
+            let detail = match (&installed, method) {
+                (None, _) => "Not installed — see Harness".to_string(),
+                (Some(_), Some(_)) => format!("codex-acp {}", acp.unwrap_or_default()),
+                (Some(_), None) => "Not signed in — see Harness".to_string(),
+            };
+            AgentStatus {
+                available: installed.is_some() && method.is_some(),
+                detail,
+                version: installed.clone().filter(|_| !custom),
+                signed_in: installed.map(|_| method.is_some()),
+            }
+        })
+    }
+
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value> {
+        Box::pin(async move { json!({ "models": kv_models(s, CODEX) }) })
+    }
+
+    fn harness<'a>(&'a self, s: &'a AppState, _refresh: bool) -> BoxFuture<'a, Value> {
+        Box::pin(codex_harness(s))
+    }
+
+    fn mcp_store(&self) -> McpStore {
+        McpStore {
+            format: McpFormat::Toml { headers: "http_headers", project_file: ".codex/config.toml" },
+            user_file: codex_dir().join("config.toml"),
+            transports: &["stdio", "http"],
+        }
+    }
+
+    fn extensions(&self, project: Option<&Path>) -> Layout {
+        let base = codex_dir();
+        let mut l = Layout::default();
+        l.skills.push((base.join("skills"), "user"));
+        if let Some(pr) = project {
+            l.skills.push((pr.join(".codex").join("skills"), "project"));
+            l.skills.push((pr.join(".agents").join("skills"), "project"));
+        }
+        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), "user"));
+        l.rules.push(Rules::new("AGENTS.override.md", base.join("AGENTS.override.md"), "user").if_exists());
+        if let Some(pr) = project {
+            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), "project"));
+        }
+        l.commands.push((base.join("prompts"), "user"));
+        l
+    }
+
+    fn state_paths(&self, h: &Path, _data_dir: &Path) -> StatePaths {
+        let codex = codex_home_in(h);
+        // MCP servers and notify commands, instructions, approval rules, prompts, skills
+        let read_only = config_in(
+            &codex,
+            &["config.toml", "AGENTS.md"],
+            &["rules", "prompts", "skills"],
+            &["AGENTS.override.md", "hooks.json", "plugins"],
+        );
+        StatePaths { writable: vec![codex], read_only }
+    }
+
+    fn start(&self, turn: Arc<Turn>) -> Result<Started, String> {
+        acp::start(&acp::CODEX, turn)
+    }
 }

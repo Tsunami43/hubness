@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::agents::Agent;
 use crate::error::{ApiResult, HttpError};
 
 use super::*;
@@ -26,7 +27,7 @@ pub(super) fn read_head(path: &Path, max: u64) -> String {
     }
 }
 
-pub(super) fn cut(s: &str, n: usize) -> String {
+pub(crate) fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
@@ -135,127 +136,52 @@ pub(super) fn is_dir(path: &Path) -> bool {
 }
 
 /// A folder of extensions and its scope.
-pub(super) type Dir = (PathBuf, &'static str);
+pub(crate) type Dir = (PathBuf, &'static str);
 
 /// A rules file: label, path, scope, listed only when present.
-pub(super) struct Rules {
+pub(crate) struct Rules {
     label: &'static str,
     path: PathBuf,
     scope: &'static str,
     if_exists: bool,
 }
 
-#[derive(Default)]
-pub(super) struct Layout {
-    pub(super) skills: Vec<Dir>,
-    rules: Vec<Rules>,
-    agents: Vec<Dir>,
-    commands: Vec<Dir>,
-    /// From the agent's own config: agents listed in it, plugins and their skills.
-    more_agents: Vec<Value>,
-    plugins: Vec<Value>,
-}
-
-pub(super) fn rules(label: &'static str, path: PathBuf, scope: &'static str) -> Rules {
-    Rules { label, path, scope, if_exists: false }
-}
-
-pub(super) fn layout(kind: &str, project: Option<&Path>) -> Layout {
-    let mut l = Layout::default();
-    match kind {
-        CLAUDE => {
-            let base = claude_dir();
-            for (dirs, name) in [(&mut l.skills, "skills"), (&mut l.agents, "agents"), (&mut l.commands, "commands")] {
-                dirs.push((base.join(name), "user"));
-                if let Some(pr) = project {
-                    dirs.push((pr.join(".claude").join(name), "project"));
-                }
-            }
-            l.rules.push(rules("CLAUDE.md", base.join("CLAUDE.md"), "user"));
-            if let Some(pr) = project {
-                l.rules.push(rules("CLAUDE.md", pr.join("CLAUDE.md"), "project"));
-                l.rules.push(rules("CLAUDE.local.md", pr.join("CLAUDE.local.md"), "project"));
-            }
-            // installed plugins (plugins/installed_plugins.json, v1 or v2) and their skills
-            let enabled =
-                crate::harness::read_json(&base.join("settings.json")).map(|s| s["enabledPlugins"].clone()).unwrap_or(Value::Null);
-            if let Some(installed) = crate::harness::read_json(&base.join("plugins").join("installed_plugins.json"))
-                .and_then(|j| j.get("plugins").and_then(Value::as_object).cloned())
-            {
-                for (id, v) in installed {
-                    let rec = if v.is_array() { v[0].clone() } else { v };
-                    let Some(install) = rec["installPath"].as_str() else { continue };
-                    l.plugins.push(json!({
-                        "name": id, "version": rec["version"].as_str(), "enabled": enabled[&id] == true, "path": install, "scope": "plugin",
-                    }));
-                    l.skills.push((PathBuf::from(install).join("skills"), "plugin"));
-                }
-            }
-        }
-        CODEX => {
-            let base = codex_home();
-            l.skills.push((base.join("skills"), "user"));
-            if let Some(pr) = project {
-                l.skills.push((pr.join(".codex").join("skills"), "project"));
-                l.skills.push((pr.join(".agents").join("skills"), "project"));
-            }
-            l.rules.push(rules("AGENTS.md", base.join("AGENTS.md"), "user"));
-            l.rules.push(Rules { label: "AGENTS.override.md", path: base.join("AGENTS.override.md"), scope: "user", if_exists: true });
-            if let Some(pr) = project {
-                l.rules.push(rules("AGENTS.md", pr.join("AGENTS.md"), "project"));
-            }
-            l.commands.push((base.join("prompts"), "user"));
-        }
-        OPENCODE => {
-            let base = opencode_dir();
-            for (dirs, name) in [(&mut l.skills, "skill"), (&mut l.agents, "agent"), (&mut l.commands, "command")] {
-                dirs.push((base.join(name), "user"));
-                dirs.push((base.join(format!("{name}s")), "user"));
-                if let Some(pr) = project {
-                    dirs.push((pr.join(".opencode").join(name), "project"));
-                    dirs.push((pr.join(".opencode").join(format!("{name}s")), "project"));
-                }
-            }
-            l.rules.push(rules("AGENTS.md", base.join("AGENTS.md"), "user"));
-            if let Some(pr) = project {
-                l.rules.push(rules("AGENTS.md", pr.join("AGENTS.md"), "project"));
-            }
-            // agents and plugins listed in the config itself
-            let file = opencode_file();
-            let cfg = crate::harness::read_json(&file).unwrap_or(Value::Null);
-            if let Some(agents) = cfg["agent"].as_object() {
-                for (name, a) in agents {
-                    if !a.is_object() {
-                        continue;
-                    }
-                    l.more_agents.push(json!({
-                        "name": name,
-                        "description": a["description"].as_str().map(|d| cut(d, 1000)).unwrap_or_default(),
-                        "model": a["model"].as_str(),
-                        "path": p(&file),
-                        "scope": "user",
-                    }));
-                }
-            }
-            for name in cfg["plugin"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                l.plugins.push(json!({ "name": name, "version": null, "enabled": true, "path": p(&file), "scope": "user" }));
-            }
-        }
-        _ => {
-            let base = grok_home();
-            for (dirs, name) in [(&mut l.skills, "skills"), (&mut l.agents, "agents"), (&mut l.commands, "commands")] {
-                dirs.push((base.join(name), "user"));
-                if let Some(pr) = project {
-                    dirs.push((pr.join(".grok").join(name), "project"));
-                }
-            }
-            l.rules.push(rules("AGENTS.md", base.join("AGENTS.md"), "user"));
-            if let Some(pr) = project {
-                l.rules.push(rules("AGENTS.md", pr.join("AGENTS.md"), "project"));
-            }
-        }
+impl Rules {
+    pub(crate) fn new(label: &'static str, path: PathBuf, scope: &'static str) -> Self {
+        Rules { label, path, scope, if_exists: false }
     }
-    l
+
+    /// Listed only when the file exists.
+    pub(crate) fn if_exists(self) -> Self {
+        Rules { if_exists: true, ..self }
+    }
+}
+
+/// Where an agent keeps its extensions (`Agent::extensions`).
+#[derive(Default)]
+pub(crate) struct Layout {
+    pub(crate) skills: Vec<Dir>,
+    pub(crate) rules: Vec<Rules>,
+    pub(crate) agents: Vec<Dir>,
+    pub(crate) commands: Vec<Dir>,
+    /// From the agent's own config: agents listed in it, plugins and their skills.
+    pub(crate) more_agents: Vec<Value>,
+    pub(crate) plugins: Vec<Value>,
+}
+
+impl Layout {
+    /// The `name` folders of skills, subagents and commands under the user config `base`
+    /// and under `<project>/<project_dir>` (the layout Claude Code and Grok share).
+    pub(crate) fn standard(base: &Path, project_dir: &str, project: Option<&Path>, names: [&str; 3]) -> Self {
+        let mut l = Layout::default();
+        for (dirs, name) in [(&mut l.skills, names[0]), (&mut l.agents, names[1]), (&mut l.commands, names[2])] {
+            dirs.push((base.join(name), "user"));
+            if let Some(pr) = project {
+                dirs.push((pr.join(project_dir).join(name), "project"));
+            }
+        }
+        l
+    }
 }
 
 pub(super) fn skills_in((dir, scope): &Dir) -> Vec<Value> {
@@ -334,12 +260,12 @@ pub(super) fn rules_of(l: &Layout) -> Vec<Value> {
         .collect()
 }
 
-pub(super) fn extensions_of(kind: &str, project: Option<&Path>) -> Value {
-    let l = layout(kind, project);
+pub(super) fn extensions_of(agent: &dyn Agent, project: Option<&Path>) -> Value {
+    let l = agent.extensions(project);
     let mut agents: Vec<Value> = l.agents.iter().flat_map(agents_in).collect();
     agents.extend(l.more_agents.iter().cloned());
     json!({
-        "kind": kind,
+        "kind": agent.kind(),
         "skills": l.skills.iter().flat_map(skills_in).collect::<Vec<_>>(),
         "rules": rules_of(&l),
         "agents": agents,
@@ -349,9 +275,9 @@ pub(super) fn extensions_of(kind: &str, project: Option<&Path>) -> Value {
 }
 
 /// Only a rules file the listing names can be opened or saved — never an arbitrary path.
-pub(super) fn listed_rules(kind: &str, project: Option<&Path>, path: Option<&str>) -> ApiResult<PathBuf> {
+pub(super) fn listed_rules(agent: &dyn Agent, project: Option<&Path>, path: Option<&str>) -> ApiResult<PathBuf> {
     let path = path.filter(|p| !p.is_empty()).ok_or_else(|| HttpError::bad_request("path is required"))?;
-    let l = layout(kind, project);
+    let l = agent.extensions(project);
     rules_of(&l)
         .iter()
         .find(|r| r["path"] == path)

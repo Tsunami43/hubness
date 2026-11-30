@@ -663,7 +663,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 /// The session folder moved: Claude Code continues the same session if its transcript is
 /// copied into the folder of the new path (other agents get a summary instead).
 fn relocate(db: &Connection, s: &Session, from: &str, to: &str) -> bool {
-    if s.agent.kind != "claude-code" {
+    if s.agent.kind != crate::harness::claude::CLAUDE {
         return false;
     }
     let Some(sid) = &s.agent_session_id else { return false };

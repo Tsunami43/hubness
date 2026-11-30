@@ -160,6 +160,14 @@ pub(super) fn env_set(k: &str) -> bool {
     std::env::var(k).is_ok_and(|v| !v.is_empty())
 }
 
+/// A folder from the environment (an empty value counts as unset).
+pub(super) fn env_dir(k: &str) -> Option<PathBuf> {
+    std::env::var(k).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The transports most agents support.
+pub(super) const ALL_TRANSPORTS: &[&str] = &["stdio", "http", "sse"];
+
 /// Models an ACP agent declared in its last session (stored in kv).
 pub(super) fn kv_models(s: &AppState, kind: &str) -> Vec<String> {
     s.db().ok().and_then(|db| kv::get::<Vec<String>>(&db, &models_key(kind)).ok().flatten()).unwrap_or_default()
