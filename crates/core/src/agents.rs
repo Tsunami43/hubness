@@ -90,6 +90,17 @@ impl HarnessActionId {
             Self::Logout => "logout",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "install" => Self::Install,
+            "update" => Self::Update,
+            "login" => Self::Login,
+            "login-console" => Self::LoginConsole,
+            "logout" => Self::Logout,
+            _ => return None,
+        })
+    }
 }
 
 /// Harness action: install, update, login, logout.

@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hubness_core::{
-    AgentConfig, ApiError, AuthStatus, GitCredentialInfo, GlobalStreamMsg, LoginResponse, PermissionMode, Project, Session,
-    SessionStreamMsg, SshBinding, SshConnection, SshTestResult,
+    AccountOpResult, AgentConfig, AgentModelsResponse, AgentsResponse, ApiError, AuthStatus, GitCredentialInfo, GlobalStreamMsg,
+    HarnessActionId, HarnessExtensions, HarnessExtensionsAll, HarnessOneResponse, HarnessResponse, JobInfo, LoginResponse,
+    McpCatalogResponse, McpResponse, McpServerInput, PermissionMode, Project, RulesFileContent, Session, SessionStreamMsg, SkillContent,
+    SkillCreateInput, SkillImportInput, SkillImportPreview, SkillsResponse, SshBinding, SshConnection, SshTestResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -152,8 +154,7 @@ impl Client {
     }
 
     pub async fn default_agent(&self) -> anyhow::Result<String> {
-        let v: Value = self.get("/agents").await?;
-        Ok(v["defaultKind"].as_str().unwrap_or("claude-code").to_string())
+        Ok(self.agents().await?.default_kind)
     }
 
     /// A new chat (or project session) with the agent; `prompt` starts the first turn.
@@ -256,6 +257,160 @@ impl Client {
 
     pub async fn archive(&self, session_id: &str) -> anyhow::Result<Session> {
         self.send(reqwest::Method::POST, &format!("/sessions/{session_id}/archive"), &json!({})).await
+    }
+
+    // ---------- harness: agents, versions, accounts, models ----------
+
+    /// The registered agents (cheap availability check) and the default one.
+    pub async fn agents(&self) -> anyhow::Result<AgentsResponse> {
+        self.get("/agents").await
+    }
+
+    /// The models an agent offers in the model picker.
+    pub async fn agent_models(&self, kind: &str) -> anyhow::Result<AgentModelsResponse> {
+        self.get(&format!("/agents/{}/models", seg(kind))).await
+    }
+
+    /// Every harness at once; `refresh` also re-checks the latest versions online.
+    pub async fn harness_all(&self, refresh: bool) -> anyhow::Result<HarnessResponse> {
+        self.get(&format!("/harness{}", if refresh { "?refresh=1" } else { "" })).await
+    }
+
+    /// One harness (the Harness page tab of an agent).
+    pub async fn harness(&self, kind: &str, refresh: bool) -> anyhow::Result<HarnessOneResponse> {
+        self.get(&format!("/harness/{}{}", seg(kind), if refresh { "?refresh=1" } else { "" })).await
+    }
+
+    /// Set (or with `None` clear) the agent's own default model.
+    pub async fn set_default_model(&self, kind: &str, model: Option<&str>) -> anyhow::Result<()> {
+        self.send::<Value, _>(reqwest::Method::PUT, &format!("/harness/{}/default-model", seg(kind)), &json!({ "model": model }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Run one of the harness's own actions (install, update, login…) as a terminal job.
+    pub async fn harness_action(&self, kind: &str, action: HarnessActionId, cols: u16, rows: u16) -> anyhow::Result<JobInfo> {
+        let path = format!("/harness/{}/actions/{}", seg(kind), action.as_str());
+        self.send(reqwest::Method::POST, &path, &json!({ "cols": cols, "rows": rows })).await
+    }
+
+    /// Switch to or sign out of a provider account (`accountMode: providers`); `op` is
+    /// `switch` or `logout`.
+    pub async fn account_op(&self, kind: &str, provider: &str, account: &str, op: &str) -> anyhow::Result<AccountOpResult> {
+        let path = format!("/harness/{}/accounts/{}/{}/{}", seg(kind), seg(provider), seg(account), seg(op));
+        self.send(reqwest::Method::POST, &path, &json!({})).await
+    }
+
+    // ---------- harness: MCP servers ----------
+
+    /// The matrix "MCP server × agent" from the agents' own configs (and a project's).
+    pub async fn mcp(&self, project: Option<&str>) -> anyhow::Result<McpResponse> {
+        self.get(&with_project("/harness/mcp", project)).await
+    }
+
+    /// Add a server to (or replace it in) the selected agents' user configs.
+    pub async fn mcp_add(&self, input: &McpServerInput, project: Option<&str>) -> anyhow::Result<McpResponse> {
+        self.send(reqwest::Method::POST, &with_project("/harness/mcp", project), input).await
+    }
+
+    /// Copy a server to one more agent.
+    pub async fn mcp_connect(&self, name: &str, kind: &str, project: Option<&str>) -> anyhow::Result<McpResponse> {
+        self.send(reqwest::Method::PUT, &with_project(&format!("/harness/mcp/{}/agents/{}", seg(name), seg(kind)), project), &json!({}))
+            .await
+    }
+
+    /// Remove a server from one agent's user config.
+    pub async fn mcp_disconnect(&self, name: &str, kind: &str, project: Option<&str>) -> anyhow::Result<McpResponse> {
+        let path = with_project(&format!("/harness/mcp/{}/agents/{}", seg(name), seg(kind)), project);
+        self.send(reqwest::Method::DELETE, &path, &json!({})).await
+    }
+
+    /// Remove a server from every agent's user config.
+    pub async fn mcp_delete(&self, name: &str, project: Option<&str>) -> anyhow::Result<McpResponse> {
+        self.send(reqwest::Method::DELETE, &with_project(&format!("/harness/mcp/{}", seg(name)), project), &json!({})).await
+    }
+
+    /// Search the MCP catalog (an empty query lists the popular servers).
+    pub async fn mcp_catalog(&self, q: &str, cursor: Option<&str>) -> anyhow::Result<McpCatalogResponse> {
+        let mut path = format!("/harness/mcp/catalog?q={}", seg(q));
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={}", seg(c)));
+        }
+        self.get(&path).await
+    }
+
+    // ---------- harness: extensions and skills ----------
+
+    /// Every agent's extensions (skills, rules files, subagents, commands, plugins).
+    pub async fn extensions_all(&self, project: Option<&str>) -> anyhow::Result<HarnessExtensionsAll> {
+        self.get(&with_project("/harness/extensions", project)).await
+    }
+
+    /// One agent's extensions.
+    pub async fn extensions(&self, kind: &str, project: Option<&str>) -> anyhow::Result<HarnessExtensions> {
+        self.get(&with_project(&format!("/harness/{}/extensions", seg(kind)), project)).await
+    }
+
+    /// A rules file the agent's listing names.
+    pub async fn rules(&self, kind: &str, path: &str, project: Option<&str>) -> anyhow::Result<RulesFileContent> {
+        self.get(&with_project(&format!("/harness/{}/rules?path={}", seg(kind), seg(path)), project)).await
+    }
+
+    /// Save a rules file the agent's listing names.
+    pub async fn save_rules(&self, kind: &str, path: &str, content: &str, project: Option<&str>) -> anyhow::Result<RulesFileContent> {
+        let path = with_project(&format!("/harness/{}/rules?path={}", seg(kind), seg(path)), project);
+        self.send(reqwest::Method::PUT, &path, &json!({ "content": content })).await
+    }
+
+    /// A skill, subagent or command file the agent's listing names (read-only).
+    pub async fn extension_file(&self, kind: &str, path: &str, project: Option<&str>) -> anyhow::Result<RulesFileContent> {
+        self.get(&with_project(&format!("/harness/{}/file?path={}", seg(kind), seg(path)), project)).await
+    }
+
+    /// The matrix "skill × agent".
+    pub async fn skills(&self, project: Option<&str>) -> anyhow::Result<SkillsResponse> {
+        self.get(&with_project("/harness/skills", project)).await
+    }
+
+    /// A skill's SKILL.md and files: the best copy, or `agent`'s.
+    pub async fn skill(&self, name: &str, agent: Option<&str>, project: Option<&str>) -> anyhow::Result<SkillContent> {
+        let mut path = format!("/harness/skills/{}", seg(name));
+        if let Some(a) = agent {
+            path.push_str(&format!("?agent={}", seg(a)));
+        }
+        self.get(&with_project(&path, project)).await
+    }
+
+    /// A new skill in the selected agents' user folders.
+    pub async fn skill_create(&self, input: &SkillCreateInput, project: Option<&str>) -> anyhow::Result<SkillsResponse> {
+        self.send(reqwest::Method::POST, &with_project("/harness/skills", project), input).await
+    }
+
+    /// Clone a git repository and list the skills in it.
+    pub async fn skill_import_preview(&self, url: &str) -> anyhow::Result<SkillImportPreview> {
+        self.send(reqwest::Method::POST, "/harness/skills/import/preview", &json!({ "url": url })).await
+    }
+
+    /// Install skills of a previewed repository.
+    pub async fn skill_import(&self, input: &SkillImportInput, project: Option<&str>) -> anyhow::Result<SkillsResponse> {
+        self.send(reqwest::Method::POST, &with_project("/harness/skills/import", project), input).await
+    }
+
+    /// Copy a skill to one more agent.
+    pub async fn skill_connect(&self, name: &str, kind: &str, project: Option<&str>) -> anyhow::Result<SkillsResponse> {
+        let path = with_project(&format!("/harness/skills/{}/agents/{}", seg(name), seg(kind)), project);
+        self.send(reqwest::Method::PUT, &path, &json!({})).await
+    }
+
+    /// Move one agent's copy of a skill into the hub trash.
+    pub async fn skill_disconnect(&self, name: &str, kind: &str, project: Option<&str>) -> anyhow::Result<SkillsResponse> {
+        let path = with_project(&format!("/harness/skills/{}/agents/{}", seg(name), seg(kind)), project);
+        self.send(reqwest::Method::DELETE, &path, &json!({})).await
+    }
+
+    /// Move every user copy of a skill into the hub trash.
+    pub async fn skill_delete(&self, name: &str, project: Option<&str>) -> anyhow::Result<SkillsResponse> {
+        self.send(reqwest::Method::DELETE, &with_project(&format!("/harness/skills/{}", seg(name)), project), &json!({})).await
     }
 
     /// Subscribe to an SSE stream: messages arrive on the returned channel until the stream
@@ -366,6 +521,14 @@ fn seg(s: &str) -> String {
         .collect()
 }
 
+/// `path` with `project=<id>` added to its query (unchanged without a project).
+fn with_project(path: &str, project: Option<&str>) -> String {
+    match project.filter(|p| !p.is_empty()) {
+        Some(id) => format!("{path}{}project={}", if path.contains('?') { '&' } else { '?' }, seg(id)),
+        None => path.to_string(),
+    }
+}
+
 /// The body of `PUT /projects/:id/ssh` and `/groups/:id/ssh`.
 fn bindings_body(bindings: &[(String, String)]) -> Value {
     json!({ "bindings": bindings.iter().map(|(id, note)| json!({ "connectionId": id, "note": note })).collect::<Vec<_>>() })
@@ -373,7 +536,15 @@ fn bindings_body(bindings: &[(String, String)]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseBuffer, parse_event};
+    use super::{SseBuffer, parse_event, with_project};
+
+    #[test]
+    fn project_query() {
+        assert_eq!(with_project("/harness/mcp", None), "/harness/mcp");
+        assert_eq!(with_project("/harness/mcp", Some("")), "/harness/mcp");
+        assert_eq!(with_project("/harness/mcp", Some("a b")), "/harness/mcp?project=a%20b");
+        assert_eq!(with_project("/harness/x/rules?path=%2Fa", Some("p")), "/harness/x/rules?path=%2Fa&project=p");
+    }
 
     #[test]
     fn sse_events() {
