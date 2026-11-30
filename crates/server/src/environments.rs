@@ -68,35 +68,11 @@ pub fn project_sandbox(db: &Connection, p: &Project) -> rusqlite::Result<bool> {
     Ok(saved_runtime(db, &p.id)?.sandbox.unwrap_or_else(sandbox_available))
 }
 
-/// What Claude Code writes while it works (transcripts, todos, login refresh…) — writable in the
-/// sandbox; the rest of its config folder (settings with hooks and the scripts they run, plugins,
-/// skills) and ~/.claude.json (MCP servers) stay read-only.
-const CLAUDE_RUNTIME_DIRS: [&str; 17] = [
-    "projects",
-    "sessions",
-    "session-env",
-    "todos",
-    "tasks",
-    "plans",
-    "shell-snapshots",
-    "file-history",
-    "statsig",
-    "telemetry",
-    "debug",
-    "logs",
-    "ide",
-    "cache",
-    "paste-cache",
-    "image-cache",
-    "backups",
-];
-const CLAUDE_RUNTIME_FILES: [&str; 3] = [".credentials.json", "history.jsonl", "stats-cache.json"];
-
 /// Config that lies inside a writable state folder (Codex, Grok): `files` and `dirs` are created
 /// when missing — empty means no config — so a sandboxed agent can't be the one to create them.
 /// shortcut: `optional` entries (an empty one would change behaviour) are protected only once
 /// they exist; upgrade to a list of the CLI's runtime files once its layout is pinned.
-fn config_in(dir: &Path, files: &[&str], dirs: &[&str], optional: &[&str]) -> Vec<PathBuf> {
+pub(crate) fn config_in(dir: &Path, files: &[&str], dirs: &[&str], optional: &[&str]) -> Vec<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
     if dir.exists() {
         for f in files {
@@ -114,36 +90,13 @@ fn config_in(dir: &Path, files: &[&str], dirs: &[&str], optional: &[&str]) -> Ve
 /// projects, the user's terminal). Sorted so a folder comes before what lies in it: the deeper
 /// mount wins, and for the same path read-only wins.
 fn agent_mounts(h: &Path, config: &Config) -> Vec<(&'static str, PathBuf)> {
-    let codex = crate::extensions::codex_home_in(h);
-    let grok = crate::extensions::grok_home_in(h);
     let mut rw: Vec<PathBuf> = [".cache", ".npm", ".bun"].iter().map(|d| h.join(d)).collect();
     let mut ro: Vec<PathBuf> = Vec::new();
-    // claude-code (legacy CLAUDE_CONFIG_DIR profiles live in the hub data)
-    let profiles = config.data_dir.join("claude-profiles");
-    let mut claude_dirs = vec![h.join(".claude")];
-    claude_dirs.extend(std::fs::read_dir(&profiles).into_iter().flatten().flatten().map(|e| e.path()));
-    for dir in claude_dirs.into_iter().filter(|d| d.exists()) {
-        // a folder missing under a read-only one can't be created inside the sandbox
-        for d in CLAUDE_RUNTIME_DIRS {
-            let _ = std::fs::create_dir_all(dir.join(d));
-        }
-        rw.extend(CLAUDE_RUNTIME_DIRS.iter().chain(&CLAUDE_RUNTIME_FILES).map(|e| dir.join(e)));
+    for agent in crate::agents::AGENTS {
+        let paths = agent.state_paths(h, &config.data_dir);
+        rw.extend(paths.writable);
+        ro.extend(paths.read_only);
     }
-    ro.extend([h.join(".claude"), h.join(".claude.json"), profiles]);
-    // codex: MCP servers and notify commands, instructions, approval rules, prompts, skills
-    ro.extend(config_in(
-        &codex,
-        &["config.toml", "AGENTS.md"],
-        &["rules", "prompts", "skills"],
-        &["AGENTS.override.md", "hooks.json", "plugins"],
-    ));
-    rw.push(codex);
-    // opencode: config, plugins, agents — and the tools it downloads into bin and runs outside the sandbox too
-    rw.extend([".local/share/opencode", ".local/state/opencode"].iter().map(|d| h.join(d)));
-    ro.extend([".config/opencode", ".local/share/opencode/bin"].iter().map(|d| h.join(d)));
-    // grok: MCP servers, instructions, skills, subagents, commands
-    ro.extend(config_in(&grok, &["config.toml", "AGENTS.md"], &["skills", "agents", "commands"], &[]));
-    rw.push(grok);
     let mut all: Vec<(&'static str, PathBuf)> =
         rw.into_iter().map(|p| ("--bind", p)).chain(ro.into_iter().map(|p| ("--ro-bind", p))).filter(|(_, p)| p.exists()).collect();
     all.sort_by_key(|a| paths::to_string(&a.1));

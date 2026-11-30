@@ -8,10 +8,32 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, Item, Table, value};
 
+use crate::agents::{self, AGENTS, Agent};
 use crate::error::{ApiResult, HttpError};
-use crate::harness::LABELS;
 
 use super::*;
+
+// ---------- where an agent keeps its servers ----------
+
+/// The format of an agent's MCP config.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum McpFormat {
+    /// `.claude.json` (`mcpServers`), the project's `.mcp.json`, and the CLI's local scope
+    /// under `projects[<path>]` of the user file.
+    Claude,
+    /// `opencode.json` (`mcp`), also in the project folder.
+    Opencode,
+    /// `config.toml` (`[mcp_servers]`); `headers` names the header table (Codex `http_headers`,
+    /// Grok `headers`), `project_file` the config inside a project folder.
+    Toml { headers: &'static str, project_file: &'static str },
+}
+
+/// An agent's MCP store: the format, the user config file and the transports it supports.
+pub(crate) struct McpStore {
+    pub(crate) format: McpFormat,
+    pub(crate) user_file: PathBuf,
+    pub(crate) transports: &'static [&'static str],
+}
 
 // ---------- MCP definitions ----------
 
@@ -128,17 +150,9 @@ pub(super) fn opencode_value(d: &McpDef) -> Value {
     Value::Object(m)
 }
 
-pub(super) fn json_defs(servers: Option<&Value>, kind: &str) -> Vec<McpDef> {
+pub(super) fn json_defs(servers: Option<&Value>, def: fn(&str, &Value) -> McpDef) -> Vec<McpDef> {
     let Some(m) = servers.and_then(Value::as_object) else { return vec![] };
-    m.iter()
-        .filter(|(_, v)| v.is_object())
-        .map(|(name, v)| if kind == CLAUDE { claude_def(name, v) } else { opencode_def(name, v) })
-        .collect()
-}
-
-/// The header map of a TOML server: Codex `http_headers`, Grok `headers`.
-pub(super) fn headers_key(kind: &str) -> &'static str {
-    if kind == CODEX { "http_headers" } else { "headers" }
+    m.iter().filter(|(_, v)| v.is_object()).map(|(name, v)| def(name, v)).collect()
 }
 
 pub(super) fn toml_str(item: Option<&Item>) -> Option<String> {
@@ -155,7 +169,8 @@ pub(super) fn toml_map(item: Option<&Item>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-pub(super) fn toml_defs(doc: &DocumentMut, kind: &str) -> Vec<McpDef> {
+/// Servers of a TOML config; `headers` is the header table's key.
+pub(super) fn toml_defs(doc: &DocumentMut, headers: &str) -> Vec<McpDef> {
     let Some(servers) = doc.get("mcp_servers").and_then(Item::as_table_like) else { return vec![] };
     let disabled = toml_list(doc.get("disabled_mcp_servers"));
     servers
@@ -177,14 +192,14 @@ pub(super) fn toml_defs(doc: &DocumentMut, kind: &str) -> Vec<McpDef> {
                 args: toml_list(t.get("args")),
                 env: toml_map(t.get("env")),
                 url,
-                headers: toml_map(t.get(headers_key(kind))),
+                headers: toml_map(t.get(headers)),
                 enabled: t.get("enabled").and_then(Item::as_bool) != Some(false) && !disabled.iter().any(|d| d == name),
             })
         })
         .collect()
 }
 
-pub(super) fn toml_table(d: &McpDef, kind: &str) -> Table {
+pub(super) fn toml_table(d: &McpDef, headers: &str) -> Table {
     let inline = |m: &[(String, String)]| {
         let mut t = toml_edit::InlineTable::new();
         for (k, v) in m {
@@ -205,7 +220,7 @@ pub(super) fn toml_table(d: &McpDef, kind: &str) -> Table {
         }
         t["url"] = value(d.url.clone().unwrap_or_default());
         if !d.headers.is_empty() {
-            t[headers_key(kind)] = inline(&d.headers);
+            t[headers] = inline(&d.headers);
         }
     }
     t
@@ -217,60 +232,43 @@ pub(super) fn cant_edit(file: &Path) -> HttpError {
 
 // ---------- one agent's MCP store ----------
 
-pub(super) fn is_toml(kind: &str) -> bool {
-    kind == CODEX || kind == GROK
-}
-
-pub(super) fn user_file(kind: &str) -> PathBuf {
-    match kind {
-        CLAUDE => claude_json(),
-        CODEX => codex_home().join("config.toml"),
-        OPENCODE => opencode_file(),
-        _ => grok_home().join("config.toml"),
-    }
-}
-
-pub(super) fn transports(kind: &str) -> &'static [&'static str] {
-    if kind == CODEX { &["stdio", "http"] } else { &["stdio", "http", "sse"] }
-}
-
 /// Servers in the user file; [] when it is missing; a 409 when it doesn't parse.
-pub(super) fn read_user(kind: &str, file: &Path) -> ApiResult<Vec<McpDef>> {
-    if is_toml(kind) {
-        return Ok(read_toml_file(file)?.map(|d| toml_defs(&d, kind)).unwrap_or_default());
+pub(super) fn read_user(format: McpFormat, file: &Path) -> ApiResult<Vec<McpDef>> {
+    match format {
+        McpFormat::Toml { headers, .. } => Ok(read_toml_file(file)?.map(|d| toml_defs(&d, headers)).unwrap_or_default()),
+        McpFormat::Claude => Ok(read_json_file(file)?.map(|m| json_defs(m.get("mcpServers"), claude_def)).unwrap_or_default()),
+        McpFormat::Opencode => Ok(read_json_file(file)?.map(|m| json_defs(m.get("mcp"), opencode_def)).unwrap_or_default()),
     }
-    let key = if kind == CLAUDE { "mcpServers" } else { "mcp" };
-    Ok(read_json_file(file)?.map(|m| json_defs(m.get(key), kind)).unwrap_or_default())
 }
 
 /// Servers a project adds (shown, never written); unreadable files are skipped.
-pub(super) fn read_project(kind: &str, dir: &Path) -> Vec<(String, Vec<McpDef>)> {
+pub(super) fn read_project(store: &McpStore, dir: &Path) -> Vec<(String, Vec<McpDef>)> {
     let mut out = vec![];
-    match kind {
-        CLAUDE => {
+    match store.format {
+        McpFormat::Claude => {
             if let Ok(Some(cfg)) = read_json_file(&dir.join(".mcp.json")) {
-                out.push((p(&dir.join(".mcp.json")), json_defs(cfg.get("mcpServers"), kind)));
+                out.push((p(&dir.join(".mcp.json")), json_defs(cfg.get("mcpServers"), claude_def)));
             }
             // the CLI's local scope: projects[<path>].mcpServers in .claude.json
-            if let Ok(Some(cfg)) = read_json_file(&claude_json()) {
+            if let Ok(Some(cfg)) = read_json_file(&store.user_file) {
                 let servers = cfg.get("projects").and_then(|ps| ps.get(p(dir))).and_then(|x| x.get("mcpServers"));
-                out.push((p(&claude_json()), json_defs(servers, kind)));
+                out.push((p(&store.user_file), json_defs(servers, claude_def)));
             }
         }
-        OPENCODE => {
+        McpFormat::Opencode => {
             for name in ["opencode.json", "opencode.jsonc"] {
                 if let Ok(Some(cfg)) = read_json_file(&dir.join(name)) {
-                    out.push((p(&dir.join(name)), json_defs(cfg.get("mcp"), kind)));
+                    out.push((p(&dir.join(name)), json_defs(cfg.get("mcp"), opencode_def)));
                 }
             }
         }
-        _ => {
-            let file = if kind == CODEX { dir.join(".codex").join("config.toml") } else { dir.join(".grok").join("config.toml") };
-            if file != user_file(kind)
+        McpFormat::Toml { headers, project_file } => {
+            let file = dir.join(project_file);
+            if file != store.user_file
                 && file.exists()
                 && let Ok(Some(doc)) = read_toml_file(&file)
             {
-                out.push((p(&file), toml_defs(&doc, kind)));
+                out.push((p(&file), toml_defs(&doc, headers)));
             }
         }
     }
@@ -278,8 +276,8 @@ pub(super) fn read_project(kind: &str, dir: &Path) -> Vec<(String, Vec<McpDef>)>
 }
 
 /// Add or replace a server in the user file.
-pub(super) fn put_def(kind: &str, file: &Path, def: &McpDef) -> ApiResult<()> {
-    if is_toml(kind) {
+pub(super) fn put_def(format: McpFormat, file: &Path, def: &McpDef) -> ApiResult<()> {
+    if let McpFormat::Toml { headers, .. } = format {
         let mut doc = read_toml_file(file)?.unwrap_or_default();
         if doc.get("mcp_servers").is_none() {
             let mut t = Table::new();
@@ -288,10 +286,10 @@ pub(super) fn put_def(kind: &str, file: &Path, def: &McpDef) -> ApiResult<()> {
         }
         let servers = doc.get_mut("mcp_servers").and_then(Item::as_table_mut).ok_or_else(|| cant_edit(file))?;
         servers.remove(&def.name);
-        servers.insert(&def.name, Item::Table(toml_table(def, kind)));
+        servers.insert(&def.name, Item::Table(toml_table(def, headers)));
         return write_config(file, &doc.to_string(), true);
     }
-    let (key, init, v) = if kind == CLAUDE {
+    let (key, init, v) = if format == McpFormat::Claude {
         ("mcpServers", Map::new(), claude_value(def))
     } else {
         let mut init = Map::new();
@@ -307,8 +305,8 @@ pub(super) fn put_def(kind: &str, file: &Path, def: &McpDef) -> ApiResult<()> {
 }
 
 /// Remove a server from the user file; false when it wasn't there.
-pub(super) fn remove_def(kind: &str, file: &Path, name: &str) -> ApiResult<bool> {
-    if is_toml(kind) {
+pub(super) fn remove_def(format: McpFormat, file: &Path, name: &str) -> ApiResult<bool> {
+    if matches!(format, McpFormat::Toml { .. }) {
         let Some(mut doc) = read_toml_file(file)? else { return Ok(false) };
         let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else { return Ok(false) };
         if servers.remove(name).is_none() {
@@ -317,7 +315,7 @@ pub(super) fn remove_def(kind: &str, file: &Path, name: &str) -> ApiResult<bool>
         write_config(file, &doc.to_string(), true)?;
         return Ok(true);
     }
-    let key = if kind == CLAUDE { "mcpServers" } else { "mcp" };
+    let key = if format == McpFormat::Claude { "mcpServers" } else { "mcp" };
     let Some(mut cfg) = read_json_file(file)? else { return Ok(false) };
     let Some(servers) = cfg.get_mut(key).and_then(Value::as_object_mut) else { return Ok(false) };
     if servers.shift_remove(name).is_none() {
@@ -339,16 +337,18 @@ pub(super) struct Found {
 pub(super) fn scan(project: Option<&Path>) -> (Vec<Found>, Vec<Value>) {
     let mut found = vec![];
     let mut agents = vec![];
-    for (kind, label, _) in LABELS {
-        let user = user_file(kind);
+    for a in AGENTS {
+        let kind = a.kind();
+        let store = a.mcp_store();
+        let user = &store.user_file;
         let mut error = Value::Null;
-        match read_user(kind, &user) {
-            Ok(defs) => found.extend(defs.into_iter().map(|def| Found { kind, scope: "user", source: p(&user), def })),
+        match read_user(store.format, user) {
+            Ok(defs) => found.extend(defs.into_iter().map(|def| Found { kind, scope: "user", source: p(user), def })),
             Err(e) => error = json!(e.message),
         }
-        agents.push(json!({ "kind": kind, "label": label, "supported": true, "configPath": p(&user), "transports": transports(kind), "error": error }));
+        agents.push(json!({ "kind": kind, "label": a.label(), "supported": true, "configPath": p(user), "transports": store.transports, "error": error }));
         if let Some(dir) = project {
-            for (source, defs) in read_project(kind, dir) {
+            for (source, defs) in read_project(&store, dir) {
                 found.extend(defs.into_iter().map(|def| Found { kind, scope: "project", source: source.clone(), def }));
             }
         }
@@ -357,7 +357,7 @@ pub(super) fn scan(project: Option<&Path>) -> (Vec<Found>, Vec<Value>) {
 }
 
 pub(super) fn builtin_row() -> Value {
-    let agents: Map<String, Value> = LABELS.iter().map(|(k, _, _)| (k.to_string(), json!("builtin"))).collect();
+    let agents: Map<String, Value> = AGENTS.iter().map(|a| (a.kind().to_string(), json!("builtin"))).collect();
     json!({
         "name": BUILTIN_MCP, "transport": "stdio", "command": null, "args": [], "env": ["HUB_URL", "HUB_SESSION_ID"],
         "url": null, "headers": [], "builtIn": true, "agents": agents, "entries": [],
@@ -374,16 +374,19 @@ pub(super) fn matrix(found: &[Found], agents: Vec<Value>) -> Value {
         // the definition shown: the first user-scope one (agents in registry order)
         let main = &all.iter().find(|f| f.scope == "user").unwrap_or(&all[0]).def;
         let mut entries = vec![];
-        for (kind, _, _) in LABELS {
+        for kind in AGENTS.iter().map(|a| a.kind()) {
             for scope in ["user", "project"] {
-                for f in all.iter().filter(|f| f.kind == *kind && f.scope == scope) {
+                for f in all.iter().filter(|f| f.kind == kind && f.scope == scope) {
                     entries.push(json!({ "agent": kind, "scope": scope, "source": f.source, "enabled": f.def.enabled }));
                 }
             }
         }
-        let per_agent: Map<String, Value> = LABELS
+        let per_agent: Map<String, Value> = AGENTS
             .iter()
-            .map(|(k, _, _)| (k.to_string(), entries.iter().find(|e| e["agent"] == *k).map(|e| e["scope"].clone()).unwrap_or(Value::Null)))
+            .map(|a| {
+                let k = a.kind();
+                (k.to_string(), entries.iter().find(|e| e["agent"] == k).map(|e| e["scope"].clone()).unwrap_or(Value::Null))
+            })
             .collect();
         rows.push(json!({
             "name": name,
@@ -519,16 +522,12 @@ pub(super) fn def_of(b: McpBody) -> ApiResult<(McpDef, Vec<String>)> {
 }
 
 /// The agent `kind` (404 unknown), checked to support `transport`.
-pub(super) fn supporting(kind: &str, transport: &str) -> ApiResult<&'static str> {
-    let (k, label, _) = LABELS.iter().copied().find(|(k, _, _)| *k == kind).ok_or_else(|| HttpError::not_found("Unknown agent"))?;
-    if !transports(k).contains(&transport) {
-        return Err(HttpError::bad_request(format!("{label} does not support {} MCP servers", transport.to_uppercase())));
+pub(super) fn supporting(kind: &str, transport: &str) -> ApiResult<&'static dyn Agent> {
+    let a = agents::get(kind)?;
+    if !a.mcp_store().transports.contains(&transport) {
+        return Err(HttpError::bad_request(format!("{} does not support {} MCP servers", a.label(), transport.to_uppercase())));
     }
-    Ok(k)
-}
-
-pub(super) fn agent_or_404(kind: &str) -> ApiResult<&'static str> {
-    LABELS.iter().map(|(k, _, _)| *k).find(|k| *k == kind).ok_or_else(|| HttpError::not_found("Unknown agent"))
+    Ok(a)
 }
 
 // ---------- changes (user configs only) ----------
@@ -540,18 +539,19 @@ pub(super) fn mcp_add(b: McpBody, project: Option<&Path>) -> ApiResult<Value> {
     if kinds.is_empty() {
         return Err(HttpError::bad_request("agents: pick at least one agent"));
     }
-    let mut targets: Vec<&str> = vec![];
+    let mut agents: Vec<&dyn Agent> = vec![];
     for k in &kinds {
-        let k = supporting(k, def.transport)?;
-        if !targets.contains(&k) {
-            targets.push(k);
+        let a = supporting(k, def.transport)?;
+        if !agents.iter().any(|t| t.kind() == a.kind()) {
+            agents.push(a);
         }
     }
-    for k in &targets {
-        read_user(k, &user_file(k))?;
+    let targets: Vec<McpStore> = agents.iter().map(|a| a.mcp_store()).collect();
+    for t in &targets {
+        read_user(t.format, &t.user_file)?;
     }
-    for k in &targets {
-        put_def(k, &user_file(k), &def)?;
+    for t in &targets {
+        put_def(t.format, &t.user_file, &def)?;
     }
     Ok(mcp_matrix(project))
 }
@@ -560,8 +560,8 @@ pub(super) fn mcp_add(b: McpBody, project: Option<&Path>) -> ApiResult<Value> {
 pub(super) fn mcp_connect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
     check_name(name)?;
     let (found, agents) = scan(project);
-    let target = agent_or_404(kind)?;
-    if found.iter().any(|f| f.kind == target && f.scope == "user" && f.def.name == name) {
+    let target = agents::get(kind)?;
+    if found.iter().any(|f| f.kind == target.kind() && f.scope == "user" && f.def.name == name) {
         return Ok(matrix(&found, agents));
     }
     let from = found
@@ -570,20 +570,21 @@ pub(super) fn mcp_connect(name: &str, kind: &str, project: Option<&Path>) -> Api
         .or_else(|| found.iter().find(|f| f.def.name == name))
         .ok_or_else(|| HttpError::not_found("MCP server not found"))?;
     supporting(kind, from.def.transport)?;
-    let file = user_file(target);
-    read_user(target, &file)?;
-    put_def(target, &file, &McpDef { enabled: true, ..from.def.clone() })?;
+    let store = target.mcp_store();
+    read_user(store.format, &store.user_file)?;
+    put_def(store.format, &store.user_file, &McpDef { enabled: true, ..from.def.clone() })?;
     Ok(mcp_matrix(project))
 }
 
 /// Remove a server from one agent's user config.
 pub(super) fn mcp_disconnect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
     check_name(name)?;
-    let agent = agent_or_404(kind)?;
-    if !remove_def(agent, &user_file(agent), name)? {
+    let agent = agents::get(kind)?;
+    let store = agent.mcp_store();
+    if !remove_def(store.format, &store.user_file, name)? {
         if let Some(dir) = project {
             let (found, _) = scan(Some(dir));
-            if let Some(f) = found.iter().find(|f| f.kind == agent && f.def.name == name) {
+            if let Some(f) = found.iter().find(|f| f.kind == agent.kind() && f.def.name == name) {
                 return Err(HttpError::new(409, format!("It comes from the project config {} — edit that file", f.source)));
             }
         }
@@ -596,8 +597,9 @@ pub(super) fn mcp_disconnect(name: &str, kind: &str, project: Option<&Path>) -> 
 pub(super) fn mcp_delete(name: &str, project: Option<&Path>) -> ApiResult<Value> {
     check_name(name)?;
     let mut removed = false;
-    for (kind, _, _) in LABELS {
-        if let Ok(true) = remove_def(kind, &user_file(kind), name) {
+    for a in AGENTS {
+        let store = a.mcp_store();
+        if let Ok(true) = remove_def(store.format, &store.user_file, name) {
             removed = true;
         }
     }

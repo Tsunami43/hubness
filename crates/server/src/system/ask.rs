@@ -12,9 +12,6 @@ use crate::db::sessions as repo;
 use crate::error::{ApiResult, HttpError};
 use crate::{agents, inbox, runtime};
 
-/// Agent of a new session when none (or an unknown one) is asked for.
-const DEFAULT_AGENT_KIND: &str = "claude-code";
-
 fn fence(label: &str, body: &str) -> String {
     crate::untrusted::output_block(label, body)
 }
@@ -160,7 +157,7 @@ pub async fn ask_about(state: &AppState, req: AskRequest) -> ApiResult<Session> 
     let ctx = build_context(&req.target).await?;
     let a = req.agent.as_ref();
     let agent = AgentConfig {
-        kind: a.map(|a| a.kind.as_str()).filter(|k| agents::is_known(k)).unwrap_or(DEFAULT_AGENT_KIND).to_string(),
+        kind: a.map(|a| a.kind.as_str()).filter(|k| agents::is_known(k)).unwrap_or(agents::DEFAULT_KIND).to_string(),
         model: a.and_then(|a| a.model.clone()),
         permission_mode: Some(a.and_then(|a| a.permission_mode).unwrap_or(PermissionMode::Ask)),
         account: None,

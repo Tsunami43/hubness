@@ -2,17 +2,18 @@
 //! harness parts of each agent module (`agents/*/index.ts`, `claude/harness.ts`,
 //! `claude/models.ts`): the light availability list for pickers, the full per-agent info
 //! for the Harness page (versions, update, login, limits, models, default model), provider
-//! accounts and default-model settings.
+//! accounts and default-model settings. Each agent's module here (`claude`, `codex`, `grok`,
+//! `opencode`) holds its `agents::Agent` impl.
 //!
 //! Everything is read from official CLI commands and their local files; tokens are never
 //! read. The "latest version" checks go to the npm registry, GitHub releases, pacman or the
 //! agent's own updater, cached for an hour.
 
-mod claude;
-mod codex;
-mod grok;
+pub(crate) mod claude;
+pub(crate) mod codex;
+pub(crate) mod grok;
 mod kit;
-mod opencode;
+pub(crate) mod opencode;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,86 +27,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::agents::{self, AGENTS};
 use crate::db;
 use crate::error::{ApiResult, HttpError};
 use crate::http::JsonBody;
 
-use claude::*;
-use codex::*;
-use grok::*;
 use kit::*;
-use opencode::*;
-
-pub(crate) use kit::read_json;
-
-// ---------- registry: status, models, harness ----------
-
-/// Registered agents in UI order (the order of the TS registry).
-pub(crate) const LABELS: &[(&str, &str, &str)] =
-    &[(OPENCODE, "Opencode", "search"), (CLAUDE, "Claude Code", "options"), (GROK, "Grok CLI", "search"), (CODEX, "Codex", "search")];
-
-fn label_of(kind: &str) -> ApiResult<(&'static str, &'static str, &'static str)> {
-    LABELS.iter().copied().find(|(k, _, _)| *k == kind).ok_or_else(|| HttpError::not_found("Unknown agent"))
-}
-
-/// Cheap availability check: (available, detail, version, signedIn).
-async fn status(kind: &str) -> (bool, String, Option<String>, Option<bool>) {
-    match kind {
-        CLAUDE => {
-            let v = claude_version().await;
-            let detail = v.as_ref().map(|v| format!("CLI {v}")).unwrap_or_else(|| not_found(&claude_bin()));
-            (v.is_some(), detail, parse_version(v.as_deref()), v.as_ref().map(|_| claude_signed_in()))
-        }
-        CODEX => {
-            let (acp, custom, installed) = codex_ready();
-            let method = codex_auth();
-            let detail = match (&installed, method) {
-                (None, _) => "Not installed — see Harness".to_string(),
-                (Some(_), Some(_)) => format!("codex-acp {}", acp.unwrap_or_default()),
-                (Some(_), None) => "Not signed in — see Harness".to_string(),
-            };
-            let version = installed.clone().filter(|_| !custom);
-            (installed.is_some() && method.is_some(), detail, version, installed.map(|_| method.is_some()))
-        }
-        OPENCODE => {
-            let v = opencode_version().await;
-            let detail = v.as_ref().map(|v| format!("CLI {v}")).unwrap_or_else(|| not_found(&opencode_bin()));
-            (v.is_some(), detail, parse_version(v.as_deref()), None)
-        }
-        _ => {
-            let v = grok_version().await;
-            let signed = grok_logged_in();
-            let detail = match &v {
-                None => not_found(&grok_bin()),
-                Some(v) if signed => format!("CLI {v}"),
-                Some(_) => "Not signed in — see Harness".into(),
-            };
-            (v.is_some() && signed, detail, v.clone(), v.map(|_| signed))
-        }
-    }
-}
-
-async fn models_of(s: &AppState, kind: &str) -> Value {
-    match kind {
-        CLAUDE => {
-            // the list the CLI shows in /model; "default" = no --model, so it isn't offered as a choice
-            let options: Vec<Value> = claude_model_list(s, false).await.into_iter().filter(|m| m["id"] != "default").collect();
-            json!({ "models": options.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), "options": options })
-        }
-        CODEX => json!({ "models": kv_models(s, CODEX) }),
-        OPENCODE => json!({ "models": connected_models(None).await }),
-        _ => json!({ "models": grok_models(s) }),
-    }
-}
-
-async fn harness_of(s: &AppState, kind: &str, refresh: bool) -> Value {
-    match kind {
-        CLAUDE => claude_harness(s, refresh).await,
-        CODEX => codex_harness(s).await,
-        OPENCODE => opencode_harness().await,
-        _ => grok_harness(s).await,
-    }
-}
 
 /// The agents list with the time it was read.
 type AgentsCache = Mutex<Option<(Instant, Vec<Value>)>>;
@@ -133,7 +60,7 @@ impl Caches {
 
 /// One harness: `{ info, checkedAt }`; `refresh` also re-checks the latest version online.
 pub async fn harness_one(s: &AppState, kind: &str, refresh: bool) -> ApiResult<Value> {
-    label_of(kind)?;
+    let agent = agents::get(kind)?;
     let caches = &s.harness;
     if !refresh
         && let Some((at, v)) = caches.harness.lock().expect("harness cache").get(kind)
@@ -145,7 +72,7 @@ pub async fn harness_one(s: &AppState, kind: &str, refresh: bool) -> ApiResult<V
         clear_latest(kind);
         *caches.agents.lock().expect("agents cache") = None;
     }
-    let data = json!({ "info": harness_of(s, kind, refresh).await, "checkedAt": db::now() });
+    let data = json!({ "info": agent.harness(s, refresh).await, "checkedAt": db::now() });
     caches.harness.lock().expect("harness cache").insert(kind.to_string(), (Instant::now(), data.clone()));
     Ok(data)
 }
@@ -164,16 +91,19 @@ pub async fn agents_list(s: &AppState) -> Value {
         Some(l) => l,
         None => {
             // each check starts a CLI: run them side by side
-            let list: Vec<Value> = join_all(LABELS.iter().map(|(kind, label, style)| async move {
-                let (available, detail, version, signed_in) = status(kind).await;
-                json!({ "kind": kind, "label": label, "modelStyle": style, "available": available, "detail": detail, "version": version, "signedIn": signed_in })
+            let list: Vec<Value> = join_all(AGENTS.iter().map(|a| async move {
+                let st = a.status().await;
+                json!({
+                    "kind": a.kind(), "label": a.label(), "modelStyle": a.model_style(),
+                    "available": st.available, "detail": st.detail, "version": st.version, "signedIn": st.signed_in,
+                })
             }))
             .await;
             *s.harness.agents.lock().expect("agents cache") = Some((Instant::now(), list.clone()));
             list
         }
     };
-    json!({ "agents": list, "defaultKind": CLAUDE })
+    json!({ "agents": list, "defaultKind": agents::DEFAULT_KIND })
 }
 
 // ---------- routes ----------
@@ -200,14 +130,13 @@ async fn agents_route(State(s): State<AppState>) -> axum::Json<Value> {
 }
 
 async fn models_route(State(s): State<AppState>, UrlPath(kind): UrlPath<String>) -> ApiResult<axum::Json<Value>> {
-    label_of(&kind)?;
-    Ok(axum::Json(models_of(&s, &kind).await))
+    Ok(axum::Json(agents::get(&kind)?.models(&s).await))
 }
 
 /// All harnesses at once (kept for API clients; the UI reads them per tab).
 async fn all_route(State(s): State<AppState>, Query(q): Query<RefreshQuery>) -> ApiResult<axum::Json<Value>> {
     let refresh = q.refresh.as_deref() == Some("1");
-    let all = join_all(LABELS.iter().map(|(kind, _, _)| harness_one(&s, kind, refresh)))
+    let all = join_all(AGENTS.iter().map(|a| harness_one(&s, a.kind(), refresh)))
         .await
         .into_iter()
         .map(|h| h.map(|mut h| h["info"].take()))
@@ -233,16 +162,12 @@ async fn default_model_route(
     UrlPath(kind): UrlPath<String>,
     JsonBody(b): JsonBody<DefaultModelBody>,
 ) -> ApiResult<axum::Json<Value>> {
-    label_of(&kind)?;
+    let agent = agents::get(&kind)?;
     if b.model.as_ref().is_some_and(|m| m.encode_utf16().count() > 200) {
         return Err(HttpError::bad_request("model: at most 200 characters"));
     }
     let model = b.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
-    match kind.as_str() {
-        CLAUDE => set_claude_default_model(model)?,
-        OPENCODE => set_opencode_default_model(model)?,
-        _ => return Err(HttpError::not_found("This agent has no default model setting")),
-    }
+    agent.set_default_model(model)?;
     s.harness.invalidate(Some(&kind));
     Ok(axum::Json(json!({ "ok": true })))
 }
@@ -254,7 +179,7 @@ async fn action_route(
     UrlPath((kind, id)): UrlPath<(String, String)>,
     crate::http::LenientBody(size): crate::http::LenientBody<crate::runs::TermSize>,
 ) -> ApiResult<(axum::http::StatusCode, axum::Json<hubness_core::JobInfo>)> {
-    let (_, label, _) = label_of(&kind)?;
+    let label = agents::get(&kind)?.label();
     size.check()?;
     let info = harness_one(&s, &kind, false).await?;
     let act = info["info"]["actions"]
@@ -282,10 +207,7 @@ async fn account_route(
     State(s): State<AppState>,
     UrlPath((kind, provider, account, op)): UrlPath<(String, String, String, String)>,
 ) -> ApiResult<axum::Json<Value>> {
-    label_of(&kind)?;
-    if kind != OPENCODE {
-        return Err(HttpError::not_found("This agent has no provider accounts"));
-    }
+    let cli = agents::get(&kind)?.accounts_cli().ok_or_else(|| HttpError::not_found("This agent has no provider accounts"))?;
     let valid = |v: &str| (1..=120).contains(&v.len()) && v.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c));
     if !valid(&provider) || !valid(&account) {
         return Err(HttpError::bad_request("Bad account id"));
@@ -293,7 +215,7 @@ async fn account_route(
     if op != "switch" && op != "logout" {
         return Err(HttpError::bad_request("op: switch | logout"));
     }
-    let (code, output) = run_once(&opencode_bin(), &["auth", &op, &provider, &account]).await;
+    let (code, output) = run_once(&cli, &["auth", &op, &provider, &account]).await;
     s.harness.invalidate(Some(&kind));
     if code != Some(0) {
         return Err(HttpError::new(500, if output.is_empty() { format!("opencode auth {op} failed") } else { output }));
@@ -303,6 +225,7 @@ async fn account_route(
 
 #[cfg(test)]
 mod tests {
+    use super::claude::*;
     use super::*;
 
     #[test]

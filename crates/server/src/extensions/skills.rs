@@ -11,10 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::agents::{self, AGENTS, Agent};
 use crate::error::{ApiResult, HttpError};
-use crate::harness::LABELS;
 
-use super::items::{Dir, HEAD_BYTES, cut, field, is_dir, is_file, layout, names, parse_frontmatter, read_head};
+use super::items::{Dir, HEAD_BYTES, cut, field, is_dir, is_file, names, parse_frontmatter, read_head};
 use super::p;
 
 const MAX_FILES: usize = 500;
@@ -39,13 +39,13 @@ fn now_ms() -> u128 {
 
 // ---------- where the agents keep skills ----------
 
-fn skill_dirs(kind: &str, project: Option<&Path>) -> Vec<Dir> {
-    layout(kind, project).skills
+fn skill_dirs(agent: &dyn Agent, project: Option<&Path>) -> Vec<Dir> {
+    agent.extensions(project).skills
 }
 
 /// The user skills folder the hub writes: the last one that exists, else the last one named.
-fn write_dir(kind: &str) -> Option<PathBuf> {
-    let dirs: Vec<PathBuf> = skill_dirs(kind, None).into_iter().filter(|(_, s)| *s == "user").map(|(d, _)| d).collect();
+fn write_dir(agent: &dyn Agent) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = skill_dirs(agent, None).into_iter().filter(|(_, s)| *s == "user").map(|(d, _)| d).collect();
     dirs.iter().rev().find(|d| is_dir(d)).or(dirs.last()).cloned()
 }
 
@@ -59,11 +59,11 @@ struct Found {
 
 fn scan(project: Option<&Path>) -> Vec<Found> {
     let mut out = vec![];
-    for (kind, _, _) in LABELS {
-        for (dir, scope) in skill_dirs(kind, project) {
+    for a in AGENTS {
+        for (dir, scope) in skill_dirs(*a, project) {
             for n in names(&dir) {
                 if is_file(&dir.join(&n).join("SKILL.md")) {
-                    out.push(Found { agent: kind, scope, dir: dir.join(&n), name: n });
+                    out.push(Found { agent: a.kind(), scope, dir: dir.join(&n), name: n });
                 }
             }
         }
@@ -97,8 +97,8 @@ fn matrix(found: &[Found]) -> Value {
             let all: Vec<&Found> = found.iter().filter(|f| f.name == name).collect();
             let entries: Vec<Value> = all.iter().map(|f| json!({ "agent": f.agent, "scope": f.scope, "path": p(&f.dir) })).collect();
             let mut agents = serde_json::Map::new();
-            for (kind, _, _) in LABELS {
-                agents.insert(kind.to_string(), json!(best(all.iter().copied().filter(|f| f.agent == *kind)).map(|f| f.scope)));
+            for kind in AGENTS.iter().map(|a| a.kind()) {
+                agents.insert(kind.to_string(), json!(best(all.iter().copied().filter(|f| f.agent == kind)).map(|f| f.scope)));
             }
             json!({
                 "name": name,
@@ -108,11 +108,11 @@ fn matrix(found: &[Found]) -> Value {
             })
         })
         .collect();
-    let agents: Vec<Value> = LABELS
+    let agents: Vec<Value> = AGENTS
         .iter()
-        .map(|(kind, label, _)| {
-            let dir = write_dir(kind);
-            json!({ "kind": kind, "label": label, "supported": dir.is_some(), "dir": dir.as_deref().map(p) })
+        .map(|a| {
+            let dir = write_dir(*a);
+            json!({ "kind": a.kind(), "label": a.label(), "supported": dir.is_some(), "dir": dir.as_deref().map(p) })
         })
         .collect();
     json!({ "skills": skills, "agents": agents })
@@ -120,10 +120,6 @@ fn matrix(found: &[Found]) -> Value {
 
 pub(super) fn skills_matrix(project: Option<&Path>) -> Value {
     matrix(&scan(project))
-}
-
-fn agent_or_404(kind: &str) -> ApiResult<(&'static str, &'static str)> {
-    LABELS.iter().find(|(k, _, _)| *k == kind).map(|(k, l, _)| (*k, *l)).ok_or_else(|| HttpError::not_found("Unknown agent"))
 }
 
 // ---------- skill folders ----------
@@ -279,10 +275,10 @@ struct Target {
 }
 
 fn writable(kind: &str) -> ApiResult<Target> {
-    let (agent, label) = agent_or_404(kind)?;
-    let dir =
-        write_dir(agent).ok_or_else(|| HttpError::bad_request(format!("{label}: the hub doesn't know where this agent keeps skills")))?;
-    Ok(Target { agent, label, dir })
+    let a = agents::get(kind)?;
+    let label = a.label();
+    let dir = write_dir(a).ok_or_else(|| HttpError::bad_request(format!("{label}: the hub doesn't know where this agent keeps skills")))?;
+    Ok(Target { agent: a.kind(), label, dir })
 }
 
 fn targets_of(kinds: &[String]) -> ApiResult<Vec<Target>> {
@@ -310,7 +306,7 @@ pub(super) fn skill_content(name: &str, agent: Option<&str>, project: Option<&Pa
     let all = found.iter().filter(|f| f.name == name);
     let pick = match agent.filter(|a| !a.is_empty()) {
         Some(a) => {
-            let (k, _) = agent_or_404(a)?;
+            let k = agents::get(a)?.kind();
             best(all.filter(|f| f.agent == k))
         }
         None => best(all),
@@ -348,7 +344,7 @@ pub(super) fn skill_connect(name: &str, kind: &str, project: Option<&Path>) -> A
 pub(super) fn skill_disconnect(data_dir: &Path, name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
     check_name(name)?;
     let found = scan(project);
-    let (agent, _) = agent_or_404(kind)?;
+    let agent = agents::get(kind)?.kind();
     let own: Vec<&Found> = found.iter().filter(|f| f.agent == agent && f.scope == "user" && f.name == name).collect();
     if own.is_empty() {
         if let Some(other) = found.iter().find(|f| f.agent == agent && f.name == name) {
