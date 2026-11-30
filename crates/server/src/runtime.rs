@@ -238,7 +238,7 @@ impl Turn {
 
     pub fn set_agent_session_id(&self, id: &str) {
         let mut s = self.session.lock().expect("turn lock");
-        if s.agent_session_id.as_deref() == Some(id) {
+        if self.retired.load(Ordering::SeqCst) || s.agent_session_id.as_deref() == Some(id) {
             return;
         }
         if let Ok(db) = self.state.db() {
