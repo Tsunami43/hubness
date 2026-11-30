@@ -27,7 +27,7 @@ use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Extension, Json};
 use hubness_core::{AuthStatus, LoginResponse, User};
 use rusqlite::Connection;
@@ -275,7 +275,6 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/auth/login", post(login))
         .route("/auth/setup", post(setup))
         .route("/auth/logout", post(logout))
-        .route("/auth/password", put(change_password))
 }
 
 fn with_db<T>(f: impl FnOnce(&Connection) -> ApiResult<T>) -> ApiResult<T> {
@@ -398,35 +397,6 @@ async fn logout(headers: HeaderMap, Extension(c): Extension<Caller>) -> Response
         let _ = with_db(|db| Ok(users::delete_session(db, token)?));
     }
     (StatusCode::OK, [(header::SET_COOKIE, cookie(&headers, "", 0))], Json(json!({ "ok": true }))).into_response()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PasswordBody {
-    current_password: String,
-    password: String,
-}
-
-/// A new password for the hub's account (the current one is required). Ends its other
-/// sessions; the one that changed it stays signed in.
-async fn change_password(Extension(c): Extension<Caller>, JsonBody(b): JsonBody<PasswordBody>) -> ApiResult<Json<serde_json::Value>> {
-    let Some(user) = c.user().cloned() else {
-        // /auth/* is open: without a session it's a sign-in that is missing — unless there is no account
-        return Err(if with_db(|db| Ok(has_users(db)))? {
-            HttpError::new(401, "Sign in first")
-        } else {
-            HttpError::new(409, "The hub has no account: create it first")
-        });
-    };
-    users::check_password(&b.password)?;
-    let Some(stored) = with_db(|db| Ok(users::password_hash(db, &user.id)?))? else { return Err(HttpError::not_found("No such account")) };
-    // 403, not 401: a wrong current password must not look like a lost session
-    if !verify(b.current_password, Some(stored)).await {
-        return Err(HttpError::new(403, "The current password is wrong"));
-    }
-    let hash = hash(b.password).await?;
-    with_db(|db| users::set_password(db, &user.id, &hash, c.token()))?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 /// Is the address a loopback one (127.0.0.0/8, ::1, localhost)?

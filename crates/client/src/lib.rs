@@ -137,13 +137,6 @@ impl Client {
         r
     }
 
-    /// A new password for the hub's account (ends its other sessions; 403 on a wrong current one).
-    pub async fn change_password(&self, current: &str, new: &str) -> anyhow::Result<()> {
-        self.send::<Value, _>(reqwest::Method::PUT, "/auth/password", &json!({ "currentPassword": current, "password": new }))
-            .await
-            .map(|_| ())
-    }
-
     pub async fn projects(&self) -> anyhow::Result<Vec<Project>> {
         self.get("/projects").await
     }

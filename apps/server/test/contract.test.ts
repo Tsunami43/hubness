@@ -3595,7 +3595,7 @@ test('accounts: first-run setup from this machine, then sign-in with bearer and 
   }
 });
 
-test('accounts: one account — password changes, no account management, the CLI, failed sign-ins back off', rustOnly, async () => {
+test('accounts: one account — no account management, the password only from the CLI, failed sign-ins back off', rustOnly, async () => {
   const dataDir = join(tmp, 'auth-users');
   userCli(dataDir, ['add', 'alice'], 'correct horse\n');
   assert.throws(() => userCli(dataDir, ['add', 'bob'], 'battery staple\n'), /already has its account/);
@@ -3608,18 +3608,9 @@ test('accounts: one account — password changes, no account management, the CLI
     assert.equal((await req('GET', '/api/users', undefined, a)).status, 404, 'no account management');
     assert.equal((await req('POST', '/api/users', { username: 'bob', password: 'battery staple' }, a)).status, 404);
 
-    // a new password needs the current one (403, not 401: the session is fine)
-    const change = (body: object, h: Record<string, string> = a) => req('PUT', '/api/auth/password', body, h);
-    assert.equal((await change({ currentPassword: 'correct horse', password: 'horse correct' }, {})).status, 401, 'needs a session');
-    assert.equal((await change({ currentPassword: 'nope nope', password: 'horse correct' })).status, 403);
-    assert.equal((await change({ currentPassword: 'correct horse', password: 'short' })).status, 400, 'at least 8 characters');
-    assert.equal((await change({ password: 'horse correct' })).status, 400, 'the current password is required');
-    const other = await login('alice', 'correct horse');
-    assert.equal((await change({ currentPassword: 'correct horse', password: 'horse correct' })).status, 200);
-    assert.equal((await req('GET', '/api/projects', undefined, a)).status, 200, 'the session that changed it stays');
-    assert.equal((await req('GET', '/api/projects', undefined, { Authorization: `Bearer ${other.json.token}` })).status, 401, 'other sessions end');
-    assert.equal((await login('alice', 'correct horse')).status, 401);
-    assert.equal((await login('alice', 'horse correct')).status, 200);
+    // the password is changed only with the CLI on the hub machine, not through the API
+    assert.equal((await req('PUT', '/api/auth/password', { currentPassword: 'correct horse', password: 'horse correct' }, a)).status, 404);
+    assert.equal((await login('alice', 'horse correct')).status, 401);
 
     // the CLI works on the same database while the hub runs
     assert.match(userCli(dataDir, ['show']), /^alice\t/);
@@ -3633,15 +3624,6 @@ test('accounts: one account — password changes, no account management, the CLI
     const limited = await login('ghost', 'wrong password');
     assert.equal(limited.status, 429);
     assert.match(limited.json.error, /try again in \d+ s/);
-  } finally {
-    srv.kill('SIGTERM');
-  }
-});
-
-test('accounts: changing the password of an open hub is refused', rustOnly, async () => {
-  const { srv, req } = await startAuthServer(join(tmp, 'auth-open'));
-  try {
-    assert.equal((await req('PUT', '/api/auth/password', { currentPassword: 'x', password: 'whatever!!' })).status, 409);
   } finally {
     srv.kill('SIGTERM');
   }

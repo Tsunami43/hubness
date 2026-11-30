@@ -46,6 +46,10 @@ All notable changes to this project are documented here. The format follows
 - The client build and `install.sh --tui-only`: hubness is one build on every machine, and a
   machine that only uses hubs elsewhere just doesn't start one (`--tui-only` now means
   `--no-start`). A client build's `hubness update` moves it onto the one build.
+- Changing the password from the web app and the TUI (Settings → Account) and
+  `PUT /api/auth/password`: the password is changed only on the hub machine with
+  `hubness user passwd`, which signs the account out everywhere — a stolen session can no
+  longer lock the owner out. Settings → Account keeps who is signed in and Log out.
 
 ## [0.4.9] - 2026-11-28
 

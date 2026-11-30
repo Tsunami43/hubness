@@ -843,15 +843,13 @@ impl GitAccess {
 
 // ---------- Account ----------
 
-/// The hub's one account (Settings → Account): who is signed in, a new password, log out.
+/// The hub's one account (Settings → Account): who is signed in, log out. The password is
+/// changed with `hubness user passwd` on the hub machine only.
 #[derive(Default)]
 pub struct Account {
     /// `/auth/status`: `{ required, setup, user }`.
     status: Option<Value>,
     error: Option<String>,
-    /// The current password, then the new one, while a change is typed.
-    current: Option<String>,
-    new_password: Option<String>,
 }
 
 impl Account {
@@ -877,12 +875,11 @@ impl Screen for Account {
         if self.user().is_none() {
             return vec![Action::new("r", "Reload")];
         }
-        vec![Action::new("p", "Change the password"), Action::new("o", "Log out"), Action::new("r", "Reload")]
+        vec![Action::new("o", "Log out"), Action::new("r", "Reload")]
     }
 
     fn on_action(&mut self, key: &str, ctx: &mut Ctx) {
         match key {
-            "p" if self.user().is_some() => ctx.prompt_secret("current", "Your current password"),
             // not `l`: that is "right" everywhere, the action would never run
             "o" if self.user().is_some() => ctx.log_out(),
             "r" => self.reload(ctx),
@@ -890,49 +887,20 @@ impl Screen for Account {
         }
     }
 
-    fn on_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
-        if k.code == KeyCode::Enter && self.user().is_some() {
-            ctx.prompt_secret("current", "Your current password");
-            return Handled::Yes;
-        }
+    fn on_key(&mut self, _k: KeyEvent, _ctx: &mut Ctx) -> Handled {
         Handled::No
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        match key {
-            "status" => match result {
-                Ok(v) => {
-                    self.status = Some(v);
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            "current" => match result {
-                Ok(Value::String(current)) if !current.is_empty() => {
-                    self.current = Some(current);
-                    ctx.prompt_secret("new-password", "Your new password (at least 8 characters)");
-                }
-                _ => self.current = None,
-            },
-            "new-password" => match result {
-                Ok(Value::String(password)) if !password.is_empty() && self.current.is_some() => {
-                    self.new_password = Some(password);
-                    ctx.prompt_secret("repeat-password", "Repeat the new password");
-                }
-                _ => self.current = None,
-            },
-            "repeat-password" => {
-                let (current, first) = (self.current.take(), self.new_password.take());
-                if let (Ok(Value::String(again)), Some(current), Some(first)) = (result, current, first) {
-                    if again != first {
-                        ctx.error("the passwords don't match");
-                        return;
-                    }
-                    ctx.send("changed", Method::PUT, "/auth/password", json!({ "currentPassword": current, "password": first }));
-                }
+    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, _ctx: &mut Ctx) {
+        if key != "status" {
+            return;
+        }
+        match result {
+            Ok(v) => {
+                self.status = Some(v);
+                self.error = None;
             }
-            "changed" if ctx.ok(result).is_some() => ctx.info("password changed (your other sessions ended)"),
-            _ => {}
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -950,13 +918,14 @@ impl Screen for Account {
                 ]));
                 lines.push(Line::styled(format!("   created {}", since(s(&u["createdAt"], ""))), t.muted_style()));
                 lines.push(Line::raw(""));
-                for l in
-                    wrap_words("hubness is a one-person hub: this is its only account. A new password ends your other sessions.", width)
-                {
+                for l in wrap_words(
+                    "hubness is a one-person hub: this is its only account. Its password is changed on the hub machine with `hubness user passwd`.",
+                    width,
+                ) {
                     lines.push(Line::styled(format!(" {l}"), t.muted_style()));
                 }
                 lines.push(Line::raw(""));
-                lines.push(Line::styled(" Enter/p change the password · o log out", t.muted_style()));
+                lines.push(Line::styled(" o log out", t.muted_style()));
             }
             (Some(_), None) => {
                 for l in wrap_words(
