@@ -15,6 +15,12 @@ const OUTPUT_LIMIT = 20_000;
 /** A tool's output for the event feed, cut to OUTPUT_LIMIT characters. */
 export const truncateOutput = (s: string) => (s.length > OUTPUT_LIMIT ? s.slice(0, OUTPUT_LIMIT) + '\n… (truncated)' : s);
 
+/** The feed's line for an agent that exited on its own: its exit code and the last 15 lines of its stderr. */
+export function exitNotice(label: string, code: number | null, stderr: string): string {
+  const tail = stderr.trim().split('\n').slice(-15).join('\n');
+  return `${label} exited with code ${code}${tail ? `:\n${tail}` : ''}`;
+}
+
 /** Harness fields an agent without account, limits, default model or usage data leaves empty. */
 export const HARNESS_NONE = { auth: null, limits: null, limitsAsOf: null, defaultModel: null, defaultModelEdit: null, usage: null } as const;
 

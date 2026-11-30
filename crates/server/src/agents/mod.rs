@@ -6,12 +6,14 @@
 pub mod acp;
 pub mod claude;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
 use hubness_core::{AgentConfig, AgentModelsResponse, HarnessInfo, ModelStyle, PermissionMode};
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinHandle;
 
 use crate::AppState;
@@ -177,4 +179,37 @@ pub fn kill_group(pid: u32, signal: i32) {
     unsafe {
         libc::kill(-(pid as i32), signal);
     }
+}
+
+/// The last lines an agent wrote to stderr (for the notice when it exits on its own).
+pub type StderrTail = Arc<Mutex<VecDeque<String>>>;
+
+/// Copy an agent's stderr into the run log, keeping its last 50 lines.
+pub fn read_stderr(turn: Arc<Turn>, stderr: tokio::process::ChildStderr) -> (JoinHandle<()>, StderrTail) {
+    let tail = StderrTail::default();
+    let reader = {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                turn.raw(&format!("[stderr] {}", line.trim_end()));
+                let mut t = tail.lock().expect("stderr tail");
+                t.push_back(line);
+                if t.len() > 50 {
+                    t.pop_front();
+                }
+            }
+        })
+    };
+    (reader, tail)
+}
+
+/// The feed's line for an agent that exited on its own: its exit code and the last 15 lines of
+/// its stderr.
+pub fn exit_notice(label: &str, code: Option<i32>, tail: &StderrTail) -> String {
+    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "null".into());
+    let joined = tail.lock().expect("stderr tail").iter().cloned().collect::<Vec<_>>().join("\n");
+    let all: Vec<&str> = joined.trim().split('\n').collect();
+    let t = all[all.len().saturating_sub(15)..].join("\n");
+    if t.is_empty() { format!("{label} exited with code {code}") } else { format!("{label} exited with code {code}:\n{t}") }
 }
