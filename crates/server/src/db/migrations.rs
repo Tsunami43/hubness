@@ -22,6 +22,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 6, name: "SSH connections and their project / group bindings", up: ssh_connections },
     Migration { version: 7, name: "one account: the first one stays", up: single_account },
     Migration { version: 8, name: "git logins: the last check and the account picture", up: git_login_checks },
+    Migration { version: 9, name: "several git logins per host and their project / group bindings", up: git_logins },
 ];
 
 const BASELINE_SQL: &str = r#"
@@ -309,6 +310,50 @@ ALTER TABLE git_credentials ADD COLUMN avatar_type TEXT NOT NULL DEFAULT '';
     )
 }
 
+/// v9 — several git logins per host. A login is its own row (`git_logins`, the secret still
+/// encrypted with the host as its context, so rows of v8 move over as they are); one of a host's
+/// logins is its default, and a project or group may pick another one per host
+/// (`git_login_bindings`, `agents` — the agent's own git in that project may use it too).
+fn git_logins(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "
+CREATE TABLE IF NOT EXISTS git_logins (
+  id TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  author_name TEXT NOT NULL DEFAULT '',
+  author_email TEXT NOT NULL DEFAULT '',
+  check_status TEXT NOT NULL DEFAULT '',
+  checked_at TEXT,
+  check_error TEXT NOT NULL DEFAULT '',
+  account TEXT NOT NULL DEFAULT '',
+  avatar BLOB,
+  avatar_type TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_logins_default ON git_logins(host) WHERE is_default = 1;
+INSERT INTO git_logins (id, host, username, kind, secret, is_default, check_status, checked_at, check_error, account, avatar, avatar_type, created_at, updated_at)
+  SELECT lower(hex(randomblob(16))), host, username, kind, secret, 1, check_status, checked_at, check_error, account, avatar, avatar_type, updated_at, updated_at
+  FROM git_credentials;
+DROP TABLE git_credentials;
+CREATE TABLE IF NOT EXISTS git_login_bindings (
+  login_id TEXT NOT NULL REFERENCES git_logins(id) ON DELETE CASCADE,
+  host TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  agents INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_project ON git_login_bindings(project_id, host) WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_group ON git_login_bindings(group_id, host) WHERE group_id IS NOT NULL;
+",
+    )
+}
+
 pub fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
@@ -354,17 +399,37 @@ mod tests {
         migrate(&db, MIGRATIONS).unwrap();
         db.execute_batch("PRAGMA user_version = 99").unwrap();
         let err = migrate(&db, MIGRATIONS).unwrap_err().to_string();
-        assert!(err.contains("schema version 99, newer than this hubness knows (8)"), "{err}");
+        assert!(err.contains("schema version 99, newer than this hubness knows (9)"), "{err}");
         assert_eq!(schema_version(&db).unwrap(), 99, "left as it is");
     }
 
     #[test]
     fn fresh_database_reaches_the_latest_version_once() {
         let db = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(schema_version(&db).unwrap(), 8);
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(schema_version(&db).unwrap(), 9);
         assert!(migrate(&db, MIGRATIONS).unwrap().is_empty());
         assert!(has_column(&db, "sessions", "archived_at").unwrap());
+    }
+
+    #[test]
+    fn git_logins_of_v8_become_their_hosts_defaults() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db, &MIGRATIONS[..8]).unwrap();
+        db.execute_batch(
+            "INSERT INTO git_credentials (host, username, kind, secret, updated_at, account) VALUES
+               ('github.com', 'me', 'token', 'v1:x', '2026-01-01T00:00:00Z', 'octo');",
+        )
+        .unwrap();
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![9]);
+        let row: (String, String, i64, String, String) = db
+            .query_row("SELECT id, host, is_default, account, created_at FROM git_logins", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap();
+        assert_eq!(row.0.len(), 32);
+        assert_eq!((row.1.as_str(), row.2, row.3.as_str(), row.4.as_str()), ("github.com", 1, "octo", "2026-01-01T00:00:00Z"));
+        assert!(db.prepare("SELECT 1 FROM git_credentials").is_err(), "the old table is gone");
     }
 
     #[test]

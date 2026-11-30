@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hubness_core::{
-    AccountOpResult, AgentConfig, AgentModelsResponse, AgentsResponse, ApiError, AuthStatus, GitCredentialInfo, GlobalStreamMsg,
-    HarnessActionId, HarnessExtensions, HarnessExtensionsAll, HarnessOneResponse, HarnessResponse, JobInfo, LoginResponse,
+    AccountOpResult, AgentConfig, AgentModelsResponse, AgentsResponse, ApiError, AuthStatus, GitLoginInfo, GitLoginInput, GitLoginsOf,
+    GlobalStreamMsg, HarnessActionId, HarnessExtensions, HarnessExtensionsAll, HarnessOneResponse, HarnessResponse, JobInfo, LoginResponse,
     McpCatalogResponse, McpResponse, McpServerInput, PermissionMode, Project, RulesFileContent, Session, SessionStreamMsg, SkillContent,
     SkillCreateInput, SkillImportInput, SkillImportPreview, SkillsResponse, SshBinding, SshConnection, SshTestResult,
 };
@@ -203,14 +203,28 @@ impl Client {
     // ---------- SSH connections (System → SSH) ----------
 
     /// The stored git logins (the secrets never leave the hub), each with its last check.
-    pub async fn git_credentials(&self) -> anyhow::Result<Vec<GitCredentialInfo>> {
-        self.get("/git-credentials").await
+    pub async fn git_logins(&self) -> anyhow::Result<Vec<GitLoginInfo>> {
+        self.get("/git-logins").await
     }
 
-    /// Ask the host whether it still accepts the login; refreshes the account name and
-    /// picture. Returns the whole list.
-    pub async fn check_git_credential(&self, host: &str) -> anyhow::Result<Vec<GitCredentialInfo>> {
-        self.send(reqwest::Method::POST, &format!("/git-credentials/{}/check", seg(host)), &json!({})).await
+    /// A new login (host, username, kind and secret required).
+    pub async fn create_git_login(&self, input: &GitLoginInput) -> anyhow::Result<GitLoginInfo> {
+        self.send(reqwest::Method::POST, "/git-logins", input).await
+    }
+
+    /// Change a login: what is given changes, the secret is kept when left out.
+    pub async fn update_git_login(&self, id: &str, input: &GitLoginInput) -> anyhow::Result<GitLoginInfo> {
+        self.send(reqwest::Method::PATCH, &format!("/git-logins/{}", seg(id)), input).await
+    }
+
+    /// Ask the host whether it still accepts the login; refreshes the account name and picture.
+    pub async fn check_git_login(&self, id: &str) -> anyhow::Result<GitLoginInfo> {
+        self.send(reqwest::Method::POST, &format!("/git-logins/{}/check", seg(id)), &json!({})).await
+    }
+
+    /// The logins a project uses per host, and its own bindings.
+    pub async fn project_git_logins(&self, project_id: &str) -> anyhow::Result<GitLoginsOf> {
+        self.get(&format!("/projects/{}/git-logins", seg(project_id))).await
     }
 
     pub async fn list_ssh(&self) -> anyhow::Result<Vec<SshConnection>> {

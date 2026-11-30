@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
-import { Check, Download, FolderGit2, GitFork, Plus, Search } from 'lucide-react';
-import type { JobInfo } from '@hubness/shared';
+import { Check, Download, FolderGit2, GitFork, KeyRound, Plus, Search } from 'lucide-react';
+import type { GitLoginInfo, JobInfo } from '@hubness/shared';
 import { api } from '../lib/api';
 import { useAction } from '../lib/query';
 import { t } from '../i18n';
@@ -9,6 +9,12 @@ import { FolderPicker } from './FolderPicker';
 import { sheetTermSize, TerminalSheet } from './Terminal';
 import { useHubSettings } from '../lib/hubSettings';
 import { Button, ErrorLine, Field, inputCls, Sheet, Spinner } from './ui';
+import { Select } from './Select';
+import { GitLoginSheet, hostOf } from './GitLogin';
+import { cloneLogin, loginLabel, loginsOf } from '../lib/gitLogins';
+
+/** The clone's login picker: no login at all. */
+const NO_LOGIN = '-';
 
 type Mode = 'clone' | 'empty' | 'import';
 
@@ -38,13 +44,24 @@ export function NewProject({
   const [picked, setPicked] = useState<string[]>([]);
   const [job, setJob] = useState<JobInfo | null>(null);
   const derived = url.trim().replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/, '') ?? '';
+  // who clones and later pushes: the logins of the URL's host (System → Git access)
+  const [logins, setLogins] = useState<GitLoginInfo[]>([]);
+  const [loginPick, setLoginPick] = useState<{ host: string; id: string } | null>(null);
+  const [addLogin, setAddLogin] = useState(false);
+  const urlHost = /^(https?:\/\/|[\w.-]+@|ssh:\/\/)/i.test(url.trim()) ? hostOf(url) : '';
+  const hostLogins = urlHost ? loginsOf(logins, urlHost) : [];
+  const https = /^https?:\/\//i.test(url.trim());
+  // the person's pick for this host, else the host's default
+  const loginId = loginPick?.host === urlHost ? loginPick.id : (cloneLogin(logins, urlHost) ?? NO_LOGIN);
   const folder = (name.trim() || (mode === 'clone' ? derived : '')) || '…';
 
   useEffect(() => {
     if (!open) return;
     setError(null);
     setPicked([]);
-  }, [open]);
+    setLoginPick(null);
+    api.gitLogins().then(setLogins, () => setLogins([]));
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const done = (projectId?: string) => {
     onCreated();
@@ -62,7 +79,9 @@ export function NewProject({
       const list = await api.importProjects({ paths: picked, groupId: group?.id });
       done(list.length === 1 ? list[0]!.id : undefined);
     } else {
-      setJob(await api.cloneRepo({ url: url.trim(), name: name.trim() || undefined, groupId: group?.id, ...sheetTermSize(20) }));
+      // with logins for the host the choice is explicit (null: none); without, the server decides as before
+      const login = hostLogins.length ? (loginId === NO_LOGIN ? null : loginId) : undefined;
+      setJob(await api.cloneRepo({ url: url.trim(), name: name.trim() || undefined, groupId: group?.id, loginId: login, ...sheetTermSize(20) }));
     }
   });
 
@@ -114,6 +133,24 @@ export function NewProject({
                   />
                 </Field>
               ) : null}
+              {mode === 'clone' && urlHost && hostLogins.length ? (
+                <Field label={t('projects.cloneAs')} hint={t('projects.cloneAsHint')}>
+                  <Select
+                    value={loginId}
+                    label={t('projects.cloneAs')}
+                    className="w-full"
+                    options={[
+                      ...hostLogins.map((l) => ({ value: l.id, label: `${loginLabel(l)} · ${l.username}${l.isDefault && hostLogins.length > 1 ? ` (${t('gitauth.default')})` : ''}` })),
+                      { value: NO_LOGIN, label: t('projects.cloneNoLogin') },
+                    ]}
+                    onChange={(v) => setLoginPick({ host: urlHost, id: v })}
+                  />
+                </Field>
+              ) : mode === 'clone' && urlHost && https ? (
+                <button type="button" onClick={() => setAddLogin(true)} className="-mt-2 inline-flex items-center gap-1 text-xs text-accent hover:underline">
+                  <KeyRound className="size-3.5" /> {t('projects.cloneAddLogin', { host: urlHost })}
+                </button>
+              ) : null}
               <Field label={mode === 'clone' ? t('projects.folderName') : t('common.name')} hint={t('projects.newHint', { path: `${storage}/${folder}` })}>
                 <input
                   className={inputCls}
@@ -129,6 +166,16 @@ export function NewProject({
           <ErrorLine error={error} />
         </div>
       </Sheet>
+      <GitLoginSheet
+        open={addLogin}
+        host={urlHost || undefined}
+        onClose={() => setAddLogin(false)}
+        onSaved={(l) => {
+          setAddLogin(false);
+          setLogins((cur) => [...cur, l]);
+          setLoginPick({ host: l.host, id: l.id });
+        }}
+      />
       <TerminalSheet
         job={job}
         onClose={() => {

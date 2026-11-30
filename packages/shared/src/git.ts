@@ -81,13 +81,26 @@ export interface GitAuthProblem {
   reason: 'missing' | 'rejected' | 'hostkey';
 }
 
-export type GitCredentialKind = 'token' | 'password';
+export type GitLoginKind = 'token' | 'password';
 
-/** Stored git login for one host (the secret itself never leaves the server). */
-export interface GitCredentialInfo {
+/** A stored git login (the secret itself never leaves the server). A host may have several. */
+export interface GitLoginInfo {
+  id: string;
   host: string;
+  /** What the person calls it ("Work"); '' — the account stands for it. */
+  name: string;
   username: string;
-  kind: GitCredentialKind;
+  kind: GitLoginKind;
+  /** Used by every project on the host that has no login of its own (one per host). */
+  isDefault: boolean;
+  /**
+   * The commit author of the repositories this login pushes: written to their `.git/config`
+   * (`user.name`, `user.email`). Empty — the hub leaves the author alone. Filled from the
+   * host's account at the first successful check when the person left it empty.
+   */
+  authorName: string;
+  authorEmail: string;
+  createdAt: string;
   updatedAt: string;
   /**
    * The last check against the host: `ok` — it accepted the login, `failed` — it refused it,
@@ -100,8 +113,47 @@ export interface GitCredentialInfo {
   account: string;
   /** Why the check did not end in `ok`. */
   error: string;
-  /** The account has a picture: `GET /api/git-credentials/:host/avatar`. */
+  /** The account has a picture: `GET /api/git-logins/:id/avatar`. */
   avatar: boolean;
+}
+
+/** `POST /git-logins` (host, username, kind, secret required) and `PATCH /git-logins/:id` (secret kept when left out). */
+export interface GitLoginInput {
+  host?: string;
+  name?: string;
+  username?: string;
+  kind?: GitLoginKind;
+  secret?: string;
+  authorName?: string;
+  authorEmail?: string;
+  isDefault?: boolean;
+}
+
+/** A project's or group's own login for one host. */
+export interface GitLoginBinding {
+  host: string;
+  loginId: string;
+  /** The agent's own git (push from a chat) may use this login too. */
+  agents: boolean;
+}
+
+/** Which login a project / group uses for a host, and why. */
+export interface GitLoginChoice {
+  host: string;
+  /** null — none: git asks, or the host lets anyone read. */
+  loginId: string | null;
+  agents: boolean;
+  /** project / group — bound there; default — the host's default login; none — nothing stored. */
+  source: 'project' | 'group' | 'default' | 'none';
+  /** The group it comes from (source = group). */
+  groupId: string | null;
+}
+
+/** `GET /projects/:id/git-logins`, `GET /groups/:id/git-logins`. */
+export interface GitLoginsOf {
+  bindings: GitLoginBinding[];
+  /** Per host of the remotes (https and ssh) and of the bindings: what is used. */
+  effective: GitLoginChoice[];
 }
 
 export type GitLoginStatus = 'ok' | 'failed' | 'unknown';

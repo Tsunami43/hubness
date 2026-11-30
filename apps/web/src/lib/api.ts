@@ -23,13 +23,14 @@ import type {
   GitBranch,
   GitLogResponse,
   GitOpResult,
-  GitCredentialInfo,
+  GitLoginInfo,
+  GitLoginInput,
+  GitLoginsOf,
   PreviewLogsResponse,
   SshBinding,
   SshConnection,
   SshConnectionInput,
   SshTestResult,
-  GitCredentialKind,
   GitStash,
   GitStatus,
   GroupDetail,
@@ -101,7 +102,8 @@ export const api = {
   settings: () => req<HubSettings>('GET', '/settings'),
   saveSettings: (patch: { defaultPermission?: PermissionMode; defaultInstructions?: string; sessionInstructions?: string }) => req<HubSettings>('PUT', '/settings', patch),
   newRepo: (input: { name: string; groupId?: string }) => req<Project>('POST', '/projects/new-repo', input),
-  cloneRepo: (input: { url: string; name?: string; groupId?: string; cols?: number; rows?: number }) => req<JobInfo>('POST', '/projects/clone', input),
+  /** `loginId`: clone (and later push) with this login; null — with none; left out — the host's default. */
+  cloneRepo: (input: { url: string; name?: string; groupId?: string; loginId?: string | null; cols?: number; rows?: number }) => req<JobInfo>('POST', '/projects/clone', input),
   discoverRepos: (path?: string) => req<{ root: string; repos: { path: string; name: string }[] }>('GET', `/projects/discover${q({ path })}`),
   importProjects: (input: { paths: string[]; groupId?: string }) => req<Project[]>('POST', '/projects/import', input),
   removeProject: (id: string) => req<{ ok: true }>('DELETE', `/projects/${id}`),
@@ -271,14 +273,19 @@ export const api = {
     req<SshBinding[]>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/ssh` : `/groups/${scope.groupId}/ssh`),
   setSshBindings: (scope: { projectId: string } | { groupId: string }, bindings: { connectionId: string; note: string }[]) =>
     req<SshBinding[]>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/ssh` : `/groups/${scope.groupId}/ssh`, { bindings }),
-  gitCredentials: () => req<GitCredentialInfo[]>('GET', '/git-credentials'),
-  setGitCredential: (host: string, body: { username: string; kind: GitCredentialKind; secret: string }) =>
-    req<GitCredentialInfo[]>('PUT', `/git-credentials/${encodeURIComponent(host)}`, body),
+  gitLogins: () => req<GitLoginInfo[]>('GET', '/git-logins'),
+  createGitLogin: (body: GitLoginInput) => req<GitLoginInfo>('POST', '/git-logins', body),
+  /** What is given changes; the secret is kept when left out (a new username or kind needs it). */
+  updateGitLogin: (id: string, body: GitLoginInput) => req<GitLoginInfo>('PATCH', `/git-logins/${encodeURIComponent(id)}`, body),
   /** Ask the host whether it still accepts the login; refreshes the account name and picture. */
-  checkGitCredential: (host: string) => req<GitCredentialInfo[]>('POST', `/git-credentials/${encodeURIComponent(host)}/check`, {}),
-  deleteGitCredential: (host: string) => req<GitCredentialInfo[]>('DELETE', `/git-credentials/${encodeURIComponent(host)}`),
-  /** Sign in to a GitHub host with the GitHub CLI: a terminal job that prints a one-time code. */
-  ghLogin: (host: string, body: { cols?: number; rows?: number } = {}) => req<JobInfo>('POST', `/git-credentials/${encodeURIComponent(host)}/gh-login`, body),
+  checkGitLogin: (id: string) => req<GitLoginInfo>('POST', `/git-logins/${encodeURIComponent(id)}/check`, {}),
+  deleteGitLogin: (id: string) => req<GitLoginInfo[]>('DELETE', `/git-logins/${encodeURIComponent(id)}`),
+  /** Sign in to a GitHub host with the GitHub CLI: a terminal job that prints a one-time code; renews `loginId` when given. */
+  ghLogin: (body: { host: string; loginId?: string; cols?: number; rows?: number }) => req<JobInfo>('POST', '/git-logins/gh-login', body),
+  gitLoginsOf: (scope: { projectId: string } | { groupId: string }) =>
+    req<GitLoginsOf>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/git-logins` : `/groups/${scope.groupId}/git-logins`),
+  setGitLoginBindings: (scope: { projectId: string } | { groupId: string }, bindings: { loginId: string; agents: boolean }[]) =>
+    req<GitLoginsOf>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/git-logins` : `/groups/${scope.groupId}/git-logins`, { bindings }),
   voice: () => req<VoiceSettings>('GET', '/voice'),
   saveVoice: (patch: VoiceSettingsInput) => req<VoiceSettings>('PUT', '/voice', patch),
   voiceInstall: (body: { cols?: number; rows?: number } = {}) => req<JobInfo>('POST', '/voice/install', body),

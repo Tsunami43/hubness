@@ -1,14 +1,14 @@
 import { makeRepo, tmp } from './setup.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import * as git from '../src/git.ts';
-import { authProblem, deleteGitCredential, gitAuthFor, listGitCredentials, normalizeHost, setGitCredential } from '../src/git-auth.ts';
-import { gitCredentialRows } from '../src/db/index.ts';
+import { agentGitAccess, authProblem, createGitLogin, deleteGitLogin, gitAuthFor, listGitLogins, normalizeHost, resolveLogin, setGitLoginBindings, updateGitLogin } from '../src/git-auth.ts';
+import { groups, projects } from '../src/db/index.ts';
+import { gitLoginRows } from '../src/db/index.ts';
+import { gitHttpServer } from './git-http-server.ts';
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -17,25 +17,27 @@ test('git auth: host normalisation and validation', () => {
   assert.equal(normalizeHost(' github.com '), 'github.com');
   assert.equal(normalizeHost('bad host'), null);
   assert.equal(normalizeHost('-x.com'), null);
-  assert.throws(() => setGitCredential('github.com', { username: 'u', kind: 'oauth', secret: 's' }), /kind/);
-  assert.throws(() => setGitCredential('github.com', { username: 'u', kind: 'token', secret: 'a\nb' }), /Token/);
-  assert.throws(() => setGitCredential('github.com', { username: '', kind: 'token', secret: 's' }), /Username/);
+  const base = { host: 'github.com', username: 'u', kind: 'token' as const, secret: 's' };
+  assert.throws(() => createGitLogin({ ...base, kind: 'oauth' as never }), /kind/);
+  assert.throws(() => createGitLogin({ ...base, secret: 'a\nb' }), /Token/);
+  assert.throws(() => createGitLogin({ ...base, username: '' }), /Username/);
+  assert.throws(() => createGitLogin({ ...base, host: 'bad host' }), /Host/);
+  assert.throws(() => createGitLogin({ ...base, authorEmail: 'not an email' }), /e-mail/);
+  assert.deepEqual(listGitLogins(), []);
 });
 
 test('git auth: stored encrypted, listed without the secret, only for matching https hosts', () => {
-  const list = setGitCredential('https://gitlab.example.com', { username: 'alice', kind: 'password', secret: 'pa$$word' });
-  assert.deepEqual(
-    list.map((c) => ({ host: c.host, username: c.username, kind: c.kind })),
-    [{ host: 'gitlab.example.com', username: 'alice', kind: 'password' }],
-  );
-  assert.ok(!JSON.stringify(list).includes('pa$$word'));
-  assert.ok(!gitCredentialRows.list()[0]!.secret.includes('pa$$word'), 'secret is encrypted in the DB');
+  const l = createGitLogin({ host: 'https://gitlab.example.com', username: 'alice', kind: 'password', secret: 'pa$$word' });
+  assert.deepEqual([l.host, l.username, l.kind, l.isDefault], ['gitlab.example.com', 'alice', 'password', true]);
+  assert.ok(!JSON.stringify(listGitLogins()).includes('pa$$word'));
+  assert.ok(!gitLoginRows.list()[0]!.secret.includes('pa$$word'), 'secret is encrypted in the DB');
 
   assert.deepEqual(gitAuthFor(['git@gitlab.example.com:group/repo.git']), { args: [], env: {} }, 'ssh remotes are not touched');
   assert.deepEqual(gitAuthFor(['https://github.com/a/b.git']), { args: [], env: {} }, 'no login for another host');
   const auth = gitAuthFor(['https://gitlab.example.com/group/repo.git']);
   assert.equal(auth.args[1], 'credential.helper=');
   assert.deepEqual(JSON.parse(auth.env.HUB_GIT_CREDENTIALS!), { 'gitlab.example.com': { username: 'alice', password: 'pa$$word' } });
+  assert.deepEqual(gitAuthFor(['https://gitlab.example.com/group/repo.git'], null, null), { args: [], env: {} }, 'a clone without a login');
 
   // git itself asks our helper
   const out = execFileSync('git', [...auth.args, 'credential', 'fill'], {
@@ -45,8 +47,64 @@ test('git auth: stored encrypted, listed without the secret, only for matching h
   });
   assert.match(out, /username=alice\npassword=pa\$\$word/);
 
-  assert.deepEqual(deleteGitCredential('gitlab.example.com'), []);
-  assert.deepEqual(listGitCredentials(), []);
+  assert.deepEqual(deleteGitLogin(l.id), []);
+  assert.deepEqual(listGitLogins(), []);
+});
+
+test('git auth: the login of a project — its own, then its group’s, then the host’s default', () => {
+  const home = createGitLogin({ host: 'github.com', name: 'Home', username: 'me', kind: 'token', secret: 'ghp_home' });
+  const work = createGitLogin({ host: 'github.com', name: 'Work', username: 'me-acme', kind: 'token', secret: 'ghp_work' });
+  const lab = createGitLogin({ host: 'gitlab.com', username: 'me', kind: 'token', secret: 'glpat' });
+  assert.deepEqual([home.isDefault, work.isDefault], [true, false], 'the first login of a host is its default');
+  const p = projects.create('resolve', join(tmp, 'resolve-repo'), 'normal');
+  const g = groups.create({ name: 'Acme', projectIds: [p.id] });
+  try {
+    assert.equal(resolveLogin({ project: p.id }, 'github.com').login?.id, home.id);
+    assert.equal(resolveLogin({ project: p.id }, 'github.com').source, 'default');
+    assert.equal(resolveLogin({ project: p.id }, 'example.org').source, 'none');
+
+    setGitLoginBindings({ group: g.id }, [{ loginId: work.id, agents: true }]);
+    assert.deepEqual(
+      (({ login, ...r }) => ({ ...r, id: login?.id }))(resolveLogin({ project: p.id }, 'github.com')),
+      { agents: true, source: 'group', groupId: g.id, id: work.id },
+    );
+    assert.equal(JSON.parse(gitAuthFor(['https://github.com/acme/x.git'], { project: p.id }).env.HUB_GIT_CREDENTIALS!)['github.com'].password, 'ghp_work');
+    assert.equal(JSON.parse(gitAuthFor(['https://github.com/me/x.git']).env.HUB_GIT_CREDENTIALS!)['github.com'].password, 'ghp_home', 'no project: the default');
+
+    setGitLoginBindings({ project: p.id }, [{ loginId: home.id }, { loginId: lab.id, agents: true }]);
+    assert.equal(resolveLogin({ project: p.id }, 'github.com').source, 'project');
+    assert.equal(resolveLogin({ project: p.id }, 'github.com').login?.id, home.id);
+    assert.throws(() => setGitLoginBindings({ project: p.id }, [{ loginId: home.id }, { loginId: work.id }]), /one per host/);
+    assert.throws(() => setGitLoginBindings({ project: p.id }, [{ loginId: 'nope' }]), /No git login/);
+
+    // the agent gets only the hosts bound for agents, through git's own config, for that host alone
+    const access = agentGitAccess([{ project: p.id }]);
+    assert.deepEqual(Object.keys(access.env).filter((k) => k.startsWith('HUB_GIT_')), ['HUB_GIT_USER_0', 'HUB_GIT_PASS_0']);
+    assert.equal(access.env.HUB_GIT_PASS_0, 'glpat');
+    assert.match(access.context, /## Git logins[\s\S]*- gitlab\.com — as `me`/);
+    assert.ok(!access.context.includes('github.com'), 'github.com is bound without agents');
+    const fill = (host: string) =>
+      execFileSync('git', ['credential', 'fill'], {
+        input: `protocol=https\nhost=${host}\n\n`,
+        env: { ...process.env, ...access.env, HOME: join(tmp, 'no-home'), XDG_CONFIG_HOME: join(tmp, 'no-home'), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '' },
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    assert.match(fill('gitlab.com'), /username=me\npassword=glpat/);
+    assert.throws(() => fill('github.com'), 'another host gets nothing from the hub');
+
+    // the default moves; deleting it hands it to the next login of the host
+    assert.equal(updateGitLogin(work.id, { isDefault: true }).isDefault, true);
+    assert.equal(listGitLogins().find((l) => l.id === home.id)?.isDefault, false);
+    assert.throws(() => updateGitLogin(work.id, { isDefault: false }), /default/);
+    deleteGitLogin(work.id);
+    assert.equal(listGitLogins().find((l) => l.id === home.id)?.isDefault, true);
+    assert.equal(resolveLogin({ project: p.id }, 'github.com').login?.id, home.id);
+  } finally {
+    groups.delete(g.id);
+    projects.delete(p.id);
+    for (const l of listGitLogins()) deleteGitLogin(l.id);
+  }
 });
 
 test('git auth: access refusals are recognised', () => {
@@ -70,53 +128,6 @@ test('git auth: access refusals are recognised', () => {
   assert.equal(authProblem('fatal: refusing to merge unrelated histories', []), null);
 });
 
-/** Smart-HTTP git server (git http-backend) behind Basic auth. */
-async function gitHttpServer(root: string, user: string, pass: string) {
-  const expected = 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64');
-  const server = createServer((req, res) => {
-    if (req.headers.authorization !== expected) {
-      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="test"' }).end();
-      return;
-    }
-    const url = new URL(req.url ?? '/', 'http://x');
-    const cgi = spawn('git', ['http-backend'], {
-      env: {
-        ...process.env,
-        GIT_PROJECT_ROOT: root,
-        GIT_HTTP_EXPORT_ALL: '1',
-        REMOTE_USER: user,
-        PATH_INFO: url.pathname,
-        QUERY_STRING: url.search.slice(1),
-        REQUEST_METHOD: req.method ?? 'GET',
-        CONTENT_TYPE: req.headers['content-type'] ?? '',
-      },
-    });
-    req.pipe(cgi.stdin);
-    let buf = Buffer.alloc(0);
-    let headersDone = false;
-    cgi.stdout.on('data', (chunk: Buffer) => {
-      if (headersDone) return void res.write(chunk);
-      buf = Buffer.concat([buf, chunk]);
-      const end = buf.indexOf('\r\n\r\n');
-      if (end < 0) return;
-      headersDone = true;
-      let status = 200;
-      for (const line of buf.subarray(0, end).toString().split('\r\n')) {
-        const i = line.indexOf(':');
-        const k = line.slice(0, i).trim();
-        const v = line.slice(i + 1).trim();
-        if (k.toLowerCase() === 'status') status = Number(v.split(' ')[0]);
-        else res.setHeader(k, v);
-      }
-      res.writeHead(status);
-      res.write(buf.subarray(end + 4));
-    });
-    cgi.stdout.on('end', () => res.end());
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  return { server, port: (server.address() as AddressInfo).port };
-}
-
 test('git auth: fetch / push over https use the stored login; refusals come back as auth problems', async () => {
   const root = join(tmp, 'git-http');
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', join(root, 'r.git')]);
@@ -133,19 +144,19 @@ test('git auth: fetch / push over https use the stored login; refusals come back
     assert.equal(none.ok, false);
     assert.deepEqual(none.auth, { host: '127.0.0.1', protocol: 'https', reason: 'missing' });
 
-    setGitCredential('127.0.0.1', { username: 'alice', kind: 'password', secret: 'wrong' });
+    const login = createGitLogin({ host: '127.0.0.1', username: 'alice', kind: 'password', secret: 'wrong' });
     const wrong = await git.ops.push(dir);
     assert.equal(wrong.ok, false);
     assert.equal(wrong.auth?.reason, 'rejected');
 
-    setGitCredential('127.0.0.1', { username: 'alice', kind: 'token', secret: 's3cret' });
+    updateGitLogin(login.id, { kind: 'token', secret: 's3cret' });
     const pushed = await git.ops.push(dir);
     assert.equal(pushed.ok, true, pushed.output);
     assert.equal(sh(dir, 'rev-parse', '@{u}'), sh(dir, 'rev-parse', 'HEAD'));
     assert.equal((await git.ops.fetch(dir)).ok, true);
     assert.ok(!readFileSync(join(dir, '.git/config'), 'utf8').includes('credential'), 'nothing written to the repo config');
   } finally {
-    deleteGitCredential('127.0.0.1');
+    for (const l of listGitLogins()) deleteGitLogin(l.id);
     server.close();
   }
 });

@@ -285,6 +285,50 @@ ALTER TABLE git_credentials ADD COLUMN avatar_type TEXT NOT NULL DEFAULT '';
 `);
 }
 
+/**
+ * v9 — several git logins per host. A login is its own row (`git_logins`, the secret still
+ * encrypted with the host as its context, so rows of v8 move over as they are); one of a host's
+ * logins is its default, and a project or group may pick another one per host
+ * (`git_login_bindings`, `agents` — the agent's own git in that project may use it too).
+ */
+export function gitLogins(db: DatabaseSync) {
+  db.exec(`
+CREATE TABLE IF NOT EXISTS git_logins (
+  id TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  author_name TEXT NOT NULL DEFAULT '',
+  author_email TEXT NOT NULL DEFAULT '',
+  check_status TEXT NOT NULL DEFAULT '',
+  checked_at TEXT,
+  check_error TEXT NOT NULL DEFAULT '',
+  account TEXT NOT NULL DEFAULT '',
+  avatar BLOB,
+  avatar_type TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_logins_default ON git_logins(host) WHERE is_default = 1;
+INSERT INTO git_logins (id, host, username, kind, secret, is_default, check_status, checked_at, check_error, account, avatar, avatar_type, created_at, updated_at)
+  SELECT lower(hex(randomblob(16))), host, username, kind, secret, 1, check_status, checked_at, check_error, account, avatar, avatar_type, updated_at, updated_at
+  FROM git_credentials;
+DROP TABLE git_credentials;
+CREATE TABLE IF NOT EXISTS git_login_bindings (
+  login_id TEXT NOT NULL REFERENCES git_logins(id) ON DELETE CASCADE,
+  host TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  agents INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_project ON git_login_bindings(project_id, host) WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_group ON git_login_bindings(group_id, host) WHERE group_id IS NOT NULL;
+`);
+}
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'baseline schema', up: baseline },
   { version: 2, name: 'legacy groups (projects.kind = group) → project_groups', up: migrateLegacyGroups },
@@ -294,6 +338,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 6, name: 'SSH connections and their project / group bindings', up: sshConnections },
   { version: 7, name: 'one account: the first one stays', up: singleAccount },
   { version: 8, name: 'git logins: the last check and the account picture', up: gitLoginChecks },
+  { version: 9, name: 'several git logins per host and their project / group bindings', up: gitLogins },
 ];
 
 /** Shared with the Rust server word for word (`db/migrations.rs`). */

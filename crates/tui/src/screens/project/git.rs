@@ -90,6 +90,8 @@ pub struct GitTab {
     result: Option<OpResult>,
     /// Sign-in being collected: (host, kind, username).
     login: Option<(String, String, String)>,
+    /// The sign-in typed, waiting to learn which login the project uses for the host: (host, body).
+    login_pending: Option<(String, Value)>,
     watching: bool,
 }
 
@@ -116,6 +118,7 @@ impl GitTab {
             last_op: None,
             result: None,
             login: None,
+            login_pending: None,
             watching: false,
         }
     }
@@ -828,6 +831,25 @@ impl Screen for GitTab {
                 self.load_status(ctx);
                 self.load_rest(ctx);
             }
+            "login-which" => {
+                // the login the project uses for the host is renewed; without one, a new login (the host's default if it is the first)
+                let Some((host, body)) = self.login_pending.take() else { return };
+                let Some(v) = ctx.ok(result) else { return };
+                let used = v["effective"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["host"] == host.as_str())
+                    .and_then(|c| c["loginId"].as_str());
+                match used {
+                    Some(id) => ctx.send("login-saved", Method::PATCH, format!("/git-logins/{}", enc(id)), body),
+                    None => {
+                        let mut body = body;
+                        body["host"] = json!(host);
+                        ctx.send("login-saved", Method::POST, "/git-logins".to_string(), body);
+                    }
+                }
+            }
             _ => self.on_answer(key, result, ctx),
         }
     }
@@ -969,18 +991,14 @@ impl GitTab {
             },
             "login-secret" => {
                 if let (Some(secret), Some((host, kind, user))) = (text.filter(|s| !s.is_empty()), self.login.take()) {
-                    ctx.send(
-                        "login-saved",
-                        Method::PUT,
-                        format!("/git-credentials/{}", enc(&host)),
-                        json!({ "username": user, "kind": kind, "secret": secret }),
-                    );
+                    self.login_pending = Some((host, json!({ "username": user, "kind": kind, "secret": secret })));
+                    ctx.get("login-which", format!("/projects/{}/git-logins", enc(&self.id)));
                 } else {
                     self.login = None;
                 }
             }
             "login-saved" => {
-                // a credential list came back: retry the operation that was refused
+                // the login came back: retry the operation that was refused
                 ctx.info("login saved");
                 if let Some((op, label, body)) = self.last_op.clone() {
                     self.run(&op, &label, body, ctx);

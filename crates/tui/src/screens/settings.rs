@@ -297,9 +297,11 @@ struct GhLogin {
     term: JobTerm,
 }
 
-/// A login being entered: host, kind, username (the secret is asked last).
+/// A login being entered: host, kind, username (the secret is asked last); `id` — the
+/// stored login being changed (its host stays).
 #[derive(Default, Clone)]
 struct Draft {
+    id: Option<String>,
     host: String,
     kind: String,
     username: String,
@@ -312,8 +314,8 @@ pub struct GitAccess {
     nav: Nav,
     draft: Option<Draft>,
     gh: Option<GhLogin>,
-    /// The host of the login being saved: it is checked as soon as the hub has it.
-    saved: Option<String>,
+    /// A login was saved: it is checked as soon as the hub has it.
+    saved: bool,
 }
 
 /// What the last check says about a login, for its row: the text and whether it is bad news.
@@ -349,15 +351,10 @@ impl GitAccess {
         ctx.pick("kind", format!("How to sign in to {}", d.host), items);
     }
 
-    /// The host is known: prefill the login stored for it and ask how to sign in.
+    /// The host is known: ask how to sign in (a host may have several logins: this is a new one).
     fn set_host(&mut self, host: &str, ctx: &mut Ctx) {
-        let stored = self.list.iter().flatten().find(|c| c["host"] == host.trim().to_lowercase().as_str()).cloned();
         let Some(d) = &mut self.draft else { return };
         d.host = host.trim().to_lowercase();
-        if let Some(c) = stored {
-            d.kind = s(&c["kind"], "token").into();
-            d.username = s(&c["username"], "").into();
-        }
         self.ask_kind(ctx);
     }
 
@@ -371,14 +368,18 @@ impl GitAccess {
         }
     }
 
-    /// Ask the host whether it still accepts the login (the answer comes back as the list).
-    fn check(&self, host: &str, ctx: &mut Ctx) {
-        ctx.send(format!("checked:{host}"), Method::POST, format!("/git-credentials/{}/check", enc(host)), json!({}));
+    /// Ask the host whether it still accepts the login (the answer is the login).
+    fn check(&self, id: &str, ctx: &mut Ctx) {
+        ctx.send(format!("checked:{id}"), Method::POST, format!("/git-logins/{}/check", enc(id)), json!({}));
     }
 
     fn edit(&mut self, c: &Value, ctx: &mut Ctx) {
-        self.draft =
-            Some(Draft { host: s(&c["host"], "").into(), kind: s(&c["kind"], "token").into(), username: s(&c["username"], "").into() });
+        self.draft = Some(Draft {
+            id: c["id"].as_str().map(str::to_string),
+            host: s(&c["host"], "").into(),
+            kind: s(&c["kind"], "token").into(),
+            username: s(&c["username"], "").into(),
+        });
         self.ask_kind(ctx);
     }
 }
@@ -389,7 +390,7 @@ impl Screen for GitAccess {
     }
 
     fn on_show(&mut self, ctx: &mut Ctx) {
-        ctx.get("list", "/git-credentials");
+        ctx.get("list", "/git-logins");
     }
 
     fn actions(&self) -> Vec<Action> {
@@ -403,6 +404,9 @@ impl Screen for GitAccess {
             a.push(Action::new("e", "Edit the selected login"));
             a.push(Action::new("x", "Delete the selected login"));
             a.push(Action::new("v", "Check the selected login with its host"));
+            if c["isDefault"] != true {
+                a.push(Action::new("d", "Make it the host's default login"));
+            }
             if token_page(s(&c["host"], "")).is_some() {
                 a.push(Action::new("t", "Open the page to create a token"));
             }
@@ -416,9 +420,18 @@ impl Screen for GitAccess {
                 self.draft = Some(Draft { kind: "token".into(), ..Default::default() });
                 let stored: Vec<&str> = self.list.iter().flatten().filter_map(|c| c["host"].as_str()).collect();
                 let mut items: Vec<(String, String)> =
-                    POPULAR_HOSTS.iter().filter(|h| !stored.contains(h)).map(|h| (h.to_string(), h.to_string())).collect();
+                    stored.iter().chain(POPULAR_HOSTS.iter()).map(|h| (h.to_string(), h.to_string())).collect();
+                let mut seen = vec![];
+                items.retain(|(h, _)| {
+                    if seen.contains(h) {
+                        false
+                    } else {
+                        seen.push(h.clone());
+                        true
+                    }
+                });
                 items.push(("other".into(), "Another host…".into()));
-                ctx.pick("hostpick", "Which host? (the login is used for every repository on it)", items);
+                ctx.pick("hostpick", "Which host? (a host may have several logins; its first one is its default)", items);
             }
             "o" => {
                 let url = self.gh.as_ref().map(|gh| {
@@ -434,12 +447,16 @@ impl Screen for GitAccess {
                 }
             }
             "w" => self.close_gh(ctx),
-            "r" => ctx.get("list", "/git-credentials"),
+            "r" => ctx.get("list", "/git-logins"),
             "v" => {
                 if let Some(c) = self.selected() {
-                    let host = s(&c["host"], "").to_string();
-                    ctx.info(format!("Asking {host}…"));
-                    self.check(&host, ctx);
+                    ctx.info(format!("Asking {}…", s(&c["host"], "")));
+                    self.check(s(&c["id"], ""), ctx);
+                }
+            }
+            "d" => {
+                if let Some(c) = self.selected() {
+                    ctx.send("defaulted", Method::PATCH, format!("/git-logins/{}", enc(s(&c["id"], ""))), json!({ "isDefault": true }));
                 }
             }
             "e" => {
@@ -449,8 +466,8 @@ impl Screen for GitAccess {
             }
             "x" => {
                 if let Some(c) = self.selected() {
-                    let host = s(&c["host"], "").to_string();
-                    ctx.confirm(format!("delete:{host}"), "Delete the login", format!("Delete the login for {host}?"), true);
+                    let who = format!("{}@{}", s(&c["username"], ""), s(&c["host"], ""));
+                    ctx.confirm(format!("delete:{}", s(&c["id"], "")), "Delete the login", format!("Delete the login {who}?"), true);
                 }
             }
             "t" => {
@@ -498,11 +515,9 @@ impl Screen for GitAccess {
             if gh.term.exit_code == Some(0) {
                 // the hub saved the token when the job ended: the new login is in the list
                 ctx.info(format!("Signed in to {} with GitHub", gh.host));
-                let host = gh.host.clone();
                 self.gh = None;
-                ctx.get("list", "/git-credentials");
-                // who it is on the host, straight away
-                self.check(&host, ctx);
+                // who it is on the host, straight away: the list comes back, then each new login is checked
+                ctx.get("gh-list", "/git-logins");
             } else {
                 ctx.error("The GitHub sign-in did not finish — w closes the window");
             }
@@ -511,30 +526,46 @@ impl Screen for GitAccess {
 
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
         match key {
-            "list" | "saved" => match result {
+            "list" | "gh-list" => match result {
                 Ok(v) => {
                     self.list = Some(v.as_array().cloned().unwrap_or_default());
                     self.error = None;
+                    if key == "gh-list" {
+                        for c in self.list.iter().flatten().filter(|c| c["status"] == "unknown" && c["checkedAt"].is_null()) {
+                            self.check(s(&c["id"], ""), ctx);
+                        }
+                    }
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            },
+            "saved" | "defaulted" => match result {
+                Ok(v) => {
+                    self.error = None;
+                    ctx.get("list", "/git-logins");
                     if key == "saved" {
                         ctx.info("login saved");
                         // a new login is a new question: ask the host at once
-                        if let Some(host) = self.saved.take() {
-                            self.check(&host, ctx);
+                        if std::mem::take(&mut self.saved) {
+                            self.check(s(&v["id"], ""), ctx);
                         }
                     }
                 }
                 Err(e) => {
-                    self.saved = None;
+                    self.saved = false;
                     self.error = Some(e.to_string());
                 }
             },
             k if k.starts_with("checked:") => match result {
-                Ok(v) => {
-                    let host = &k[8..];
-                    self.list = Some(v.as_array().cloned().unwrap_or_default());
+                Ok(c) => {
+                    let host = s(&c["host"], "").to_string();
                     self.error = None;
-                    if let Some(c) = self.list.iter().flatten().find(|c| c["host"] == host) {
-                        let (text, bad) = login_state(c);
+                    if let Some(list) = &mut self.list
+                        && let Some(row) = list.iter_mut().find(|r| r["id"] == c["id"])
+                    {
+                        *row = c.clone();
+                    }
+                    {
+                        let (text, bad) = login_state(&c);
                         let said = if s(&c["error"], "").is_empty() {
                             format!("{host}: {}", text.unwrap_or_else(|| "checked".into()))
                         } else {
@@ -562,8 +593,8 @@ impl Screen for GitAccess {
                     ctx.send(
                         format!("gh-start:{}", d.host),
                         Method::POST,
-                        format!("/git-credentials/{}/gh-login", enc(&d.host)),
-                        json!({ "cols": 100, "rows": 30 }),
+                        "/git-logins/gh-login".to_string(),
+                        json!({ "host": d.host, "loginId": d.id, "cols": 100, "rows": 30 }),
                     );
                 }
             }
@@ -603,18 +634,22 @@ impl Screen for GitAccess {
                 if let (Ok(Value::String(secret)), Some(d)) = (result, draft)
                     && !secret.is_empty()
                 {
-                    self.saved = Some(d.host.clone());
-                    ctx.send(
-                        "saved",
-                        Method::PUT,
-                        format!("/git-credentials/{}", enc(&d.host)),
-                        json!({ "username": d.username, "kind": d.kind, "secret": secret }),
-                    );
+                    self.saved = true;
+                    let body = json!({ "username": d.username, "kind": d.kind, "secret": secret });
+                    match &d.id {
+                        Some(id) => ctx.send("saved", Method::PATCH, format!("/git-logins/{}", enc(id)), body),
+                        None => ctx.send(
+                            "saved",
+                            Method::POST,
+                            "/git-logins".to_string(),
+                            json!({ "host": d.host, "username": d.username, "kind": d.kind, "secret": secret }),
+                        ),
+                    }
                 }
             }
             k if k.starts_with("delete:") => {
                 if matches!(result, Ok(Value::Bool(true))) {
-                    ctx.send("list", Method::DELETE, format!("/git-credentials/{}", enc(&k[7..])), Value::Null);
+                    ctx.send("list", Method::DELETE, format!("/git-logins/{}", enc(&k[7..])), Value::Null);
                 }
             }
             _ => {}
@@ -682,7 +717,7 @@ impl GitAccess {
         let t = Theme::get();
         let [hint, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
         let mut lines: Vec<Line> = wrap_words(
-            "Logins the hub uses for fetch, pull, push and clone over HTTPS. Stored encrypted on the server and never shown again; agents don’t get them.",
+            "Logins the hub uses for fetch, pull, push and clone over HTTPS, several per host: a project uses its own (chosen in the web app), else the host's default. Stored encrypted on the server and never shown again; agents get one only when a project allows it.",
             area.width.saturating_sub(2) as usize,
         )
         .into_iter()
@@ -692,7 +727,7 @@ impl GitAccess {
             lines.push(Line::styled(format!(" {e}"), Style::default().fg(t.danger)));
         }
         f.render_widget(Paragraph::new(lines), hint);
-        let title = "logins — a add · Enter/e edit · v check · x delete · t token page";
+        let title = "logins — a add · Enter/e edit · v check · d default · x delete · t token page";
         let Some(list) = &self.list else {
             f.render_widget(Paragraph::new("Loading…").block(block(title, true)), body);
             return;
@@ -712,6 +747,12 @@ impl GitAccess {
             .map(|(i, c)| {
                 let kind = if c["kind"] == "token" { "token" } else { "password" };
                 let mut head = vec![Span::styled(" ⚿ ", t.accent_style()), Span::styled(s(&c["host"], "").to_string(), t.bold())];
+                if !s(&c["name"], "").is_empty() {
+                    head.push(Span::raw(format!(" · {}", s(&c["name"], ""))));
+                }
+                if c["isDefault"] == true {
+                    head.push(Span::styled("  default", t.muted_style()));
+                }
                 let (state, bad) = login_state(c);
                 if let Some(state) = state {
                     head.push(Span::styled(

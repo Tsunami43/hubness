@@ -13,6 +13,27 @@ All notable changes to this project are documented here. The format follows
   keeps its own version until the hub changes. A machine with its own hub service is only
   told how (`hubness server restart` or `hubness update --version X`): the hub is never
   changed for a TUI.
+- Several git logins per host (System → Git access): a personal and a work account on
+  github.com side by side, each with a name and a commit author. One of a host's logins is
+  its default; a project or a group picks another one per host in its new Git access tab
+  (the project's own → its group's → the host's default). Cloning asks which login clones
+  and later pushes a repository — the project keeps it — and offers to add one for a
+  private repository. When a host refuses, the Git panel offers the host's logins to pick
+  from, change or add.
+- The commit author follows the login: the login a project pushes `origin` with writes its
+  author (user.name, user.email) to the repository's own config — before a commit from the
+  Git panel, an agent turn, a clone or a change of the project's login. It is filled from
+  the account at the first check (GitHub's no-reply address when the e-mail is hidden).
+- Agents may push with a project's login when its binding allows it ("Agents may push with
+  it", off by default): the agent's own git gets that login for that host only, through a
+  credential helper in its environment, and is told so in its context.
+
+### Changed
+
+- The git logins API: `/api/git-credentials/:host` became `/api/git-logins` and
+  `/api/git-logins/:id` (and `/check`, `/avatar`, `POST /api/git-logins/gh-login`), plus
+  `/api/projects/:id/git-logins` and `/api/groups/:id/git-logins`; `POST /projects/clone`
+  takes `loginId`. Stored logins move over as the defaults of their hosts.
 
 ### Removed
 

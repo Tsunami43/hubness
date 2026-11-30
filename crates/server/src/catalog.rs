@@ -514,12 +514,25 @@ pub fn clone_repo(
     url: &str,
     name: Option<&str>,
     group_id: Option<&str>,
+    login_id: Option<Option<&str>>,
     size: &crate::runs::TermSize,
 ) -> ApiResult<hubness_core::JobInfo> {
     let url = crate::git_providers::js_trim(url).to_string();
     if !crate::git_providers::is_clone_url(&url) {
         return Err(HttpError::bad_request("Use an https://, ssh:// or git@host:path repository URL"));
     }
+    // the login chosen (null: none), else the host's default (System → Git access); without one git asks in the terminal
+    let login = match login_id {
+        Some(Some(id)) => {
+            let l = crate::git_auth::login_or_404(&*s.db()?, id)?;
+            if crate::git_providers::parse_remote(&url).map(|r| r.host).as_deref() != Some(l.host.as_str()) {
+                return Err(HttpError::bad_request(format!("The login is for {}, the repository is on another host", l.host)));
+            }
+            Some(Some(l))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
     let name = name
         .map(|n| crate::git_providers::js_trim(n).to_string())
         .filter(|n| !n.is_empty())
@@ -532,8 +545,11 @@ pub fn clone_repo(
             None => None,
         };
         let (dir, slug) = target_dir(&s.config, &name, group.as_ref())?;
-        // a login stored for the host (System → Git access) is used; otherwise git asks in the terminal
-        let auth = crate::git_auth::git_auth_for(&db, &s.config.data_dir, std::slice::from_ref(&url))?;
+        let pick = match &login {
+            Some(l) => crate::git_auth::Pick::Login(l.as_ref()),
+            None => crate::git_auth::Pick::Owner(None),
+        };
+        let auth = crate::git_auth::git_auth_for(&db, &s.config.data_dir, std::slice::from_ref(&url), pick)?;
         (dir, slug, group, auth)
     };
     if let Some(parent) = dir.parent() {
@@ -545,6 +561,7 @@ pub fn clone_repo(
     parts.extend(["clone".into(), "--progress".into(), "--".into(), sh(&url), sh(&paths::to_string(&dir))]);
     let title = format!("Clone {slug}");
     let state = s.clone();
+    let login_id_bound: Option<Option<String>> = login.as_ref().map(|l| l.as_ref().map(|r| r.id.clone()));
     let on_exit = move |code: Option<i32>| {
         if code != Some(0) || !dir.join(".git").exists() {
             return;
@@ -555,11 +572,24 @@ pub fn clone_repo(
             Ok(Some(p)) => Some(p),
             _ => projects::create(&db, &slug, &path, ProjectKind::Normal).ok(),
         };
-        if let (Some(p), Some(g)) = (project, group.as_ref())
+        let Some(p) = project else { return };
+        if let Some(g) = group.as_ref()
             && let Ok(Some(g)) = groups::get(&db, &g.id)
         {
             let _ = add_to_group(&db, &g, std::slice::from_ref(&p.id));
         }
+        // the login it was cloned with is the one it pushes with, and its author signs the commits
+        if let Some(Some(l)) = &login_id_bound {
+            let _ = crate::git_auth::bind_login(&db, &p.id, l);
+        }
+        drop(db);
+        let state = state.clone();
+        // its own thread and runtime: the job may end on any thread
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                rt.block_on(crate::git::sync_author(&state, &path, Some(&p.id)));
+            }
+        });
     };
     Ok(crate::terminal::start_job(crate::terminal::JobOpts {
         title,

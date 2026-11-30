@@ -121,8 +121,16 @@ struct CloneBody {
     url: String,
     name: Option<String>,
     group_id: Option<String>,
+    /// Absent — the host's default; null — no login; a login id — that one (kept by the project).
+    #[serde(default, deserialize_with = "present")]
+    login_id: Option<Option<String>>,
     #[serde(flatten)]
     size: crate::runs::TermSize,
+}
+
+/// A field that may be given as null: `Some(None)`, unlike a missing one (`None`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 async fn clone_project(
@@ -136,7 +144,8 @@ async fn clone_project(
     if b.name.as_ref().is_some_and(|n| n.encode_utf16().count() > 200) {
         return Err(HttpError::bad_request("name: at most 200 characters"));
     }
-    let job = catalog::clone_repo(&s, &b.url, b.name.as_deref(), b.group_id.as_deref(), &b.size)?;
+    let login = b.login_id.as_ref().map(|l| l.as_deref());
+    let job = catalog::clone_repo(&s, &b.url, b.name.as_deref(), b.group_id.as_deref(), login, &b.size)?;
     Ok((axum::http::StatusCode::CREATED, Json(job)))
 }
 

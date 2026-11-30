@@ -529,12 +529,12 @@ impl GitOpResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum GitCredentialKind {
+pub enum GitLoginKind {
     Token,
     Password,
 }
 
-impl GitCredentialKind {
+impl GitLoginKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Token => "token",
@@ -543,13 +543,27 @@ impl GitCredentialKind {
     }
 }
 
-/// Stored git login for one host (the secret itself never leaves the server).
+/// A stored git login (the secret itself never leaves the server). A host may have several.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitCredentialInfo {
+pub struct GitLoginInfo {
+    pub id: String,
     pub host: String,
+    /// What the person calls it ("Work"); '' — the account stands for it.
+    #[serde(default)]
+    pub name: String,
     pub username: String,
-    pub kind: GitCredentialKind,
+    pub kind: GitLoginKind,
+    /// Used by every project on the host that has no login of its own (one per host).
+    #[serde(default)]
+    pub is_default: bool,
+    /// The commit author of the repositories this login pushes ('' — the hub leaves it alone).
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_email: String,
+    #[serde(default)]
+    pub created_at: String,
     pub updated_at: String,
     /// The last check against the host.
     #[serde(default)]
@@ -563,9 +577,71 @@ pub struct GitCredentialInfo {
     /// Why the check did not end in `ok`.
     #[serde(default)]
     pub error: String,
-    /// The account has a picture: `GET /api/git-credentials/:host/avatar`.
+    /// The account has a picture: `GET /api/git-logins/:id/avatar`.
     #[serde(default)]
     pub avatar: bool,
+}
+
+/// `POST /git-logins` and `PATCH /git-logins/:id` (secret kept when left out).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GitLoginKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+}
+
+/// A project's or group's own login for one host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginBinding {
+    pub host: String,
+    pub login_id: String,
+    /// The agent's own git (push from a chat) may use this login too.
+    #[serde(default)]
+    pub agents: bool,
+}
+
+/// Where the login a project / group uses for a host comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitLoginSource {
+    Project,
+    Group,
+    Default,
+    None,
+}
+
+/// Which login a project / group uses for a host, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginChoice {
+    pub host: String,
+    pub login_id: Option<String>,
+    pub agents: bool,
+    pub source: GitLoginSource,
+    pub group_id: Option<String>,
+}
+
+/// `GET /projects/:id/git-logins`, `GET /groups/:id/git-logins`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginsOf {
+    pub bindings: Vec<GitLoginBinding>,
+    pub effective: Vec<GitLoginChoice>,
 }
 
 /// The last check of a git login: `ok` — the host accepted it, `failed` — it refused it,
