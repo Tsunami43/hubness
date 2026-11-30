@@ -114,6 +114,14 @@ impl Screen for HarnessScreen {
         }
     }
 
+    /// Answers of the tabs' own requests (`ctx.get` / `send`, keyed per tab): the MCP · projects
+    /// tab and the prompts of its forms.
+    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        if let Some(t) = &mut self.tabs {
+            t.on_task(key, result, ctx);
+        }
+    }
+
     fn on_stream(&mut self, key: &str, msg: Value, ctx: &mut Ctx) {
         if let Some(t) = &mut self.tabs {
             t.on_stream(key, msg, ctx);
