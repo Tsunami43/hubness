@@ -1,11 +1,11 @@
 // Generates crates/server/src/languages_data.rs from the `linguist-languages` npm package
-// (the GitHub Linguist data the TypeScript server uses in apps/server/src/languages.ts).
+// (the GitHub Linguist data the TypeScript server uses in apps/server/src/languages-table.ts).
 //
 //   node crates/server/build/languages.mjs     (after pnpm install)
 //
 // The lookup tables (extension rank, PREFER overrides, file names) are imported from
-// languages.ts itself, so both servers resolve languages from one source and the Rust side
-// only does lookups.
+// apps/server/src/languages-table.ts, so both servers resolve languages from one source and
+// the Rust side only does lookups.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -15,7 +15,7 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const require = createRequire(join(repo, 'apps/server/package.json'));
 const entry = require.resolve('linguist-languages');
 const pkg = JSON.parse(readFileSync(join(dirname(entry), 'package.json'), 'utf8'));
-const { byExt, byName } = await import(pathToFileURL(join(repo, 'apps/server/src/languages.ts')).href);
+const { byExt, byName } = await import(pathToFileURL(join(repo, 'apps/server/src/languages-table.ts')).href);
 
 // only programming and markup languages are counted; the others still stop the lookup
 const counted = (l) => l.type === 'programming' || l.type === 'markup';
