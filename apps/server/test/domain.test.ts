@@ -82,3 +82,18 @@ test('legacy groups (projects.kind = group) migrate to project_groups', () => {
   migrateLegacyGroups(db); // idempotent
   assert.equal(groups.list().filter((x) => x.id === 'old-g').length, 1);
 });
+
+test('a restart expires the permission requests of interrupted sessions', async () => {
+  const { events, recoverInterruptedSessions } = await import('../src/db/sessions.ts');
+  const s = sessions.create({ projectId: null, title: 'cut off', agent });
+  const ap = (uid: string, seq: number, status: 'allowed' | 'pending') =>
+    ({ kind: 'approval', requestId: uid, toolName: 'Bash', input: {}, status, uid, seq, ts: new Date().toISOString() }) as const;
+  events.put(s.id, ap('a1', 1, 'allowed'));
+  events.put(s.id, ap('a2', 2, 'pending'));
+  sessions.update(s.id, { status: 'waiting' });
+  recoverInterruptedSessions();
+  assert.equal(sessions.get(s.id)!.status, 'idle');
+  const all = events.list(s.id);
+  assert.deepEqual(all.filter((e) => e.kind === 'approval').map((e) => (e as { status: string }).status), ['allowed', 'expired']);
+  assert.equal(all.at(-1)!.kind, 'notice');
+});
