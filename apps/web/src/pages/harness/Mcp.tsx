@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ExternalLink, Info, Library, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AgentKind, McpAgentInfo, McpCatalogEntry, McpCatalogVar, McpInstallOption, McpResponse, McpServerInfo, McpTransport } from '@hubness/shared';
 import { api } from '../../lib/api';
@@ -489,13 +489,19 @@ function CatalogSheet({ open, agents, existing, project, onClose, onDone }: { op
       setQ('');
     }
   }, [open]);
+  // the search may change while a page is loading: that page belongs to the old results
+  const currentQuery = useRef(query);
+  currentQuery.current = query;
   const loadMore = async () => {
     if (!more.cursor) return;
+    const asked = query;
     setMore((m) => ({ ...m, loading: true, error: null }));
     try {
-      const r = await api.mcpCatalog(query, more.cursor);
+      const r = await api.mcpCatalog(asked, more.cursor);
+      if (currentQuery.current !== asked) return;
       setMore((m) => ({ entries: [...m.entries, ...r.entries], cursor: r.nextCursor, loading: false, error: null }));
     } catch (e) {
+      if (currentQuery.current !== asked) return;
       setMore((m) => ({ ...m, loading: false, error: errText(e) }));
     }
   };

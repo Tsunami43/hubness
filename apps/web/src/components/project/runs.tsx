@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppWindow, Pencil, Play, Plus, Square, Star, Trash2 } from 'lucide-react';
 import type { JobInfo, RunState, RunSuggestion } from '@hubness/shared';
 import { api } from '../../lib/api';
@@ -11,7 +11,14 @@ import { ptySize } from './shell';
 /** Run commands of a project; `enabled: false` (no terminal access) never asks the server. */
 export function useRuns(projectId: string, active: boolean, enabled = true) {
   const [runs, setRuns] = useState<RunState[] | null>(null);
-  const reload = useCallback(() => (enabled ? api.runs(projectId).then(setRuns, () => {}) : Promise.resolve()), [projectId, enabled]);
+  // another project: its commands (and their Stop buttons) must not show the old project's
+  const current = useRef(projectId);
+  current.current = projectId;
+  useEffect(() => setRuns(null), [projectId]);
+  const reload = useCallback(
+    () => (enabled ? api.runs(projectId).then((r) => void (current.current === projectId && setRuns(r)), () => {}) : Promise.resolve()),
+    [projectId, enabled],
+  );
   useEffect(() => {
     void reload();
   }, [reload]);
