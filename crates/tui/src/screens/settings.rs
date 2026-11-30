@@ -316,6 +316,8 @@ pub struct GitAccess {
     gh: Option<GhLogin>,
     /// A login was saved: it is checked as soon as the hub has it.
     saved: bool,
+    /// The login to keep selected when the list comes back (it may move: the default goes first).
+    follow: Option<String>,
 }
 
 /// What the last check says about a login, for its row: the text and whether it is bad news.
@@ -530,6 +532,11 @@ impl Screen for GitAccess {
                 Ok(v) => {
                     self.list = Some(v.as_array().cloned().unwrap_or_default());
                     self.error = None;
+                    if let Some(id) = self.follow.take()
+                        && let Some(i) = self.list.iter().flatten().position(|c| c["id"] == id.as_str())
+                    {
+                        self.nav.state.select(Some(i));
+                    }
                     if key == "gh-list" {
                         for c in self.list.iter().flatten().filter(|c| c["status"] == "unknown" && c["checkedAt"].is_null()) {
                             self.check(s(&c["id"], ""), ctx);
@@ -541,6 +548,7 @@ impl Screen for GitAccess {
             "saved" | "defaulted" => match result {
                 Ok(v) => {
                     self.error = None;
+                    self.follow = v["id"].as_str().map(str::to_string);
                     ctx.get("list", "/git-logins");
                     if key == "saved" {
                         ctx.info("login saved");
