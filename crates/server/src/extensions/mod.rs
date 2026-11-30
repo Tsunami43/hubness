@@ -56,7 +56,12 @@ fn claude_json() -> PathBuf {
 /// Codex's own folder: CODEX_HOME (an empty value counts as unset), else ~/.codex. The one
 /// place it is worked out.
 pub(crate) fn codex_home() -> PathBuf {
-    env_dir("CODEX_HOME").unwrap_or_else(|| home().join(".codex"))
+    codex_home_in(&home())
+}
+
+/// `codex_home` for the home folder `h` (tests, the sandbox's mounts).
+pub(crate) fn codex_home_in(h: &Path) -> PathBuf {
+    env_dir("CODEX_HOME").unwrap_or_else(|| h.join(".codex"))
 }
 
 fn opencode_dir() -> PathBuf {
@@ -66,7 +71,12 @@ fn opencode_dir() -> PathBuf {
 /// Grok's own folder: GROK_HOME (an empty value counts as unset), else ~/.grok. The one place
 /// it is worked out.
 pub(crate) fn grok_home() -> PathBuf {
-    env_dir("GROK_HOME").unwrap_or_else(|| home().join(".grok"))
+    grok_home_in(&home())
+}
+
+/// `grok_home` for the home folder `h` (tests, the sandbox's mounts).
+pub(crate) fn grok_home_in(h: &Path) -> PathBuf {
+    env_dir("GROK_HOME").unwrap_or_else(|| h.join(".grok"))
 }
 
 /// opencode.json, or opencode.jsonc when only that one exists.
