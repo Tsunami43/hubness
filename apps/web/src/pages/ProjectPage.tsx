@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
-import { AppWindow, Boxes, ExternalLink, GitBranch, GitPullRequest, KeyRound, KeySquare, MessagesSquare, Play, Plus, Server, Settings2, SquareTerminal, Trash2, X } from 'lucide-react';
+import { Blocks, AppWindow, Boxes, ExternalLink, GitBranch, GitPullRequest, KeyRound, KeySquare, MessagesSquare, Play, Plus, Server, Settings2, SquareTerminal, Trash2, X } from 'lucide-react';
 import type { ProjectDetail, RunState } from '@hubness/shared';
 import { api } from '../lib/api';
 import { useAction, useApi } from '../lib/query';
@@ -18,6 +18,7 @@ import { EnvironmentSection } from '../components/project/environment';
 import { SecretsPanel } from '../components/project/secrets';
 import { SshBindingsPanel } from '../components/project/ssh';
 import { GitLoginsPanel } from '../components/project/gitLogins';
+import { McpBindingsPanel } from '../components/project/mcp';
 import { Button, ErrorLine, Field, inputCls, Spinner } from '../components/ui';
 import { Select } from '../components/Select';
 import { confirmDialog } from '../components/Confirm';
@@ -108,6 +109,7 @@ export function ProjectPage() {
       ? [
           { id: 'secrets', label: t('secrets.title'), icon: KeyRound, render: () => <SecretsPanel projectId={project.id} /> },
           { id: 'ssh', label: 'SSH', icon: Server, render: () => <SshBindingsPanel scope={{ projectId: project.id }} /> },
+          { id: 'mcp', label: 'MCP', icon: Blocks, render: () => <McpBindingsPanel scope={{ projectId: project.id }} /> },
           { id: 'git-access', label: t('gitauth.title'), icon: KeySquare, render: () => <GitLoginsPanel scope={{ projectId: project.id }} /> },
         ]
       : []),

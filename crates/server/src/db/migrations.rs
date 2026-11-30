@@ -23,6 +23,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 7, name: "one account: the first one stays", up: single_account },
     Migration { version: 8, name: "git logins: the last check and the account picture", up: git_login_checks },
     Migration { version: 9, name: "several git logins per host and their project / group bindings", up: git_logins },
+    Migration { version: 10, name: "MCP servers kept by the hub and their project / group bindings", up: project_mcp_servers },
 ];
 
 const BASELINE_SQL: &str = r#"
@@ -354,6 +355,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_group ON git_login_bindings
     )
 }
 
+/// v10 — MCP servers the hub keeps for projects and groups (Grafana for one project): the
+/// definition with its variables and headers encrypted (secrets.rs, the server and the name as
+/// the context), attached to projects and groups with a note on what it is for there. The hub
+/// hands them to agent sessions there for each turn; they are not written to the agents' own
+/// configs.
+fn project_mcp_servers(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  transport TEXT NOT NULL,
+  command TEXT NOT NULL DEFAULT '',
+  args TEXT NOT NULL DEFAULT '[]',
+  url TEXT NOT NULL DEFAULT '',
+  env TEXT NOT NULL DEFAULT '{}',
+  headers TEXT NOT NULL DEFAULT '{}',
+  description TEXT NOT NULL DEFAULT '',
+  catalog TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_bindings (
+  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  note TEXT NOT NULL DEFAULT '',
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS mcp_bindings_project ON mcp_bindings(project_id);
+CREATE INDEX IF NOT EXISTS mcp_bindings_group ON mcp_bindings(group_id);
+",
+    )
+}
+
 pub fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
@@ -399,15 +435,15 @@ mod tests {
         migrate(&db, MIGRATIONS).unwrap();
         db.execute_batch("PRAGMA user_version = 99").unwrap();
         let err = migrate(&db, MIGRATIONS).unwrap_err().to_string();
-        assert!(err.contains("schema version 99, newer than this hubness knows (9)"), "{err}");
+        assert!(err.contains("schema version 99, newer than this hubness knows (10)"), "{err}");
         assert_eq!(schema_version(&db).unwrap(), 99, "left as it is");
     }
 
     #[test]
     fn fresh_database_reaches_the_latest_version_once() {
         let db = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(schema_version(&db).unwrap(), 9);
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(schema_version(&db).unwrap(), 10);
         assert!(migrate(&db, MIGRATIONS).unwrap().is_empty());
         assert!(has_column(&db, "sessions", "archived_at").unwrap());
     }
@@ -421,7 +457,7 @@ mod tests {
                ('github.com', 'me', 'token', 'v1:x', '2026-01-01T00:00:00Z', 'octo');",
         )
         .unwrap();
-        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![9]);
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![9, 10]);
         let row: (String, String, i64, String, String) = db
             .query_row("SELECT id, host, is_default, account, created_at FROM git_logins", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

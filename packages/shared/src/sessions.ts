@@ -129,6 +129,8 @@ export interface ApprovalDecision {
   answers?: Record<string, string>;
   /** A hub change: allow this kind of change without asking for the rest of the session. */
   remember?: boolean;
+  /** A hub change: the values of its fields, by name. */
+  values?: Record<string, string>;
 }
 
 /** What an agent asks to change in the hub, as the approval card shows it. */
@@ -141,6 +143,20 @@ export interface HubActionInfo {
   lines: string[];
   /** Allowed without a question: the same kind was allowed "for this session" before. */
   remembered?: boolean;
+  /** Values the person fills in on the card (a token for an MCP server); they go with the answer, never into the feed. */
+  fields?: HubActionField[];
+}
+
+export interface HubActionField {
+  name: string;
+  description: string;
+  /** Typed into a masked field. */
+  secret: boolean;
+  required: boolean;
+  /** A starting value (never for a secret). */
+  value?: string;
+  /** For an MCP server: a variable (the default) or a header. */
+  kind?: 'env' | 'header';
 }
 
 /** `POST /sessions/:id/hub`: a hub MCP tool call. */

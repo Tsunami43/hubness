@@ -15,12 +15,23 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// An MCP server attached to an agent session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct McpServer {
     pub name: String,
+    /// `stdio` (the agent starts `command`), `http` / `sse` (it connects to `url`).
+    pub transport: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl McpServer {
+    /// A remote server (http / sse), not a command the agent starts.
+    pub fn remote(&self) -> bool {
+        self.transport == "http" || self.transport == "sse"
+    }
 }
 
 /// The hub's own MCP server for a session: this binary with the `mcp` subcommand.
@@ -28,6 +39,7 @@ pub fn hub_mcp(self_url: &str, session_id: &str) -> Option<McpServer> {
     let exe = std::env::current_exe().ok()?;
     Some(McpServer {
         name: "hub".into(),
+        transport: "stdio".into(),
         command: exe.to_string_lossy().into_owned(),
         args: vec!["mcp".into()],
         env: {
@@ -38,6 +50,7 @@ pub fn hub_mcp(self_url: &str, session_id: &str) -> Option<McpServer> {
             }
             env
         },
+        ..Default::default()
     })
 }
 

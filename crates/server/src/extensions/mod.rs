@@ -6,6 +6,7 @@
 //! keep a one-time `<file>.hubness.bak` and never touch a file that doesn't parse.
 
 mod catalog;
+pub(crate) use catalog::{catalog_lookup, mcp_catalog};
 mod items;
 mod mcp;
 mod skills;

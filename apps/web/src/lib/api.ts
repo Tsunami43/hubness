@@ -24,6 +24,9 @@ import type {
   GitLogResponse,
   GitOpResult,
   GitLoginInfo,
+  ProjectMcpBinding,
+  ProjectMcpServer,
+  ProjectMcpServerInput,
   GitLoginInput,
   GitLoginsOf,
   PreviewLogsResponse,
@@ -272,6 +275,14 @@ export const api = {
     req<SshBinding[]>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/ssh` : `/groups/${scope.groupId}/ssh`),
   setSshBindings: (scope: { projectId: string } | { groupId: string }, bindings: { connectionId: string; note: string }[]) =>
     req<SshBinding[]>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/ssh` : `/groups/${scope.groupId}/ssh`, { bindings }),
+  mcpServers: () => req<ProjectMcpServer[]>('GET', '/mcp-servers'),
+  createMcpServer: (body: ProjectMcpServerInput) => req<ProjectMcpServer>('POST', '/mcp-servers', body),
+  updateMcpServer: (id: string, body: ProjectMcpServerInput) => req<ProjectMcpServer>('PATCH', `/mcp-servers/${encodeURIComponent(id)}`, body),
+  deleteMcpServer: (id: string) => req<{ ok: true }>('DELETE', `/mcp-servers/${encodeURIComponent(id)}`),
+  mcpBindings: (scope: { projectId: string } | { groupId: string }) =>
+    req<ProjectMcpBinding[]>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/mcp-servers` : `/groups/${scope.groupId}/mcp-servers`),
+  setMcpBindings: (scope: { projectId: string } | { groupId: string }, bindings: { serverId: string; note: string }[]) =>
+    req<ProjectMcpBinding[]>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/mcp-servers` : `/groups/${scope.groupId}/mcp-servers`, { bindings }),
   gitLogins: () => req<GitLoginInfo[]>('GET', '/git-logins'),
   createGitLogin: (body: GitLoginInput) => req<GitLoginInfo>('POST', '/git-logins', body),
   /** What is given changes; the secret is kept when left out (a new username or kind needs it). */

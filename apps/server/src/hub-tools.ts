@@ -13,7 +13,7 @@
  * private key.
  */
 import { randomUUID } from 'node:crypto';
-import type { GitLoginInfo, HubActionInfo, HubToolResult, Project, ProjectGroup, SshConnection } from '@hubness/shared';
+import type { GitLoginInfo, HubActionField, HubActionInfo, HubToolResult, McpCatalogVar, McpInstallOption, Project, ProjectGroup, ProjectMcpServer, SshConnection } from '@hubness/shared';
 import { groups, projects, sessions } from './db/index.ts';
 import { groupProjects, listProjects, updateGroup, updateProject } from './catalog.ts';
 import { runtimeOf } from './environments.ts';
@@ -24,6 +24,8 @@ import { createRun, listRuns } from './runs.ts';
 import { isActive, sessionFeed } from './runtime.ts';
 import { listSecrets } from './secrets.ts';
 import { createSsh, listSsh, setSshBindings, sshBindings, testSsh } from './ssh.ts';
+import { catalogLookup, mcpCatalog } from './mcp-catalog.ts';
+import { bindMcpServer, createMcpServer, deleteMcpServer, findMcpServer, listMcpServers, mcpBindings, unbindMcpServer, updateMcpServer } from './project-mcp.ts';
 
 type Args = Record<string, unknown>;
 
@@ -100,6 +102,13 @@ async function context(sessionId: string, a: Args): Promise<string> {
   const free = listSsh().filter((c) => !bound.some((b) => b.connection.id === c.id));
   if (free.length) out.push(`Not attached here (hub_ssh_bind): ${free.map((c) => c.name).join(', ')}`);
 
+  const mcp = mcpBindings(sshOwner(o));
+  out.push('', '## MCP servers');
+  if (mcp.length) for (const b of mcp) out.push(`- \`${b.server.name}\`${b.server.description ? ` — ${oneLine(b.server.description)}` : ''}${b.note ? ` — here: ${oneLine(b.note)}` : ''}`);
+  else out.push('- none attached');
+  const freeMcp = listMcpServers().filter((x) => !mcp.some((b) => b.server.id === x.id));
+  if (freeMcp.length) out.push(`Not attached here (hub_mcp_bind): ${freeMcp.map((x) => x.name).join(', ')}`);
+
   const of = gitLoginsOf('project' in o ? { project: o.project.id } : { group: o.group.id }, hosts);
   out.push('', '## Git logins (HTTPS)');
   if (of.effective.length)
@@ -138,12 +147,61 @@ function sshText(): string {
   return list.length ? ['# SSH connections', ...list.map((c) => `- ${describeSsh(c)}`)].join('\n') : 'The hub holds no SSH connections yet (hub_ssh_create adds one).';
 }
 
+// ---------- MCP servers ----------
+
+const mcpServer = (ref: unknown): ProjectMcpServer => {
+  const x = findMcpServer(s(ref));
+  if (!x) throw new HttpError(404, `No MCP server ${s(ref)}. There are: ${listMcpServers().map((m) => m.name).join(', ') || 'none'}`);
+  return x;
+};
+
+const strings = (v: unknown): Record<string, string> =>
+  v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Args).filter(([, x]) => typeof x === 'string') as [string, string][]) : {};
+
+const howRun = (x: { transport: string; command?: string | null; args?: string[]; url?: string | null }) =>
+  x.transport === 'stdio' ? `stdio: ${[x.command, ...(x.args ?? [])].filter(Boolean).join(' ')}` : `${x.transport}: ${x.url}`;
+
+function catalogText(entries: { id: string; title: string; description: string; options: McpInstallOption[] }[]): string {
+  if (!entries.length) return 'Nothing found in the catalog.';
+  const out: string[] = [];
+  for (const e of entries) {
+    out.push(`- ${e.title} — id ${e.id} — ${oneLine(e.description)}`);
+    e.options.forEach((o, i) => {
+      const vars = [...o.env, ...o.headers].map((v) => `${v.name}${v.required ? '' : '?'}${v.secret ? ' (secret)' : ''}`);
+      out.push(`  option ${i}: ${howRun(o)}${vars.length ? ` — needs ${vars.join(', ')}` : ''}`);
+    });
+  }
+  return out.join('\n');
+}
+
+/** A catalog var as a card field (its value given in the chat: not a field). */
+const field = (v: McpCatalogVar, kind: 'env' | 'header'): HubActionField => ({ name: v.name, description: v.description, secret: v.secret, required: v.required, kind, ...(v.value && !v.secret ? { value: v.value } : {}) });
+
+/** Lines for values given in the chat: a secret masked. */
+const givenLines = (vals: Record<string, string>, secret: (name: string) => boolean) =>
+  Object.entries(vals).map(([k, v]) => `${k}: ${secret(k) ? '•••• (given in the chat)' : v}`);
+
+/** The card's values for its fields, split into variables and headers; a required one left empty fails the change. */
+function filled(fields: HubActionField[], values: Record<string, string>): { env: Record<string, string>; headers: Record<string, string> } {
+  const env: Record<string, string> = {};
+  const headers: Record<string, string> = {};
+  for (const f of fields) {
+    const v = (values[f.name] ?? '').trim();
+    if (!v) {
+      if (f.required) throw new HttpError(400, `${f.name} is required`);
+      continue;
+    }
+    (f.kind === 'header' ? headers : env)[f.name] = v;
+  }
+  return { env, headers };
+}
+
 // ---------- changes, on the person's word ----------
 
 interface Pending {
   sessionId: string;
   action: string;
-  run: () => Promise<string> | string;
+  run: (values: Record<string, string>) => Promise<string> | string;
   /** waiting — for the person; running — allowed, the change is being made; done — `result` holds the outcome. */
   state: 'waiting' | 'running' | 'done';
   result?: HubToolResult;
@@ -155,20 +213,21 @@ const pending = new Map<string, Pending>();
 /** Kinds of change allowed "for this session", per session (until the hub restarts). */
 const remembered = new Map<string, Set<string>>();
 
-async function perform(p: Pending): Promise<HubToolResult> {
+async function perform(p: Pending, values: Record<string, string> = {}): Promise<HubToolResult> {
   try {
-    return { text: await p.run() };
+    return { text: await p.run(values) };
   } catch (e) {
     return { text: (e as Error).message, isError: true };
   }
 }
 
 /** Ask the person (or not, when this kind is remembered); the change runs once allowed. */
-async function ask(sessionId: string, info: HubActionInfo, run: () => Promise<string> | string): Promise<HubToolResult> {
+async function ask(sessionId: string, info: HubActionInfo, run: (values: Record<string, string>) => Promise<string> | string): Promise<HubToolResult> {
   const id = `hub:${randomUUID()}`;
   const feed = sessionFeed(sessionId);
   const p: Pending = { sessionId, action: info.action, run, state: 'waiting', inTurn: isActive(sessionId) };
-  if (remembered.get(sessionId)?.has(info.action)) {
+  // a card with values to fill in always asks: nothing is remembered for them
+  if (!info.fields?.length && remembered.get(sessionId)?.has(info.action)) {
     feed.put(`ap:${id}`, { kind: 'approval', requestId: id, toolName: `hub_${info.action}`, input: {}, status: 'allowed', hub: { ...info, remembered: true } });
     return perform(p);
   }
@@ -179,7 +238,11 @@ async function ask(sessionId: string, info: HubActionInfo, run: () => Promise<st
 }
 
 /** The person's answer to a hub change (`POST /sessions/:id/approvals/hub:…`); false — nothing waits under that id. */
-export async function respondHub(sessionId: string, requestId: string, d: { decision: 'allow' | 'deny'; reason?: string; remember?: boolean }): Promise<boolean> {
+export async function respondHub(
+  sessionId: string,
+  requestId: string,
+  d: { decision: 'allow' | 'deny'; reason?: string; remember?: boolean; values?: Record<string, string> },
+): Promise<boolean> {
   const p = pending.get(requestId);
   if (!p || p.sessionId !== sessionId || p.state !== 'waiting') return false;
   const feed = sessionFeed(sessionId);
@@ -191,7 +254,7 @@ export async function respondHub(sessionId: string, requestId: string, d: { deci
     }
     p.state = 'running';
     feed.patch(`ap:${requestId}`, { status: 'allowed' });
-    p.result = await perform(p);
+    p.result = await perform(p, d.values ?? {});
     p.state = 'done';
   } else {
     const reason = d.reason?.trim();
@@ -317,6 +380,101 @@ async function dispatch(sessionId: string, tool: string, a: Args): Promise<HubTo
       return ask(sessionId, { action: 'run.add', title: `Add a run command to ${p.name}`, lines }, () => {
         const r = createRun(projects.get(p.id) ?? p, body);
         return `Added the run command ${r.name} to ${p.name}.`;
+      });
+    }
+    case 'hub_mcp_catalog': {
+      const r = await mcpCatalog(s(a.query) || undefined, undefined);
+      return { text: catalogText(r.entries) };
+    }
+    case 'hub_mcp_servers': {
+      const list = listMcpServers();
+      if (!list.length) return { text: 'The hub keeps no MCP servers for projects yet (hub_mcp_add adds one).' };
+      const names = (ids: string[], all: { id: string; name: string }[]) => ids.map((id) => all.find((x) => x.id === id)?.name ?? id);
+      return {
+        text: [
+          '# MCP servers for projects',
+          ...list.map((x) => {
+            const where = [...names(x.projectIds, listProjects()).map((n) => `project ${n}`), ...names(x.groupIds, groups.list()).map((n) => `group ${n}`)];
+            return `- \`${x.name}\` — ${howRun(x)}${x.description ? ` — ${oneLine(x.description)}` : ''}${x.env.length ? ` — variables: ${x.env.join(', ')}` : ''} — attached to: ${where.join(', ') || 'nothing'}`;
+          }),
+        ].join('\n'),
+      };
+    }
+    case 'hub_mcp_add': {
+      const target = s(a.project) || s(a.group) || sessions.get(sessionId)?.projectId || sessions.get(sessionId)?.groupId ? owner(sessionId, a) : null;
+      const givenEnv = strings(a.env);
+      const givenHeaders = strings(a.headers);
+      let def: { transport: 'stdio' | 'http' | 'sse'; command: string; args: string[]; url: string; name: string; description: string; catalog: string };
+      const fields: HubActionField[] = [];
+      let secretVar = (_: string) => true;
+      if (s(a.catalog)) {
+        const id = s(a.catalog);
+        const found = await catalogLookup(id);
+        if (!found) return { text: `No catalog entry ${id}: look it up with hub_mcp_catalog.`, isError: true };
+        const o = found.options[typeof a.option === 'number' ? a.option : 0];
+        if (!found.options.length) return { text: `${found.title} has no way to run it the hub knows: add it by hand (command or url).`, isError: true };
+        if (!o) return { text: `${found.title} has no option ${String(a.option)}: options 0…${found.options.length - 1}.`, isError: true };
+        for (const v of o.env) if (!(v.name in givenEnv)) fields.push(field(v, 'env'));
+        for (const v of o.headers) if (!(v.name in givenHeaders)) fields.push(field(v, 'header'));
+        const vars = [...o.env, ...o.headers];
+        secretVar = (n) => vars.find((v) => v.name === n)?.secret ?? true;
+        def = { transport: o.transport, command: o.command ?? '', args: o.args, url: o.url ?? '', name: s(a.name) || found.suggestedName, description: s(a.description) || found.description, catalog: found.id };
+      } else {
+        const transport = (s(a.transport) || (s(a.url) ? 'http' : 'stdio')) as 'stdio' | 'http' | 'sse';
+        def = { transport, command: s(a.command), args: Array.isArray(a.args) ? a.args.filter((x): x is string => typeof x === 'string') : [], url: s(a.url), name: s(a.name), description: s(a.description), catalog: '' };
+        for (const n of Array.isArray(a.ask) ? a.ask.filter((x): x is string => typeof x === 'string') : []) fields.push({ name: n, description: '', secret: true, required: true, kind: 'env' });
+      }
+      if (!def.name) return { text: 'Give it a name.', isError: true };
+      if (findMcpServer(def.name)) return { text: `The hub already keeps an MCP server named ${def.name}: hub_mcp_bind attaches it.`, isError: true };
+      const note = s(a.note);
+      const lines = [howRun(def), ...(def.description ? [def.description] : []), ...givenLines({ ...givenEnv, ...givenHeaders }, secretVar)];
+      if (target) lines.push(`Attach to ${ownerName(target)}${note ? ` — ${note}` : ''}`);
+      return ask(sessionId, { action: 'mcp.add', title: `Add MCP server ${def.name}`, lines, ...(fields.length ? { fields } : {}) }, (values) => {
+        const v = filled(fields, values);
+        const x = createMcpServer({ ...def, env: { ...givenEnv, ...v.env }, headers: { ...givenHeaders, ...v.headers } });
+        if (target) bindMcpServer(sshOwner(target), x.id, note);
+        return `Added the MCP server ${x.name}${target ? ` and attached it to ${ownerName(target)}: agent sessions there get its tools (mcp__${x.name}__…) from their next message` : ' (attached to nothing yet: hub_mcp_bind)'}.`;
+      });
+    }
+    case 'hub_mcp_bind': {
+      const o = owner(sessionId, a);
+      const x = mcpServer(a.server);
+      const note = s(a.note);
+      return ask(sessionId, { action: 'mcp.bind', title: `Attach MCP server ${x.name} to ${ownerName(o)}`, lines: [howRun(x), ...(x.description ? [x.description] : []), ...(note ? [`Note: ${note}`] : [])] }, () => {
+        bindMcpServer(sshOwner(o), x.id, note);
+        return `Attached ${x.name} to ${ownerName(o)}: agent sessions there get its tools from their next message.`;
+      });
+    }
+    case 'hub_mcp_unbind': {
+      const o = owner(sessionId, a);
+      const x = mcpServer(a.server);
+      if (!mcpBindings(sshOwner(o)).some((b) => b.server.id === x.id)) return { text: `${x.name} is not attached to ${ownerName(o)}.` };
+      return ask(sessionId, { action: 'mcp.unbind', title: `Detach MCP server ${x.name} from ${ownerName(o)}`, lines: [] }, () => {
+        unbindMcpServer(sshOwner(o), x.id);
+        return `Detached ${x.name} from ${ownerName(o)}.`;
+      });
+    }
+    case 'hub_mcp_set': {
+      const x = mcpServer(a.server);
+      const givenEnv = strings(a.env);
+      const fields: HubActionField[] = (Array.isArray(a.ask) ? a.ask.filter((n): n is string => typeof n === 'string') : [])
+        .filter((n) => !(n in givenEnv))
+        .map((n) => ({ name: n, description: x.env.includes(n) ? 'A new value' : '', secret: true, required: true, kind: 'env' as const }));
+      const description = typeof a.description === 'string' ? a.description : undefined;
+      if (!fields.length && !Object.keys(givenEnv).length && description === undefined) return { text: 'Nothing to change: give ask, env or description.', isError: true };
+      const lines = [...givenLines(givenEnv, () => true), ...(description !== undefined ? [`description: ${oneLine(description) || '(empty)'}`] : [])];
+      return ask(sessionId, { action: 'mcp.set', title: `Change MCP server ${x.name}`, lines, ...(fields.length ? { fields } : {}) }, (values) => {
+        const v = filled(fields, values);
+        updateMcpServer(x.id, { env: { ...givenEnv, ...v.env }, ...(description !== undefined ? { description } : {}) });
+        return `Changed ${x.name}: agent sessions get the new values from their next message.`;
+      });
+    }
+    case 'hub_mcp_remove': {
+      const x = mcpServer(a.server);
+      const where = x.projectIds.length + x.groupIds.length;
+      return ask(sessionId, { action: 'mcp.remove', title: `Remove MCP server ${x.name} from the hub`, lines: where ? [`Attached to ${where} project(s) / group(s): they lose it.`] : [] }, () => {
+        deleteMcpServer(x.id);
+        return `Removed ${x.name}.`;
       });
     }
     default:

@@ -158,6 +158,15 @@ function popular(): McpCatalogEntry[] {
   return popularCache;
 }
 
+/** A catalog entry by its id or title: the hub's popular list first, then a Registry search. */
+export async function catalogLookup(ref: string): Promise<McpCatalogEntry | null> {
+  const want = ref.trim().toLowerCase();
+  const match = (e: McpCatalogEntry) => e.id.toLowerCase() === want || e.title.toLowerCase() === want;
+  const known = popular().find(match);
+  if (known) return known;
+  return (await mcpCatalog(ref, undefined)).entries.find(match) ?? null;
+}
+
 const cache = new Map<string, { at: number; value: McpCatalogResponse }>();
 
 export async function mcpCatalog(q: string | undefined, cursor: string | undefined): Promise<McpCatalogResponse> {

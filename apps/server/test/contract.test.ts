@@ -1020,6 +1020,13 @@ test('hub MCP server: open_pane and close_pane reach the session (rust: `hubness
     'hub_project_update',
     'hub_group_update',
     'hub_run_add',
+    'hub_mcp_catalog',
+    'hub_mcp_servers',
+    'hub_mcp_add',
+    'hub_mcp_bind',
+    'hub_mcp_unbind',
+    'hub_mcp_set',
+    'hub_mcp_remove',
   ]);
   const bad = await rpc(3, 'tools/call', { name: 'open_pane', arguments: { kind: 'video', target: 'x' } });
   assert.equal(bad.result.isError, true);
@@ -1954,7 +1961,25 @@ test('hub tools: the agent reads the hub, and every change waits for the person 
   const cards = async () => (await feed(s.id)).filter((e: any) => e.kind === 'approval' && e.hub);
   try {
     const tools = (await call('GET', `/sessions/${s.id}/hub/tools`)).json.map((t: any) => t.name);
-    assert.deepEqual(tools, ['hub_context', 'hub_projects', 'hub_ssh_connections', 'hub_ssh_bind', 'hub_ssh_unbind', 'hub_ssh_create', 'hub_ssh_test', 'hub_project_update', 'hub_group_update', 'hub_run_add']);
+    assert.deepEqual(tools, [
+      'hub_context',
+      'hub_projects',
+      'hub_ssh_connections',
+      'hub_ssh_bind',
+      'hub_ssh_unbind',
+      'hub_ssh_create',
+      'hub_ssh_test',
+      'hub_project_update',
+      'hub_group_update',
+      'hub_run_add',
+      'hub_mcp_catalog',
+      'hub_mcp_servers',
+      'hub_mcp_add',
+      'hub_mcp_bind',
+      'hub_mcp_unbind',
+      'hub_mcp_set',
+      'hub_mcp_remove',
+    ]);
     assert.equal((await call('GET', '/sessions/missing/hub/tools')).status, 404);
     assert.equal((await call('POST', `/sessions/${s.id}/hub`, { args: {} })).status, 400, 'tool is required');
 
@@ -2036,6 +2061,157 @@ test('hub tools: the agent reads the hub, and every change waits for the person 
   } finally {
     await call('DELETE', `/sessions/${s.id}`);
     for (const c of (await call('GET', '/ssh')).json) if (c.name.startsWith('tools-')) await call('DELETE', `/ssh/${c.id}`);
+  }
+});
+
+test('MCP servers for projects: kept by the hub, values never shown, attached to projects and groups', async () => {
+  const project = (await call('POST', '/projects/new-repo', { name: 'mcp-kept' })).json;
+  const group = (await call('POST', '/groups', { name: 'MCP group', projectIds: [project.id] })).json;
+  try {
+    assert.deepEqual((await call('GET', '/mcp-servers')).json, []);
+    const bad = (b: object) => call('POST', '/mcp-servers', { name: 'x', command: 'run', ...b });
+    assert.equal((await bad({ name: 'has space' })).status, 400);
+    assert.equal((await bad({ name: 'hub' })).status, 400, "the hub's own name");
+    assert.equal((await bad({ command: '' })).status, 400, 'stdio needs a command');
+    assert.equal((await bad({ transport: 'http', url: 'ftp://x' })).status, 400);
+    assert.equal((await bad({ transport: 'ws' })).status, 400);
+    assert.equal((await bad({ env: { 'BAD NAME': 'v' } })).status, 400);
+    assert.equal((await bad({ env: { TOKEN: 'a\nb' } })).status, 400);
+
+    const created = await call('POST', '/mcp-servers', {
+      name: 'grafana',
+      command: 'mcp-grafana',
+      args: ['--debug'],
+      env: { GRAFANA_URL: 'https://grafana.example', GRAFANA_API_KEY: 'glsa_s3cret' },
+      description: 'Production Grafana',
+    });
+    assert.equal(created.status, 201);
+    const g = created.json;
+    assert.deepEqual(
+      { ...g, id: undefined, createdAt: undefined, updatedAt: undefined },
+      { id: undefined, name: 'grafana', transport: 'stdio', command: 'mcp-grafana', args: ['--debug'], url: '', env: ['GRAFANA_API_KEY', 'GRAFANA_URL'], headers: [], description: 'Production Grafana', catalog: '', projectIds: [], groupIds: [], createdAt: undefined, updatedAt: undefined },
+    );
+    assert.ok(!JSON.stringify((await call('GET', '/mcp-servers')).json).includes('s3cret'), 'values never leave the server');
+    assert.equal((await call('POST', '/mcp-servers', { name: 'Grafana', command: 'x' })).status, 409, 'names are unique, any case');
+    const remote = (await call('POST', '/mcp-servers', { name: 'docs', transport: 'http', url: 'https://docs.example/mcp', headers: { Authorization: 'Bearer t0k' } })).json;
+    assert.deepEqual([remote.command, remote.url, remote.headers], ['', 'https://docs.example/mcp', ['Authorization']]);
+
+    // a change: a value set, one removed, the rest kept
+    const changed = (await call('PATCH', `/mcp-servers/${g.id}`, { env: { GRAFANA_API_KEY: null, GRAFANA_TOKEN: 'new' }, description: 'Grafana (prod)' })).json;
+    assert.deepEqual([changed.env, changed.description, changed.args], [['GRAFANA_TOKEN', 'GRAFANA_URL'], 'Grafana (prod)', ['--debug']]);
+    assert.equal((await call('PATCH', '/mcp-servers/missing', { description: 'x' })).status, 404);
+    assert.equal((await call('PATCH', `/mcp-servers/${g.id}`, { name: 'docs' })).status, 409);
+
+    // bindings, like SSH: per project and group, with a note
+    const url = `/projects/${project.id}/mcp-servers`;
+    assert.deepEqual((await call('GET', url)).json, []);
+    assert.equal((await call('PUT', url, { bindings: [{ serverId: 'missing' }] })).status, 400);
+    const bound = (await call('PUT', url, { bindings: [{ serverId: g.id, note: 'logs of the API' }, { serverId: g.id }] })).json;
+    assert.deepEqual(bound.map((b: any) => [b.server.name, b.note]), [['grafana', 'logs of the API']], 'a repeated one is ignored');
+    await call('PUT', `/groups/${group.id}/mcp-servers`, { bindings: [{ serverId: remote.id }] });
+    const listed = (await call('GET', '/mcp-servers')).json;
+    assert.deepEqual(listed.map((x: any) => [x.name, x.projectIds, x.groupIds]), [['docs', [], [group.id]], ['grafana', [project.id], []]]);
+    assert.equal((await call('GET', '/projects/missing/mcp-servers')).status, 404);
+
+    // a deleted server leaves its projects
+    assert.equal((await call('DELETE', `/mcp-servers/${g.id}`)).status, 200);
+    assert.deepEqual((await call('GET', url)).json, []);
+    assert.equal((await call('DELETE', `/mcp-servers/${g.id}`)).status, 404);
+  } finally {
+    for (const x of (await call('GET', '/mcp-servers')).json) await call('DELETE', `/mcp-servers/${x.id}`);
+    await call('DELETE', `/groups/${group.id}`);
+  }
+});
+
+test('MCP servers for projects in a turn: the agent gets the attached ones with their values, and is told what they are', async () => {
+  useFixture('claude-tool-turn.jsonl');
+  const project = (await call('POST', '/projects/new-repo', { name: 'mcp-turn' })).json;
+  assert.equal((await call('PUT', `/projects/${project.id}/environment`, { sandbox: false })).status, 200);
+  const g = (await call('POST', '/mcp-servers', { name: 'grafana', command: 'mcp-grafana', env: { GRAFANA_API_KEY: 'glsa_turn' }, description: 'Production Grafana' })).json;
+  const docs = (await call('POST', '/mcp-servers', { name: 'docs', transport: 'http', url: 'https://docs.example/mcp', headers: { Authorization: 'Bearer t0k' } })).json;
+  const turn = async () => {
+    rmSync(join(tmp, 'claude-last-mcp'), { force: true });
+    const s = (await call('POST', '/sessions', { projectId: project.id, agent: { kind: 'claude-code' } })).json;
+    assert.equal((await call('POST', `/sessions/${s.id}/messages`, { text: 'hello' })).status, 200);
+    await waitFor(s.id, (x) => x.status === 'idle' && x.agentSessionId, 'the turn to finish');
+    return { mcp: JSON.parse(readFileSync(join(tmp, 'claude-last-mcp'), 'utf8')), args: readFileSync(join(tmp, 'claude-last-args'), 'utf8') };
+  };
+  try {
+    let r = await turn();
+    assert.deepEqual(Object.keys(r.mcp.mcpServers), ['hub'], 'nothing attached: only the hub');
+    assert.ok(!r.args.includes('## MCP servers'));
+
+    await call('PUT', `/projects/${project.id}/mcp-servers`, { bindings: [{ serverId: g.id, note: 'read the API logs' }, { serverId: docs.id }] });
+    r = await turn();
+    assert.deepEqual(r.mcp.mcpServers.grafana, { command: 'mcp-grafana', args: [], env: { GRAFANA_API_KEY: 'glsa_turn' } });
+    assert.deepEqual(r.mcp.mcpServers.docs, { type: 'http', url: 'https://docs.example/mcp', headers: { Authorization: 'Bearer t0k' } });
+    assert.ok(r.args.includes('## MCP servers'), 'the agent is told');
+    assert.ok(r.args.includes('- `grafana` — Production Grafana In this project: read the API logs'));
+    assert.ok(!r.args.includes('glsa_turn') && !r.args.includes('t0k'), 'values only in the private file');
+    assert.ok(!r.args.includes('mcp__grafana__'), 'their tools are not pre-allowed: the agent asks as for any tool');
+  } finally {
+    for (const x of (await call('GET', '/mcp-servers')).json) await call('DELETE', `/mcp-servers/${x.id}`);
+  }
+});
+
+test('hub tools for MCP: from the catalog with the values asked on the card, attached, changed and removed', async () => {
+  const project = (await call('POST', '/projects/new-repo', { name: 'mcp-tools' })).json;
+  const s = (await call('POST', '/sessions', { projectId: project.id, agent: { kind: 'claude-code' } })).json;
+  const hub = async (tool: string, args: object = {}) => (await call('POST', `/sessions/${s.id}/hub`, { tool, args })).json;
+  const answer = async (rid: string, body: object) => call('POST', `/sessions/${s.id}/approvals/${encodeURIComponent(rid)}`, body);
+  const poll = async (rid: string) => (await call('GET', `/sessions/${s.id}/hub/${encodeURIComponent(rid)}`)).json;
+  const lastCard = async () => (await feed(s.id)).filter((e: any) => e.kind === 'approval' && e.hub).at(-1);
+  try {
+    const catalog = (await hub('hub_mcp_catalog')).text;
+    assert.match(catalog, /Context7 — id io\.github\.upstash\/context7/);
+    assert.match(catalog, /option 0: stdio: npx .*needs CONTEXT7_API_KEY/);
+
+    // the token is asked on the card; it never shows in the feed
+    const add = await hub('hub_mcp_add', { catalog: 'io.github.upstash/context7', description: 'Library docs', note: 'for the frontend' });
+    assert.ok(add.pending, JSON.stringify(add));
+    const card = await lastCard();
+    assert.equal(card.hub.title, 'Add MCP server context7');
+    assert.deepEqual(card.hub.fields.map((f: any) => [f.name, f.kind, f.secret]), [['CONTEXT7_API_KEY', 'env', true]]);
+    assert.ok(card.hub.lines.includes('Attach to project mcp-tools — for the frontend'));
+    await answer(add.pending, { decision: 'allow', values: { CONTEXT7_API_KEY: 'ctx7_s3cret' } });
+    assert.match((await poll(add.pending)).text, /^Added the MCP server context7 and attached it to project mcp-tools/);
+    const [kept] = (await call('GET', '/mcp-servers')).json;
+    assert.deepEqual([kept.name, kept.env, kept.catalog, kept.projectIds], ['context7', ['CONTEXT7_API_KEY'], 'io.github.upstash/context7', [project.id]]);
+    assert.ok(!JSON.stringify(await feed(s.id)).includes('ctx7_s3cret'), 'the value is not in the feed');
+    assert.match((await hub('hub_context')).text, /## MCP servers\n- `context7` — Library docs — here: for the frontend/);
+    assert.match((await hub('hub_mcp_servers')).text, /`context7` — stdio: npx .* — attached to: project mcp-tools/);
+
+    // a value the person typed in the chat may go along: masked on the card
+    const byHand = await hub('hub_mcp_add', { name: 'grafana', command: 'mcp-grafana', env: { GRAFANA_API_KEY: 'from-chat' }, ask: ['GRAFANA_URL'], description: 'Prod Grafana' });
+    const c2 = await lastCard();
+    assert.ok(c2.hub.lines.includes('GRAFANA_API_KEY: •••• (given in the chat)'));
+    assert.ok(!JSON.stringify(c2).includes('from-chat'));
+    assert.deepEqual(c2.hub.fields.map((f: any) => f.name), ['GRAFANA_URL']);
+    // a required value left empty fails the change
+    await answer(byHand.pending, { decision: 'allow', values: {} });
+    assert.deepEqual(await poll(byHand.pending), { text: 'GRAFANA_URL is required', isError: true });
+    const again = await hub('hub_mcp_add', { name: 'grafana', command: 'mcp-grafana', env: { GRAFANA_API_KEY: 'from-chat' }, ask: ['GRAFANA_URL'] });
+    await answer(again.pending, { decision: 'allow', values: { GRAFANA_URL: 'https://grafana.example' } });
+    assert.match((await poll(again.pending)).text, /^Added the MCP server grafana/);
+    assert.equal((await hub('hub_mcp_add', { name: 'grafana', command: 'x' })).isError, true, 'the name is taken');
+
+    // a new token: asked again on the card
+    const rotate = await hub('hub_mcp_set', { server: 'grafana', ask: ['GRAFANA_API_KEY'] });
+    assert.deepEqual((await lastCard()).hub.fields.map((f: any) => f.name), ['GRAFANA_API_KEY']);
+    await answer(rotate.pending, { decision: 'allow', values: { GRAFANA_API_KEY: 'rotated' } });
+    assert.match((await poll(rotate.pending)).text, /^Changed grafana/);
+
+    const unbind = await hub('hub_mcp_unbind', { server: 'context7' });
+    await answer(unbind.pending, { decision: 'allow' });
+    assert.match((await poll(unbind.pending)).text, /^Detached context7/);
+    const remove = await hub('hub_mcp_remove', { server: 'context7' });
+    await answer(remove.pending, { decision: 'allow' });
+    assert.equal((await poll(remove.pending)).text, 'Removed context7.');
+    assert.deepEqual((await call('GET', '/mcp-servers')).json.map((x: any) => x.name), ['grafana']);
+    assert.match((await hub('hub_mcp_bind', { server: 'nope' })).text, /^No MCP server nope\. There are: grafana/);
+  } finally {
+    await call('DELETE', `/sessions/${s.id}`);
+    for (const x of (await call('GET', '/mcp-servers')).json) await call('DELETE', `/mcp-servers/${x.id}`);
   }
 });
 
@@ -2893,6 +3069,75 @@ test('harness extensions: skills, rules, subagents, commands, plugins; rules rea
   assert.deepEqual(all.json.agents.map((a: any) => a.kind), ['opencode', 'claude-code', 'grok', 'codex']);
   assert.deepEqual(all.json.agents[1], (await call('GET', `/harness/claude-code/extensions?project=${proj.id}`)).json);
   assert.equal((await call('GET', '/harness/extensions?project=missing')).status, 404);
+});
+
+test('harness extensions: subagents and commands created, edited and moved into the trash', async () => {
+  const proj = await mcpProject('items-project');
+  const cl = join(agentHome, '.claude');
+  const cx = join(tmp, 'codex-home');
+  const ocDir = join(tmp, 'xdg', 'opencode');
+  const gk = join(agentHome, '.grok');
+  const ext = (kind: string, all: any) => all.agents.find((a: any) => a.kind === kind);
+  mkdirSync(join(ocDir, 'commands'), { recursive: true });
+
+  // where new files go, per agent and scope
+  const listed = (await call('GET', `/harness/extensions?project=${proj.id}`)).json;
+  assert.deepEqual(ext('claude-code', listed).targets, {
+    agents: { user: join(cl, 'agents'), project: join(proj.path, '.claude', 'agents') },
+    commands: { user: join(cl, 'commands'), project: join(proj.path, '.claude', 'commands') },
+  });
+  assert.deepEqual(ext('codex', listed).targets, { agents: { user: null, project: null }, commands: { user: join(cx, 'prompts'), project: null } });
+  assert.equal(ext('opencode', listed).targets.agents.user, join(ocDir, 'agent'), 'the folder that exists');
+  assert.equal(ext('opencode', listed).targets.commands.user, join(ocDir, 'commands'));
+  assert.deepEqual((await call('GET', '/harness/extensions')).json.agents[1].targets.agents, { user: join(cl, 'agents'), project: null });
+
+  // a subagent: each agent's own frontmatter
+  const sub = { name: 'tester', description: 'Writes tests: unit first', body: 'You write tests.\n\n', scope: 'user', agents: ['claude-code', 'opencode', 'grok'] };
+  const made = await call('POST', '/harness/subagents', sub);
+  assert.equal(made.status, 200);
+  assert.ok(ext('claude-code', made.json).agents.some((a: any) => a.name === 'tester' && a.description === 'Writes tests: unit first'));
+  assert.equal(readFileSync(join(cl, 'agents', 'tester.md'), 'utf8'), '---\nname: tester\ndescription: "Writes tests: unit first"\n---\n\nYou write tests.\n');
+  assert.equal(readFileSync(join(ocDir, 'agent', 'tester.md'), 'utf8'), '---\ndescription: "Writes tests: unit first"\nmode: subagent\n---\n\nYou write tests.\n');
+  assert.ok(existsSync(join(gk, 'agents', 'tester.md')));
+  assert.equal((await call('POST', '/harness/subagents', sub)).status, 409, 'an existing file');
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, body: 'New.', agents: ['claude-code'], replace: true })).status, 200);
+  assert.match(readFileSync(join(cl, 'agents', 'tester.md'), 'utf8'), /\nNew\.\n$/);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, agents: ['codex'] })).status, 400, 'Codex has no subagents');
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'bad name' })).status, 400);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', description: ' ' })).status, 400);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', agents: [] })).status, 400);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', scope: 'project' })).status, 400, 'a project scope needs a project');
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', agents: ['nope'] })).status, 404);
+  assert.ok(!existsSync(join(cl, 'agents', 'x.md')));
+
+  // a command, in a project; without a description it has no frontmatter
+  const cmd = { name: 'release', description: '', body: 'Cut a release.', scope: 'project', agents: ['claude-code'] };
+  const c1 = await call('POST', `/harness/commands?project=${proj.id}`, cmd);
+  assert.equal(c1.status, 200);
+  const cmdFile = join(proj.path, '.claude', 'commands', 'release.md');
+  assert.equal(readFileSync(cmdFile, 'utf8'), 'Cut a release.\n');
+  assert.deepEqual(ext('claude-code', c1.json).commands.find((c: any) => c.name === 'release'), { name: 'release', description: 'Cut a release.', path: cmdFile, scope: 'project' });
+  assert.equal((await call('POST', `/harness/commands?project=${proj.id}`, { ...cmd, agents: ['codex'] })).status, 400, 'Codex reads prompts only from its user folder');
+  assert.equal((await call('POST', '/harness/commands', { ...cmd, scope: 'user', description: 'Ship it', agents: ['codex'] })).status, 200);
+  assert.equal(readFileSync(join(cx, 'prompts', 'release.md'), 'utf8'), '---\ndescription: Ship it\n---\n\nCut a release.\n');
+
+  // edit and delete: only listed subagent / command markdown files
+  const file = (kind: string, p: string, extra = '') => `/harness/${kind}/file?path=${encodeURIComponent(p)}${extra}`;
+  assert.equal((await call('PUT', file('claude-code', cmdFile, `&project=${proj.id}`), { content: 'Cut it.\n' })).status, 200);
+  assert.equal(readFileSync(cmdFile, 'utf8'), 'Cut it.\n');
+  assert.equal((await call('PUT', file('claude-code', cmdFile), { content: 'x' })).status, 403, 'a project file needs its project');
+  assert.equal((await call('PUT', file('claude-code', join(cl, 'CLAUDE.md')), { content: 'x' })).status, 403);
+  assert.equal((await call('PUT', file('claude-code', join(cl, 'skills', 'pdf', 'SKILL.md')), { content: 'x' })).status, 403, 'skills have their own page');
+  assert.equal((await call('PUT', file('opencode', join(ocDir, 'opencode.json')), { content: '{}' })).status, 403);
+  assert.equal((await call('PUT', file('claude-code', '/etc/passwd'), { content: 'x' })).status, 403);
+  assert.equal((await call('PUT', '/harness/claude-code/file', { content: 'x' })).status, 400);
+  const gone = await call('DELETE', file('claude-code', cmdFile, `&project=${proj.id}`));
+  assert.equal(gone.status, 200);
+  assert.ok(!existsSync(cmdFile));
+  assert.ok(!ext('claude-code', gone.json).commands.some((c: any) => c.name === 'release'));
+  assert.equal((await call('DELETE', file('claude-code', join(cl, 'agents', 'tester.md')))).status, 200);
+  assert.ok(!existsSync(join(cl, 'agents', 'tester.md')));
+  assert.equal((await call('DELETE', file('claude-code', join(cl, 'agents', 'tester.md')))).status, 403, 'no longer listed');
 });
 
 test('harness MCP catalog: popular list, registry search through the hub, errors', async () => {

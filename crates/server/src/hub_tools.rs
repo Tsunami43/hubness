@@ -10,12 +10,12 @@
 //! returns `{ pending }` and the MCP server polls `GET /sessions/:id/hub/:requestId`. No tool
 //! returns a secret's value or a private key.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{LazyLock, Mutex};
 
-use hubness_core::{GitLoginSource, HubActionInfo, HubToolResult, Project, ProjectGroup, SessionStatus, SshConnection};
+use hubness_core::{GitLoginSource, HubActionField, HubActionInfo, HubToolResult, Project, ProjectGroup, SessionStatus, SshConnection};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
@@ -143,6 +143,70 @@ pub fn tools() -> Value {
                 },
                 "required": ["name", "command"]
             }
+        },
+        {
+            "name": "hub_mcp_catalog",
+            "description": "Search the MCP catalog (the hub's popular list, or the MCP Registry with a query): servers like Grafana, GitHub, Postgres, with how each runs and the values it needs (token, URL). Then hub_mcp_add with its id.",
+            "inputSchema": { "type": "object", "properties": { "query": str_prop("What to look for: \"grafana\", \"postgres\". Empty — the popular list.") } }
+        },
+        {
+            "name": "hub_mcp_servers",
+            "description": "The MCP servers the hub keeps for projects and groups: what each reaches and where it is attached. (Servers every agent has everywhere are in Harness → MCP.)",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "hub_mcp_add",
+            "description": "Add an MCP server to the hub and attach it to a project or group (default: this session's) — from the catalog (catalog: its id) or by hand (command / url). Values it needs (tokens, URLs) are asked from the person on the approval card; pass in env / headers only values the person gave you in this chat. Its tools reach agent sessions there from their next message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": props(vec![
+                    ("catalog", str_prop("Catalog id from hub_mcp_catalog (e.g. io.github.grafana/mcp-grafana).")),
+                    ("option", json!({ "type": "number", "description": "Which of the catalog entry's ways to run it (index from hub_mcp_catalog; default the first)." })),
+                    ("name", str_prop("Short name its tools appear under (letters, digits, - _). Default: the catalog's.")),
+                    ("transport", json!({ "type": "string", "enum": ["stdio", "http", "sse"], "description": "By hand: stdio (a command) or http / sse (a URL)." })),
+                    ("command", str_prop("By hand, stdio: the command.")),
+                    ("args", json!({ "type": "array", "items": { "type": "string" }, "description": "By hand, stdio: its arguments." })),
+                    ("url", str_prop("By hand, http / sse: the address.")),
+                    ("env", json!({ "type": "object", "additionalProperties": { "type": "string" }, "description": "Variables the person gave in the chat (others are asked on the card)." })),
+                    ("headers", json!({ "type": "object", "additionalProperties": { "type": "string" }, "description": "Headers the person gave in the chat." })),
+                    ("ask", json!({ "type": "array", "items": { "type": "string" }, "description": "By hand: names of variables to ask the person for on the card." })),
+                    ("description", str_prop("What it is and what it reaches: \"Grafana of production: metrics, Loki logs of the API\". Agents read it.")),
+                    ("note", str_prop("What it is for in this project.")),
+                ], true)
+            }
+        },
+        {
+            "name": "hub_mcp_bind",
+            "description": "Attach an MCP server the hub keeps to a project or group, with a note on what it is for there. Asks the person first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": props(vec![("server", str_prop("The server: its name or id.")), ("note", str_prop("What it is for here."))], true),
+                "required": ["server"]
+            }
+        },
+        {
+            "name": "hub_mcp_unbind",
+            "description": "Detach an MCP server from a project or group. Asks the person first.",
+            "inputSchema": { "type": "object", "properties": props(vec![("server", str_prop("The server: its name or id."))], true), "required": ["server"] }
+        },
+        {
+            "name": "hub_mcp_set",
+            "description": "Change an MCP server's values (a new token) or description: values are asked from the person on the card unless the person gave them in this chat. Asks the person first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": str_prop("The server: its name or id."),
+                    "ask": { "type": "array", "items": { "type": "string" }, "description": "Variable names to ask the person for." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Variables the person gave in the chat." },
+                    "description": str_prop("New description.")
+                },
+                "required": ["server"]
+            }
+        },
+        {
+            "name": "hub_mcp_remove",
+            "description": "Remove an MCP server from the hub (from every project it is attached to). Asks the person first.",
+            "inputSchema": { "type": "object", "properties": { "server": str_prop("The server: its name or id.") }, "required": ["server"] }
         }
     ])
 }
@@ -349,6 +413,23 @@ async fn context(state: &AppState, session_id: &str, a: &Args) -> ApiResult<Stri
         out.push(format!("Not attached here (hub_ssh_bind): {}", free.join(", ")));
     }
 
+    let mcp = crate::project_mcp::bindings(&db, o.ssh())?;
+    out.push(String::new());
+    out.push("## MCP servers".into());
+    if mcp.is_empty() {
+        out.push("- none attached".into());
+    }
+    for b in &mcp {
+        let desc = if b.server.description.is_empty() { String::new() } else { format!(" — {}", one_line(&b.server.description)) };
+        let note = if b.note.is_empty() { String::new() } else { format!(" — here: {}", one_line(&b.note)) };
+        out.push(format!("- `{}`{desc}{note}", b.server.name));
+    }
+    let free_mcp: Vec<String> =
+        crate::project_mcp::list(&db)?.into_iter().filter(|x| !mcp.iter().any(|b| b.server.id == x.id)).map(|x| x.name).collect();
+    if !free_mcp.is_empty() {
+        out.push(format!("Not attached here (hub_mcp_bind): {}", free_mcp.join(", ")));
+    }
+
     let logins = crate::git_auth::list(&db)?;
     let of = crate::git_auth::logins_of(&db, o.git(), &hosts)?;
     out.push(String::new());
@@ -435,11 +516,118 @@ fn ssh_text(db: &Connection) -> ApiResult<String> {
     Ok(out.join("\n"))
 }
 
+// ---------- MCP servers ----------
+
+fn mcp_server(db: &Connection, r: Option<&Value>) -> ApiResult<hubness_core::ProjectMcpServer> {
+    let name = s(r);
+    match crate::project_mcp::find(db, &name)? {
+        Some(x) => Ok(x),
+        None => {
+            let names = crate::project_mcp::list(db)?.into_iter().map(|m| m.name).collect::<Vec<_>>().join(", ");
+            Err(HttpError::not_found(format!("No MCP server {name}. There are: {}", if names.is_empty() { "none".into() } else { names })))
+        }
+    }
+}
+
+/// The string values of an object argument, in its order.
+fn strings(v: Option<&Value>) -> Vec<(String, String)> {
+    v.and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, x)| x.as_str().map(|x| (k.clone(), x.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn how_run(transport: &str, command: &str, args: &[String], url: &str) -> String {
+    if transport == "stdio" {
+        let parts: Vec<&str> = std::iter::once(command).chain(args.iter().map(String::as_str)).filter(|x| !x.is_empty()).collect();
+        format!("stdio: {}", parts.join(" "))
+    } else {
+        format!("{transport}: {url}")
+    }
+}
+
+fn catalog_text(entries: &[hubness_core::McpCatalogEntry]) -> String {
+    if entries.is_empty() {
+        return "Nothing found in the catalog.".into();
+    }
+    let mut out = vec![];
+    for e in entries {
+        out.push(format!("- {} — id {} — {}", e.title, e.id, one_line(&e.description)));
+        for (i, o) in e.options.iter().enumerate() {
+            let vars: Vec<String> = o
+                .env
+                .iter()
+                .chain(o.headers.iter())
+                .map(|v| format!("{}{}{}", v.name, if v.required { "" } else { "?" }, if v.secret { " (secret)" } else { "" }))
+                .collect();
+            let how =
+                how_run(o.transport.as_str(), o.command.as_deref().unwrap_or_default(), &o.args, o.url.as_deref().unwrap_or_default());
+            let needs = if vars.is_empty() { String::new() } else { format!(" — needs {}", vars.join(", ")) };
+            out.push(format!("  option {i}: {how}{needs}"));
+        }
+    }
+    out.join("\n")
+}
+
+/// A catalog var as a card field (its value given in the chat: not a field).
+fn field(v: &hubness_core::McpCatalogVar, kind: &str) -> HubActionField {
+    HubActionField {
+        name: v.name.clone(),
+        description: v.description.clone(),
+        secret: v.secret,
+        required: v.required,
+        value: v.value.clone().filter(|x| !x.is_empty() && !v.secret),
+        kind: Some(kind.into()),
+    }
+}
+
+/// Lines for values given in the chat: a secret masked.
+fn given_lines(vals: &[(String, String)], secret: impl Fn(&str) -> bool) -> Vec<String> {
+    vals.iter().map(|(k, v)| format!("{k}: {}", if secret(k) { "•••• (given in the chat)" } else { v })).collect()
+}
+
+type Pairs = Vec<(String, String)>;
+
+/// The card's values for its fields, split into variables and headers; a required one left
+/// empty fails the change.
+fn filled(fields: &[HubActionField], values: &Values) -> ApiResult<(Pairs, Pairs)> {
+    let (mut env, mut headers) = (vec![], vec![]);
+    for f in fields {
+        let v = values.get(&f.name).map(|x| x.trim().to_string()).unwrap_or_default();
+        if v.is_empty() {
+            if f.required {
+                return Err(HttpError::bad_request(format!("{} is required", f.name)));
+            }
+            continue;
+        }
+        if f.kind.as_deref() == Some("header") { &mut headers } else { &mut env }.push((f.name.clone(), v));
+    }
+    Ok((env, headers))
+}
+
+/// `{ name: value }` of the pairs, later ones winning.
+fn object(pairs: impl IntoIterator<Item = (String, String)>) -> Value {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert(k, json!(v));
+    }
+    Value::Object(m)
+}
+
+fn fields_or_none(fields: Vec<HubActionField>) -> Option<Vec<HubActionField>> {
+    if fields.is_empty() { None } else { Some(fields) }
+}
+
 // ---------- changes, on the person's word ----------
 
 type Work = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
-/// The change itself, run once allowed.
-type Run = Box<dyn FnOnce(AppState) -> Work + Send>;
+/// The values typed on the card, by field name.
+type Values = BTreeMap<String, String>;
+/// The change itself, run once allowed (with the card's values).
+type Run = Box<dyn FnOnce(AppState, Values) -> Work + Send>;
 
 #[derive(PartialEq)]
 enum State {
@@ -474,8 +662,8 @@ fn hub() -> std::sync::MutexGuard<'static, Hub> {
     HUB.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-async fn perform(state: AppState, run: Run) -> HubToolResult {
-    match run(state).await {
+async fn perform(state: AppState, run: Run, values: Values) -> HubToolResult {
+    match run(state, values).await {
         Ok(t) => HubToolResult::text(t),
         Err(e) => HubToolResult::error(e),
     }
@@ -489,11 +677,13 @@ fn approval_event(id: &str, info: &HubActionInfo, status: &str) -> Value {
 async fn ask(state: &AppState, session_id: &str, info: HubActionInfo, run: Run) -> HubToolResult {
     let id = format!("hub:{}", uuid_v4());
     let in_turn = state.runtime.is_active(session_id);
-    let remembered = hub().remembered.get(session_id).is_some_and(|set| set.contains(&info.action));
+    // a card with values to fill in always asks: nothing is remembered for them
+    let has_fields = info.fields.as_ref().is_some_and(|f| !f.is_empty());
+    let remembered = !has_fields && hub().remembered.get(session_id).is_some_and(|set| set.contains(&info.action));
     if remembered {
         let info = HubActionInfo { remembered: Some(true), ..info };
         runtime::feed_put(state, session_id, &format!("ap:{id}"), approval_event(&id, &info, "allowed"));
-        return perform(state.clone(), run).await;
+        return perform(state.clone(), run, Values::new()).await;
     }
     hub().pending.insert(
         id.clone(),
@@ -547,7 +737,7 @@ pub async fn respond(state: &AppState, session_id: &str, request_id: &str, d: &c
     if allow {
         runtime::feed_patch(state, session_id, &uid, json!({ "status": "allowed" }));
         let result = match run {
-            Some(run) => perform(state.clone(), run).await,
+            Some(run) => perform(state.clone(), run, d.values.clone().unwrap_or_default()).await,
             None => HubToolResult::error("Nothing to do"),
         };
         if let Some(p) = hub().pending.get_mut(request_id) {
@@ -615,10 +805,15 @@ pub async fn call(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
 
 /// A change that only touches the database, as a `Run`.
 fn db_work(f: impl FnOnce(&Connection, &crate::Config) -> ApiResult<String> + Send + 'static) -> Run {
-    Box::new(move |state: AppState| {
+    db_work_v(move |db, cfg, _| f(db, cfg))
+}
+
+/// A database change that takes the card's values.
+fn db_work_v(f: impl FnOnce(&Connection, &crate::Config, Values) -> ApiResult<String> + Send + 'static) -> Run {
+    Box::new(move |state: AppState, values: Values| {
         Box::pin(async move {
             let db = state.db().map_err(|e| e.message)?;
-            f(&db, state.config()).map_err(|e| e.message)
+            f(&db, state.config(), values).map_err(|e| e.message)
         }) as Work
     })
 }
@@ -666,6 +861,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 title: format!("Attach SSH {} to {}", c.name, o.name()),
                 lines,
                 remembered: None,
+                fields: None,
             };
             let run = db_work(move |db, _| {
                 let mut list: Vec<Value> = crate::ssh::bindings(db, o.ssh())?
@@ -704,6 +900,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 title: format!("Detach SSH {} from {}", c.name, o.name()),
                 lines: vec![],
                 remembered: None,
+                fields: None,
             };
             let run = db_work(move |db, _| {
                 let list: Vec<Value> = crate::ssh::bindings(db, o.ssh())?
@@ -725,7 +922,13 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 lines.push(description.clone());
             }
             lines.push("The hub generates a new key for it.".into());
-            let info = HubActionInfo { action: "ssh.create".into(), title: format!("Add SSH connection {name}"), lines, remembered: None };
+            let info = HubActionInfo {
+                action: "ssh.create".into(),
+                title: format!("Add SSH connection {name}"),
+                lines,
+                remembered: None,
+                fields: None,
+            };
             let body = json!({ "name": name, "host": host, "port": port, "username": username, "description": description });
             let run = db_work(move |db, cfg| {
                 let input: crate::ssh::Input = serde_json::from_value(body).map_err(|e| HttpError::bad_request(e.to_string()))?;
@@ -748,8 +951,9 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 title: format!("Connect to {} and trust its host key", c.name),
                 lines: vec![format!("{}@{}:{}", c.username, c.host, c.port)],
                 remembered: None,
+                fields: None,
             };
-            let run: Run = Box::new(move |state: AppState| {
+            let run: Run = Box::new(move |state: AppState, _: Values| {
                 Box::pin(async move {
                     let r = crate::ssh::test(&state, &c.id).await.map_err(|e| e.message)?;
                     if !r.ok {
@@ -774,6 +978,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 title: format!("Change project {}", p.name),
                 lines: patch_lines(&patch),
                 remembered: None,
+                fields: None,
             };
             let run = db_work(move |db, _| {
                 let get = |k: &str| patch.iter().find(|(x, _)| *x == k).map(|(_, v)| v.clone());
@@ -798,6 +1003,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 title: format!("Change group {}", g.name),
                 lines: patch_lines(&patch),
                 remembered: None,
+                fields: None,
             };
             let run = db_work(move |db, cfg| {
                 let get = |k: &str| patch.iter().find(|(x, _)| *x == k).map(|(_, v)| v.clone());
@@ -827,6 +1033,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 title: format!("Add a run command to {}", p.name),
                 lines: vec![line],
                 remembered: None,
+                fields: None,
             };
             let body = json!({ "name": name, "command": command, "port": port });
             let run = db_work(move |db, _| {
@@ -834,6 +1041,293 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 let p = projects::get(db, &p.id)?.unwrap_or(p);
                 let r = crate::runs::create_run(db, &p, &fields)?;
                 Ok(format!("Added the run command {} to {}.", r.config.name, p.name))
+            });
+            Ok(ask(state, session_id, info, run).await)
+        }
+        "hub_mcp_catalog" => {
+            let q = s(a.get("query"));
+            let r = crate::extensions::mcp_catalog(if q.is_empty() { None } else { Some(&q) }, None).await?;
+            Ok(HubToolResult::text(catalog_text(&r.entries)))
+        }
+        "hub_mcp_servers" => {
+            let db = state.db()?;
+            let list = crate::project_mcp::list(&db)?;
+            if list.is_empty() {
+                return Ok(HubToolResult::text("The hub keeps no MCP servers for projects yet (hub_mcp_add adds one)."));
+            }
+            let (projects_all, groups_all) = (catalog::list_projects(&db)?, groups::list(&db)?);
+            let mut out = vec!["# MCP servers for projects".to_string()];
+            for x in &list {
+                let mut where_: Vec<String> = x
+                    .project_ids
+                    .iter()
+                    .map(|id| format!("project {}", projects_all.iter().find(|p| &p.id == id).map(|p| p.name.as_str()).unwrap_or(id)))
+                    .collect();
+                where_.extend(
+                    x.group_ids
+                        .iter()
+                        .map(|id| format!("group {}", groups_all.iter().find(|g| &g.id == id).map(|g| g.name.as_str()).unwrap_or(id))),
+                );
+                let desc = if x.description.is_empty() { String::new() } else { format!(" — {}", one_line(&x.description)) };
+                let vars = if x.env.is_empty() { String::new() } else { format!(" — variables: {}", x.env.join(", ")) };
+                out.push(format!(
+                    "- `{}` — {}{desc}{vars} — attached to: {}",
+                    x.name,
+                    how_run(x.transport.as_str(), &x.command, &x.args, &x.url),
+                    if where_.is_empty() { "nothing".to_string() } else { where_.join(", ") }
+                ));
+            }
+            Ok(HubToolResult::text(out.join("\n")))
+        }
+        "hub_mcp_add" => {
+            let target = {
+                let db = state.db()?;
+                let sess = repo::get(&db, session_id)?;
+                let has = !s(a.get("project")).is_empty()
+                    || !s(a.get("group")).is_empty()
+                    || sess.as_ref().is_some_and(|x| x.project_id.is_some() || x.group_id.is_some());
+                if has { Some(owner(&db, session_id, a)?) } else { None }
+            };
+            let given_env = strings(a.get("env"));
+            let given_headers = strings(a.get("headers"));
+            let mut fields: Vec<HubActionField> = vec![];
+            let mut secret_vars: Option<Vec<(String, bool)>> = None;
+            let (transport, command, args, url, name, description, catalog_id);
+            let catalog_ref = s(a.get("catalog"));
+            if !catalog_ref.is_empty() {
+                let Some(found) = crate::extensions::catalog_lookup(&catalog_ref).await? else {
+                    return Ok(HubToolResult::error(format!("No catalog entry {catalog_ref}: look it up with hub_mcp_catalog.")));
+                };
+                if found.options.is_empty() {
+                    return Ok(HubToolResult::error(format!(
+                        "{} has no way to run it the hub knows: add it by hand (command or url).",
+                        found.title
+                    )));
+                }
+                let idx = a.get("option").and_then(Value::as_f64);
+                let o = match idx {
+                    Some(i) if i >= 0.0 && i.fract() == 0.0 => found.options.get(i as usize),
+                    Some(_) => None,
+                    None => found.options.first(),
+                };
+                let Some(o) = o else {
+                    let shown = a.get("option").map(|v| v.to_string()).unwrap_or_default();
+                    return Ok(HubToolResult::error(format!(
+                        "{} has no option {shown}: options 0…{}.",
+                        found.title,
+                        found.options.len() as i64 - 1
+                    )));
+                };
+                for v in &o.env {
+                    if !given_env.iter().any(|(k, _)| k == &v.name) {
+                        fields.push(field(v, "env"));
+                    }
+                }
+                for v in &o.headers {
+                    if !given_headers.iter().any(|(k, _)| k == &v.name) {
+                        fields.push(field(v, "header"));
+                    }
+                }
+                secret_vars = Some(o.env.iter().chain(o.headers.iter()).map(|v| (v.name.clone(), v.secret)).collect());
+                transport = o.transport.as_str().to_string();
+                command = o.command.clone().unwrap_or_default();
+                args = o.args.clone();
+                url = o.url.clone().unwrap_or_default();
+                let n = s(a.get("name"));
+                name = if n.is_empty() { found.suggested_name.clone() } else { n };
+                let d = s(a.get("description"));
+                description = if d.is_empty() { found.description.clone() } else { d };
+                catalog_id = found.id.clone();
+            } else {
+                let t = s(a.get("transport"));
+                transport = if !t.is_empty() {
+                    t
+                } else if !s(a.get("url")).is_empty() {
+                    "http".into()
+                } else {
+                    "stdio".into()
+                };
+                command = s(a.get("command"));
+                args = string_list(a.get("args"));
+                url = s(a.get("url"));
+                name = s(a.get("name"));
+                description = s(a.get("description"));
+                catalog_id = String::new();
+                for n in string_list(a.get("ask")) {
+                    fields.push(HubActionField {
+                        name: n,
+                        description: String::new(),
+                        secret: true,
+                        required: true,
+                        value: None,
+                        kind: Some("env".into()),
+                    });
+                }
+            }
+            if name.is_empty() {
+                return Ok(HubToolResult::error("Give it a name."));
+            }
+            if crate::project_mcp::find(&*state.db()?, &name)?.is_some() {
+                return Ok(HubToolResult::error(format!("The hub already keeps an MCP server named {name}: hub_mcp_bind attaches it.")));
+            }
+            let note = s(a.get("note"));
+            let mut lines = vec![how_run(&transport, &command, &args, &url)];
+            if !description.is_empty() {
+                lines.push(description.clone());
+            }
+            let given: Vec<(String, String)> = given_env.iter().chain(given_headers.iter()).cloned().collect();
+            // as `{ ...env, ...headers }`: a name given twice shows once, in its first place, with the last value
+            let mut merged: Vec<(String, String)> = vec![];
+            for (k, v) in given {
+                match merged.iter_mut().find(|(x, _)| *x == k) {
+                    Some(e) => e.1 = v,
+                    None => merged.push((k, v)),
+                }
+            }
+            let secret = |n: &str| secret_vars.as_ref().is_none_or(|vs| vs.iter().find(|(x, _)| x == n).is_none_or(|(_, sec)| *sec));
+            lines.extend(given_lines(&merged, secret));
+            if let Some(t) = &target {
+                lines.push(format!("Attach to {}{}", t.name(), if note.is_empty() { String::new() } else { format!(" — {note}") }));
+            }
+            let info = HubActionInfo {
+                action: "mcp.add".into(),
+                title: format!("Add MCP server {name}"),
+                lines,
+                remembered: None,
+                fields: fields_or_none(fields.clone()),
+            };
+            let run = db_work_v(move |db, cfg, values| {
+                let (env, headers) = filled(&fields, &values)?;
+                let input = crate::project_mcp::Input {
+                    name: Some(name),
+                    transport: Some(transport),
+                    command: Some(command),
+                    args: Some(json!(args)),
+                    url: Some(url),
+                    env: Some(object(given_env.into_iter().chain(env))),
+                    headers: Some(object(given_headers.into_iter().chain(headers))),
+                    description: Some(description),
+                    catalog: Some(catalog_id),
+                };
+                let x = crate::project_mcp::create(db, &cfg.data_dir, input)?;
+                if let Some(t) = &target {
+                    crate::project_mcp::bind(db, t.ssh(), &x.id, &note)?;
+                }
+                Ok(match &target {
+                    Some(t) => format!(
+                        "Added the MCP server {} and attached it to {}: agent sessions there get its tools (mcp__{}__…) from their next message.",
+                        x.name,
+                        t.name(),
+                        x.name
+                    ),
+                    None => format!("Added the MCP server {} (attached to nothing yet: hub_mcp_bind).", x.name),
+                })
+            });
+            Ok(ask(state, session_id, info, run).await)
+        }
+        "hub_mcp_bind" => {
+            let (o, x) = {
+                let db = state.db()?;
+                (owner(&db, session_id, a)?, mcp_server(&db, a.get("server"))?)
+            };
+            let note = s(a.get("note"));
+            let mut lines = vec![how_run(x.transport.as_str(), &x.command, &x.args, &x.url)];
+            if !x.description.is_empty() {
+                lines.push(x.description.clone());
+            }
+            if !note.is_empty() {
+                lines.push(format!("Note: {note}"));
+            }
+            let info = HubActionInfo {
+                action: "mcp.bind".into(),
+                title: format!("Attach MCP server {} to {}", x.name, o.name()),
+                lines,
+                remembered: None,
+                fields: None,
+            };
+            let run = db_work(move |db, _| {
+                crate::project_mcp::bind(db, o.ssh(), &x.id, &note)?;
+                Ok(format!("Attached {} to {}: agent sessions there get its tools from their next message.", x.name, o.name()))
+            });
+            Ok(ask(state, session_id, info, run).await)
+        }
+        "hub_mcp_unbind" => {
+            let (o, x, attached) = {
+                let db = state.db()?;
+                let o = owner(&db, session_id, a)?;
+                let x = mcp_server(&db, a.get("server"))?;
+                let attached = crate::project_mcp::bindings(&db, o.ssh())?.iter().any(|b| b.server.id == x.id);
+                (o, x, attached)
+            };
+            if !attached {
+                return Ok(HubToolResult::text(format!("{} is not attached to {}.", x.name, o.name())));
+            }
+            let info = HubActionInfo {
+                action: "mcp.unbind".into(),
+                title: format!("Detach MCP server {} from {}", x.name, o.name()),
+                lines: vec![],
+                remembered: None,
+                fields: None,
+            };
+            let run = db_work(move |db, _| {
+                crate::project_mcp::unbind(db, o.ssh(), &x.id)?;
+                Ok(format!("Detached {} from {}.", x.name, o.name()))
+            });
+            Ok(ask(state, session_id, info, run).await)
+        }
+        "hub_mcp_set" => {
+            let x = mcp_server(&*state.db()?, a.get("server"))?;
+            let given_env = strings(a.get("env"));
+            let fields: Vec<HubActionField> = string_list(a.get("ask"))
+                .into_iter()
+                .filter(|n| !given_env.iter().any(|(k, _)| k == n))
+                .map(|n| HubActionField {
+                    description: if x.env.contains(&n) { "A new value".into() } else { String::new() },
+                    name: n,
+                    secret: true,
+                    required: true,
+                    value: None,
+                    kind: Some("env".into()),
+                })
+                .collect();
+            let description = a.get("description").and_then(Value::as_str).map(str::to_string);
+            if fields.is_empty() && given_env.is_empty() && description.is_none() {
+                return Ok(HubToolResult::error("Nothing to change: give ask, env or description."));
+            }
+            let mut lines = given_lines(&given_env, |_| true);
+            if let Some(d) = &description {
+                let short = one_line(d);
+                lines.push(format!("description: {}", if short.is_empty() { "(empty)".to_string() } else { short }));
+            }
+            let info = HubActionInfo {
+                action: "mcp.set".into(),
+                title: format!("Change MCP server {}", x.name),
+                lines,
+                remembered: None,
+                fields: fields_or_none(fields.clone()),
+            };
+            let run = db_work_v(move |db, cfg, values| {
+                let (env, _) = filled(&fields, &values)?;
+                let input =
+                    crate::project_mcp::Input { env: Some(object(given_env.into_iter().chain(env))), description, ..Default::default() };
+                crate::project_mcp::update(db, &cfg.data_dir, &x.id, input)?;
+                Ok(format!("Changed {}: agent sessions get the new values from their next message.", x.name))
+            });
+            Ok(ask(state, session_id, info, run).await)
+        }
+        "hub_mcp_remove" => {
+            let x = mcp_server(&*state.db()?, a.get("server"))?;
+            let n = x.project_ids.len() + x.group_ids.len();
+            let info = HubActionInfo {
+                action: "mcp.remove".into(),
+                title: format!("Remove MCP server {} from the hub", x.name),
+                lines: if n > 0 { vec![format!("Attached to {n} project(s) / group(s): they lose it.")] } else { vec![] },
+                remembered: None,
+                fields: None,
+            };
+            let run = db_work(move |db, _| {
+                crate::project_mcp::delete(db, &x.id)?;
+                Ok(format!("Removed {}.", x.name))
             });
             Ok(ask(state, session_id, info, run).await)
         }
@@ -858,7 +1352,7 @@ mod tests {
     #[test]
     fn the_list_names_every_tool_once() {
         let names = tool_names("hub");
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 17);
         assert_eq!(names[0], "mcp__hub__hub_context");
     }
 }

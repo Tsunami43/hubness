@@ -108,6 +108,11 @@ function HubActionCard({
 }) {
   const [denying, setDenying] = useState(false);
   const [reason, setReason] = useState('');
+  // values typed on the card (a token): sent with the answer only, never shown in the feed
+  const fields = hub.fields ?? [];
+  const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((f) => [f.name, f.value ?? ''])));
+  const missing = fields.some((f) => f.required && !(values[f.name] ?? '').trim());
+  const filled = () => Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''));
   return (
     <div className="rounded-xl border-2 border-warn/60 bg-surface">
       <div className="flex items-center gap-2 px-3.5 pt-3 text-sm text-muted">
@@ -124,6 +129,27 @@ function HubActionCard({
               </li>
             ))}
           </ul>
+        ) : null}
+        {fields.length && !denying ? (
+          <div className="space-y-2 pt-1">
+            {fields.map((f) => (
+              <label key={f.name} className="block">
+                <div className="mb-0.5 font-mono text-xs">
+                  {f.name}
+                  {f.required ? <span className="text-warn"> *</span> : null}
+                </div>
+                <input
+                  className={`${inputCls} font-mono text-sm`}
+                  type={f.secret ? 'password' : 'text'}
+                  autoComplete={f.secret ? 'new-password' : 'off'}
+                  value={values[f.name] ?? ''}
+                  onChange={(e) => setValues((cur) => ({ ...cur, [f.name]: e.target.value }))}
+                />
+                {f.description ? <div className="mt-0.5 text-xs text-muted">{f.description}</div> : null}
+              </label>
+            ))}
+            <p className="text-xs text-muted">{t('ap.hubValues')}</p>
+          </div>
         ) : null}
         {denying ? (
           <textarea autoFocus rows={2} className={inputCls} placeholder={t('ap.reasonTool')} value={reason} onChange={(e) => setReason(e.target.value)} />
@@ -144,10 +170,18 @@ function HubActionCard({
             <Button variant="secondary" onClick={() => setDenying(true)}>
               {t('ap.deny')}
             </Button>
-            <Button className="flex-1" variant="secondary" disabled={busy !== null} onClick={() => void onDecide({ decision: 'allow', remember: true })}>
-              {t('ap.allowSession')}
-            </Button>
-            <Button className="flex-1" variant="primary" loading={busy === 'allow'} onClick={() => void onDecide({ decision: 'allow' })}>
+            {fields.length ? null : (
+              <Button className="flex-1" variant="secondary" disabled={busy !== null} onClick={() => void onDecide({ decision: 'allow', remember: true })}>
+                {t('ap.allowSession')}
+              </Button>
+            )}
+            <Button
+              className="flex-1"
+              variant="primary"
+              loading={busy === 'allow'}
+              disabled={missing}
+              onClick={() => void onDecide(fields.length ? { decision: 'allow', values: filled() } : { decision: 'allow' })}
+            >
               {t('ap.allow')}
             </Button>
           </>

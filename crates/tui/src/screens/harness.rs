@@ -48,8 +48,11 @@ impl HarnessScreen {
         if agents.agents.is_empty() {
             return;
         }
-        let mut tabs: Vec<Tab> =
-            vec![Tab::new("mcp", "MCP", Box::new(McpTab::new())), Tab::new("skills", "Skills", Box::new(SkillsTab::new()))];
+        let mut tabs: Vec<Tab> = vec![
+            Tab::new("mcp", "MCP", Box::new(McpTab::new())),
+            Tab::new("mcp-projects", "MCP · projects", Box::new(crate::screens::project_mcp::ProjectServers::default())),
+            Tab::new("skills", "Skills", Box::new(SkillsTab::new())),
+        ];
         tabs.extend(agents.agents.iter().map(|a| Tab::new(a.kind.clone(), a.label.clone(), Box::new(AgentTab::new(&a.kind)))));
         let mut tabs = Tabs::new(tabs);
         if let Some(i) = self.initial.as_deref().and_then(|k| tabs.tabs.iter().position(|t| t.id == k)) {

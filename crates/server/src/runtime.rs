@@ -409,7 +409,7 @@ fn off_the_async_threads<T>(f: impl FnOnce() -> T) -> T {
 /// Start a turn: record the user message, launch the agent, return the updated session.
 pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments: Vec<hubness_core::Attachment>) -> ApiResult<Session> {
     let (parts, starting) = gather_turn(state, session_id, text, &attachments)?;
-    let TurnParts { session, prompt, cwd, scope, mut env, ssh_plan, ssh_untested, git_access, hub_instructions, seq } = parts;
+    let TurnParts { session, prompt, cwd, scope, mut env, ssh_plan, ssh_untested, git_access, mcp, hub_instructions, seq } = parts;
 
     let ssh = turn_ssh(ssh_plan, &ssh_untested);
     // the bound author signs the agent's commits (written before the agent starts)
@@ -427,11 +427,12 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
         })
         .join();
     });
-    let parts_ctx: Vec<String> = [scope.context, ssh.session.as_ref().map(|s| s.context.clone()), Some(git_access.context)]
-        .into_iter()
-        .flatten()
-        .filter(|c| !c.is_empty())
-        .collect();
+    let parts_ctx: Vec<String> =
+        [scope.context, ssh.session.as_ref().map(|s| s.context.clone()), Some(mcp.context.clone()), Some(git_access.context)]
+            .into_iter()
+            .flatten()
+            .filter(|c| !c.is_empty())
+            .collect();
     let scope_ctx = if parts_ctx.is_empty() { None } else { Some(parts_ctx.join("\n\n")) };
     if let Some(s) = &ssh.session {
         env.extend(s.env.iter().cloned());
@@ -449,7 +450,7 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
         system_prompt: context::session_system_prompt(&hub_instructions, scope_ctx),
         wrap: ssh_wrap(scope.wrap, ssh.session.as_ref()),
         env,
-        mcp_servers: state.self_url.get().and_then(|url| crate::mcp::hub_mcp(url, session_id)).into_iter().collect(),
+        mcp_servers: state.self_url.get().and_then(|url| crate::mcp::hub_mcp(url, session_id)).into_iter().chain(mcp.servers).collect(),
         seq: Mutex::new(seq),
         cache: Mutex::default(),
         log: open_turn_log(state.config(), session_id),
@@ -466,6 +467,11 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
     turn.raw(&json!({ "hub": "user", "ts": db::now(), "text": text, "attachments": paths }).to_string());
     for (tag, level, notice) in &ssh.notices {
         turn.put(&format!("{tag}:{}", now_ms()), json!({ "kind": "notice", "level": level, "text": notice }), true);
+    }
+    if !mcp.failed.is_empty() {
+        let text =
+            format!("MCP: {} can't be opened (the secret key changed) — enter its values again in Harness → MCP.", mcp.failed.join(", "));
+        turn.put(&format!("mcp:{}", now_ms()), json!({ "kind": "notice", "level": "error", "text": text }), true);
     }
     set_status(state, session_id, SessionStatus::Running);
 
@@ -489,6 +495,8 @@ struct TurnParts {
     ssh_untested: Vec<String>,
     /// The git logins of the bindings marked for agents.
     git_access: crate::git_auth::AgentAccess,
+    /// The MCP servers the hub keeps for the project / group, for this turn.
+    mcp: crate::project_mcp::TurnMcp,
     hub_instructions: String,
     seq: i64,
 }
@@ -533,6 +541,7 @@ fn gather_turn(
         })
         .collect();
     let git_access = crate::git_auth::agent_git_access(&db, &cfg.data_dir, &git_owners).unwrap_or_default();
+    let mcp = crate::project_mcp::turn_mcp(&db, &cfg.data_dir, &owners).unwrap_or_default();
     let prompt = match handoff {
         Some(h) => format!("{h}\n{text}"),
         None => text.to_string(),
@@ -545,6 +554,7 @@ fn gather_turn(
         ssh_plan,
         ssh_untested,
         git_access,
+        mcp,
         hub_instructions: catalog::settings(&db, cfg)?.session_instructions,
         seq: repo::next_seq(&db, session_id)?,
         scope,

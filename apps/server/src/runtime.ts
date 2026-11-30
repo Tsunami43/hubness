@@ -16,6 +16,7 @@ import { agentWrap, runtimeOf } from './environments.ts';
 import { secretEnv } from './secrets.ts';
 import { sessionSetup, untestedSsh, type Owner, type SessionSsh } from './ssh.ts';
 import { agentGitAccess } from './git-auth.ts';
+import { turnMcp } from './project-mcp.ts';
 import { syncAuthorSync } from './git.ts';
 
 /**
@@ -123,8 +124,10 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
   const ssh = turnSsh(scope.owners, sessionId);
   // the logins of the project's bindings marked for agents; the bound author signs the agent's commits
   const gitAccess = agentGitAccess(scope.owners);
+  // the MCP servers the hub keeps for the project / group, for this turn
+  const mcp = turnMcp(scope.owners);
   for (const p of scope.project ? [scope.project] : scope.members) syncAuthorSync(p.path, p.id);
-  const context = [scope.context, ssh.session?.context, gitAccess.context].filter(Boolean).join('\n\n') || null;
+  const context = [scope.context, ssh.session?.context, mcp.context, gitAccess.context].filter(Boolean).join('\n\n') || null;
   const ctx: RunContext = {
     session,
     cwd,
@@ -134,7 +137,7 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
     // a group session sees exactly the member repositories (real paths, not symlinks)
     extraDirs: scope.group ? scope.members.map((p) => p.path) : [],
     systemPrompt: sessionSystemPrompt(sessionInstructions(), context),
-    mcpServers: [hubMcp(sessionId)],
+    mcpServers: [hubMcp(sessionId), ...mcp.servers],
     env: { ...(scope.project && runtimeOf(scope.project).shareSecretsWithAgents ? secretEnv(scope.project.id) : {}), ...(ssh.session?.env ?? {}), ...gitAccess.env },
     wrap: sshWrap(scope.wrap, ssh.session),
     ...feed,
@@ -149,6 +152,8 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
   feed.put(`u:${Date.now()}`, { kind: 'user', text, ...(attachments.length ? { attachments } : {}) });
   log.raw(JSON.stringify({ hub: 'user', ts: new Date().toISOString(), text, attachments: attachments.map((a) => a.path) }));
   for (const [tag, level, notice] of ssh.notices) feed.put(`${tag}:${Date.now()}`, { kind: 'notice', level, text: notice });
+  if (mcp.failed.length)
+    feed.put(`mcp:${Date.now()}`, { kind: 'notice', level: 'error', text: `MCP: ${mcp.failed.join(', ')} can't be opened (the secret key changed) — enter its values again in Harness → MCP.` });
   setSessionStatus(sessionId, 'running');
 
   return launch(sessionId, session.agent.kind, ctx, turn, () => {

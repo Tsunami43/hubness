@@ -79,6 +79,9 @@ crates/         Rust server, API client and terminal UI (Cargo workspace)
   agent read the hub and change it: every change waits for an approval card with `hub` in the
   feed (`POST /sessions/:id/hub`, polled at `/sessions/:id/hub/:requestId`), whatever the
   permission mode.
+- `project-mcp.ts` — MCP servers the hub keeps for projects and groups (encrypted values,
+  bindings like SSH), handed to agent sessions per turn (RunContext `mcpServers`, stdio or
+  http / sse) and described in their context; never written to the agents' own configs.
 - `mcp-servers.ts`, `extensions.ts` — Harness → MCP (servers × agents, written to each agent's
   own config through `agents/mcp-config.ts`) and each agent's skills / rules / subagents /
   commands; every agent module declares its own paths (`agents/<kind>/extensions.ts`).

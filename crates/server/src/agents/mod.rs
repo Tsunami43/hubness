@@ -131,6 +131,9 @@ pub struct ApprovalDecision {
     /// A hub change: allow this kind of change without asking for the rest of the session.
     #[serde(default)]
     pub remember: Option<bool>,
+    /// A hub change: the values of its fields, by name.
+    #[serde(default)]
+    pub values: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

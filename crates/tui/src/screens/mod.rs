@@ -11,6 +11,7 @@ pub mod harness_skills;
 pub mod home;
 pub mod kit;
 pub mod project;
+pub mod project_mcp;
 pub mod projects;
 pub mod session;
 pub mod settings;

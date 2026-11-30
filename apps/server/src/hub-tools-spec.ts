@@ -100,6 +100,69 @@ export const HUB_TOOLS: HubToolSpec[] = [
       required: ['name', 'command'],
     },
   },
+  {
+    name: 'hub_mcp_catalog',
+    description:
+      'Search the MCP catalog (the hub\'s popular list, or the MCP Registry with a query): servers like Grafana, GitHub, Postgres, with how each runs and the values it needs (token, URL). Then hub_mcp_add with its id.',
+    inputSchema: { type: 'object', properties: { query: str('What to look for: "grafana", "postgres". Empty — the popular list.') } },
+  },
+  {
+    name: 'hub_mcp_servers',
+    description: 'The MCP servers the hub keeps for projects and groups: what each reaches and where it is attached. (Servers every agent has everywhere are in Harness → MCP.)',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'hub_mcp_add',
+    description:
+      "Add an MCP server to the hub and attach it to a project or group (default: this session's) — from the catalog (catalog: its id) or by hand (command / url). Values it needs (tokens, URLs) are asked from the person on the approval card; pass in env / headers only values the person gave you in this chat. Its tools reach agent sessions there from their next message.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        catalog: str('Catalog id from hub_mcp_catalog (e.g. io.github.grafana/mcp-grafana).'),
+        option: { type: 'number', description: 'Which of the catalog entry\'s ways to run it (index from hub_mcp_catalog; default the first).' },
+        name: str('Short name its tools appear under (letters, digits, - _). Default: the catalog\'s.'),
+        transport: { type: 'string', enum: ['stdio', 'http', 'sse'], description: 'By hand: stdio (a command) or http / sse (a URL).' },
+        command: str('By hand, stdio: the command.'),
+        args: { type: 'array', items: { type: 'string' }, description: 'By hand, stdio: its arguments.' },
+        url: str('By hand, http / sse: the address.'),
+        env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Variables the person gave in the chat (others are asked on the card).' },
+        headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Headers the person gave in the chat.' },
+        ask: { type: 'array', items: { type: 'string' }, description: 'By hand: names of variables to ask the person for on the card.' },
+        description: str('What it is and what it reaches: "Grafana of production: metrics, Loki logs of the API". Agents read it.'),
+        note: str('What it is for in this project.'),
+        ...target,
+      },
+    },
+  },
+  {
+    name: 'hub_mcp_bind',
+    description: 'Attach an MCP server the hub keeps to a project or group, with a note on what it is for there. Asks the person first.',
+    inputSchema: { type: 'object', properties: { server: str('The server: its name or id.'), note: str('What it is for here.'), ...target }, required: ['server'] },
+  },
+  {
+    name: 'hub_mcp_unbind',
+    description: 'Detach an MCP server from a project or group. Asks the person first.',
+    inputSchema: { type: 'object', properties: { server: str('The server: its name or id.'), ...target }, required: ['server'] },
+  },
+  {
+    name: 'hub_mcp_set',
+    description: "Change an MCP server's values (a new token) or description: values are asked from the person on the card unless the person gave them in this chat. Asks the person first.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: str('The server: its name or id.'),
+        ask: { type: 'array', items: { type: 'string' }, description: 'Variable names to ask the person for.' },
+        env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Variables the person gave in the chat.' },
+        description: str('New description.'),
+      },
+      required: ['server'],
+    },
+  },
+  {
+    name: 'hub_mcp_remove',
+    description: 'Remove an MCP server from the hub (from every project it is attached to). Asks the person first.',
+    inputSchema: { type: 'object', properties: { server: str('The server: its name or id.') }, required: ['server'] },
+  },
 ];
 
 /** `mcp__hub__<tool>` names for the agents' allow lists. */

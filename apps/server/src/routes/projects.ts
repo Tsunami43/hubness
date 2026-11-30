@@ -34,6 +34,7 @@ import { stopContainer } from '../environments.ts';
 import { createGitLogin, deleteGitLogin, ghLogin, gitLoginInfo, gitLoginsOf, listGitLogins, setGitLoginBindings, updateGitLogin } from '../git-auth.ts';
 import { checkGitLogin, gitLoginAvatar } from '../git-login-check.ts';
 import { remoteHosts, syncAuthor } from '../git.ts';
+import { createMcpServer, deleteMcpServer, listMcpServers, mcpBindings, setMcpBindings, updateMcpServer } from '../project-mcp.ts';
 import { createSsh, deleteSsh, listSsh, setSshBindings, SshBindings, sshBindings, SshCreate, SshPatch, testSsh, updateSsh } from '../ssh.ts';
 import { HttpError } from '../errors.ts';
 import { isActive, stopSession } from '../runtime.ts';
@@ -72,6 +73,20 @@ const GitLoginNew = z.object({
 const GitLoginPatch = GitLoginNew.partial();
 const GitLoginBindings = z.object({ bindings: z.array(z.object({ loginId: z.string(), agents: z.boolean().optional() })).max(100) });
 const GhLogin = TermSizeSchema.extend({ host: z.string(), loginId: z.string().optional() });
+// lengths and name rules are checked by project-mcp with specific messages
+const McpValues = z.record(z.string(), z.string().nullable());
+const McpServerFields = z.object({
+  name: z.string().optional(),
+  transport: z.enum(['stdio', 'http', 'sse'], { error: 'transport: stdio, http or sse' }).optional(),
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  url: z.string().optional(),
+  env: McpValues.optional(),
+  headers: McpValues.optional(),
+  description: z.string().optional(),
+  catalog: z.string().optional(),
+});
+const McpBindings = z.object({ bindings: z.array(z.object({ serverId: z.string(), note: z.string().optional() })).max(100) });
 
 // ---------- projects ----------
 
@@ -194,6 +209,26 @@ projectRoutes.put('/groups/:id/git-logins', async (c) => {
   setGitLoginBindings({ group: g.id }, (await parseBody(c, GitLoginBindings)).bindings);
   for (const p of groupProjects(g)) await syncAuthor(p.path, p.id);
   return c.json(gitLoginsOf({ group: g.id }, await groupRemoteHosts(g.id)));
+});
+
+// ---------- MCP servers the hub keeps for projects and groups (Harness → MCP → For projects) ----------
+
+projectRoutes.get('/mcp-servers', (c) => c.json(listMcpServers()));
+projectRoutes.post('/mcp-servers', async (c) => c.json(createMcpServer(await parseBody(c, McpServerFields)), 201));
+projectRoutes.patch('/mcp-servers/:id', async (c) => c.json(updateMcpServer(c.req.param('id'), await parseBody(c, McpServerFields))));
+projectRoutes.delete('/mcp-servers/:id', (c) => {
+  deleteMcpServer(c.req.param('id'));
+  return c.json({ ok: true });
+});
+projectRoutes.get('/projects/:id/mcp-servers', (c) => c.json(mcpBindings({ project: projectOr404(c.req.param('id')).id })));
+projectRoutes.put('/projects/:id/mcp-servers', async (c) => {
+  const p = projectOr404(c.req.param('id'));
+  return c.json(setMcpBindings({ project: p.id }, (await parseBody(c, McpBindings)).bindings));
+});
+projectRoutes.get('/groups/:id/mcp-servers', (c) => c.json(mcpBindings({ group: groupOr404(c.req.param('id')).id })));
+projectRoutes.put('/groups/:id/mcp-servers', async (c) => {
+  const g = groupOr404(c.req.param('id'));
+  return c.json(setMcpBindings({ group: g.id }, (await parseBody(c, McpBindings)).bindings));
 });
 
 // ---------- SSH connections (Settings → SSH) and their project / group bindings ----------

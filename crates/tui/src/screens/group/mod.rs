@@ -31,6 +31,7 @@ impl GroupScreen {
             Tab::new("ssh", "SSH", Box::new(crate::screens::ssh::Bindings::group(id))),
             Tab::new("settings", "Settings", Box::new(settings::SettingsTab::new(id))),
             Tab::new("git-access", "Git access", Box::new(crate::screens::git_logins::GitLogins::group(id))),
+            Tab::new("mcp", "MCP", Box::new(crate::screens::project_mcp::McpBindings::group(id))),
         ];
         Self { id: id.to_string(), group: Value::Null, tabs: Tabs::new(tabs) }
     }

@@ -304,6 +304,28 @@ struct State {
     /// jsonrpc id of a permission request → its params.
     pending: Vec<(i64, Value)>,
     tool_input: HashMap<String, (String, Value)>,
+    /// MCP transports besides stdio the agent takes (initialize → agentCapabilities.mcpCapabilities).
+    mcp_http: bool,
+    mcp_sse: bool,
+}
+
+/// ACP `mcpServers`: stdio servers always; http / sse ones only when the agent says it takes
+/// them (`mcpCapabilities`), else they are left out.
+pub fn mcp_param(servers: &[crate::mcp::McpServer], http: bool, sse: bool) -> Vec<Value> {
+    servers
+        .iter()
+        .filter_map(|m| {
+            if m.remote() {
+                if (m.transport == "http" && !http) || (m.transport == "sse" && !sse) {
+                    return None;
+                }
+                let headers: Vec<Value> = m.headers.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
+                return Some(json!({ "type": m.transport, "name": m.name, "url": m.url, "headers": headers }));
+            }
+            let env: Vec<Value> = m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
+            Some(json!({ "name": m.name, "command": m.command, "args": m.args, "env": env }))
+        })
+        .collect()
 }
 
 type Calls = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, Value>>>>>;
@@ -575,6 +597,29 @@ impl Client {
         // them via symlinks in cwd (group workspace)
         let extra_dirs = caps["sessionCapabilities"]["additionalDirectories"].as_bool().unwrap_or(false)
             || truthy(caps["sessionCapabilities"].get("additionalDirectories"));
+        {
+            let mut st = self.state.lock().expect("acp state");
+            st.mcp_http = truthy(caps["mcpCapabilities"].get("http"));
+            st.mcp_sse = truthy(caps["mcpCapabilities"].get("sse"));
+        }
+        let (http, sse) = {
+            let st = self.state.lock().expect("acp state");
+            (st.mcp_http, st.mcp_sse)
+        };
+        let skipped: Vec<&str> = self
+            .turn
+            .mcp_servers
+            .iter()
+            .filter(|m| (m.transport == "http" && !http) || (m.transport == "sse" && !sse))
+            .map(|m| m.name.as_str())
+            .collect();
+        if self.spec.mcp_via_param && !skipped.is_empty() {
+            self.turn.put(
+                &format!("mcp-skipped:{}", self.run_tag),
+                json!({ "kind": "notice", "level": "info", "text": format!("{} takes no remote MCP servers: {} not available in this turn.", self.spec.label, skipped.join(", ")) }),
+                true,
+            );
+        }
         let (r, preface, is_new) = self.open_session(truthy(caps.get("loadSession")), extra_dirs).await?;
         let r = if r.is_null() { json!({}) } else { r };
         let sid = self.state.lock().expect("acp state").session_id.clone().unwrap_or_default();
@@ -623,14 +668,11 @@ impl Client {
         }
         p.insert("cwd".into(), json!(self.turn.cwd));
         let servers: Vec<Value> = if self.spec.mcp_via_param {
-            self.turn
-                .mcp_servers
-                .iter()
-                .map(|m| {
-                    let env: Vec<Value> = m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
-                    json!({ "name": m.name, "command": m.command, "args": m.args, "env": env })
-                })
-                .collect()
+            let (http, sse) = {
+                let st = self.state.lock().expect("acp state");
+                (st.mcp_http, st.mcp_sse)
+            };
+            mcp_param(&self.turn.mcp_servers, http, sse)
         } else {
             vec![]
         };
@@ -998,6 +1040,10 @@ pub static OPENCODE: Spec = Spec {
             .mcp_servers
             .iter()
             .map(|m| {
+                if m.remote() {
+                    let headers: Map<String, Value> = m.headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                    return (m.name.clone(), json!({ "type": "remote", "url": m.url, "headers": headers, "enabled": true }));
+                }
                 let mut command = vec![m.command.clone()];
                 command.extend(m.args.iter().cloned());
                 let env: Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
