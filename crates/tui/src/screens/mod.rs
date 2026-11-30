@@ -2,6 +2,7 @@
 
 pub mod composer;
 pub mod feed;
+pub mod git_logins;
 pub mod group;
 pub mod harness;
 pub mod harness_ext;

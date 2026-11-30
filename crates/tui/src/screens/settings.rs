@@ -318,6 +318,8 @@ pub struct GitAccess {
     saved: bool,
     /// The login to keep selected when the list comes back (it may move: the default goes first).
     follow: Option<String>,
+    /// Name and author being asked for a login: its id and the answers so far.
+    describing: Option<(String, Value)>,
 }
 
 /// What the last check says about a login, for its row: the text and whether it is bad news.
@@ -404,6 +406,7 @@ impl Screen for GitAccess {
         let mut a = vec![Action::new("a", "Add a login"), Action::new("r", "Reload")];
         if let Some(c) = self.selected() {
             a.push(Action::new("e", "Edit the selected login"));
+            a.push(Action::new("n", "Name and commit author of the selected login"));
             a.push(Action::new("x", "Delete the selected login"));
             a.push(Action::new("v", "Check the selected login with its host"));
             if c["isDefault"] != true {
@@ -464,6 +467,16 @@ impl Screen for GitAccess {
             "e" => {
                 if let Some(c) = self.selected() {
                     self.edit(&c, ctx);
+                }
+            }
+            "n" => {
+                if let Some(c) = self.selected() {
+                    self.describing = Some((s(&c["id"], "").to_string(), Value::Object(Default::default())));
+                    ctx.prompt(
+                        "describe-name",
+                        format!("Name of {}@{} (to tell the host's logins apart)", s(&c["username"], ""), s(&c["host"], "")),
+                        s(&c["name"], ""),
+                    );
                 }
             }
             "x" => {
@@ -655,6 +668,38 @@ impl Screen for GitAccess {
                     }
                 }
             }
+            "describe-name" | "describe-author" | "describe-email" => {
+                let Some(answer) = result.ok().and_then(|v| v.as_str().map(|x| x.trim().to_string())) else {
+                    self.describing = None;
+                    return;
+                };
+                let Some((id, mut body)) = self.describing.take() else { return };
+                let c = self.list.iter().flatten().find(|c| c["id"] == id.as_str()).cloned().unwrap_or(Value::Null);
+                match key {
+                    "describe-name" => {
+                        body["name"] = json!(answer);
+                        ctx.prompt("describe-author", "Commit author — name (empty: repositories keep theirs)", s(&c["authorName"], ""));
+                    }
+                    "describe-author" => {
+                        body["authorName"] = json!(answer);
+                        ctx.prompt("describe-email", "Commit author: e-mail", s(&c["authorEmail"], ""));
+                    }
+                    _ => {
+                        body["authorEmail"] = json!(answer);
+                        ctx.send("described", Method::PATCH, format!("/git-logins/{}", enc(&id)), body);
+                        return;
+                    }
+                }
+                self.describing = Some((id, body));
+            }
+            "described" => match result {
+                Ok(v) => {
+                    self.follow = v["id"].as_str().map(str::to_string);
+                    ctx.info("login saved");
+                    ctx.get("list", "/git-logins");
+                }
+                Err(e) => ctx.error(e),
+            },
             k if k.starts_with("delete:") => {
                 if matches!(result, Ok(Value::Bool(true))) {
                     ctx.send("list", Method::DELETE, format!("/git-logins/{}", enc(&k[7..])), Value::Null);
@@ -725,7 +770,7 @@ impl GitAccess {
         let t = Theme::get();
         let [hint, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
         let mut lines: Vec<Line> = wrap_words(
-            "Logins the hub uses for fetch, pull, push and clone over HTTPS, several per host: a project uses its own (chosen in the web app), else the host's default. Stored encrypted on the server and never shown again; agents get one only when a project allows it.",
+            "Logins the hub uses for fetch, pull, push and clone over HTTPS, several per host: a project uses its own (its Git access tab), else its group’s, else the host’s default. Stored encrypted on the server and never shown again; agents get one only when a project allows it.",
             area.width.saturating_sub(2) as usize,
         )
         .into_iter()
@@ -768,10 +813,16 @@ impl GitAccess {
                         if bad { Style::default().fg(t.danger) } else { Style::default().fg(t.ok) },
                     ));
                 }
+                let (an, ae) = (s(&c["authorName"], ""), s(&c["authorEmail"], ""));
+                let author = match (an.is_empty(), ae.is_empty()) {
+                    (true, true) => String::new(),
+                    (_, true) => format!(" · commits as {an}"),
+                    _ => format!(" · commits as {} <{ae}>", if an.is_empty() { "?" } else { an }),
+                };
                 let mut lines = vec![
                     Line::from(head),
                     Line::styled(
-                        format!("   {} · {kind} · updated {}", s(&c["username"], ""), since(s(&c["updatedAt"], ""))),
+                        format!("   {} · {kind} · updated {}{author}", s(&c["username"], ""), since(s(&c["updatedAt"], ""))),
                         t.muted_style(),
                     ),
                 ];

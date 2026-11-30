@@ -77,6 +77,7 @@ impl ProjectScreen {
             Tab::new("secrets", "Secrets", Box::new(secrets::SecretsTab::new(id))),
             Tab::new("ssh", "SSH", Box::new(crate::screens::ssh::Bindings::project(id))),
             Tab::new("settings", "Settings", Box::new(settings::SettingsTab::new(id))),
+            Tab::new("git-access", "Git access", Box::new(crate::screens::git_logins::GitLogins::project(id))),
         ];
         Self { id: id.to_string(), project: Value::Null, tabs: Tabs::new(tabs), opener }
     }

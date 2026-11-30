@@ -27,6 +27,12 @@ All notable changes to this project are documented here. The format follows
 - Agents may push with a project's login when its binding allows it ("Agents may push with
   it", off by default): the agent's own git gets that login for that host only, through a
   credential helper in its environment, and is told so in its context.
+- The TUI catches up with the web app on git access: projects and groups get a Git access
+  tab (pick the login per host, let agents push with it, add a host), Settings → Git access
+  sets a login's name and commit author (`n`), and signing in again after a refusal renews
+  the login the project uses with its username filled in.
+- The TUI shows the hub's version in System → Overview, says when a newer release is out,
+  and updates the hub with `U` where it can replace itself (`c` checks again).
 
 ### Changed
 

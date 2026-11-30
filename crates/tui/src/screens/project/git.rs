@@ -90,8 +90,9 @@ pub struct GitTab {
     result: Option<OpResult>,
     /// Sign-in being collected: (host, kind, username).
     login: Option<(String, String, String)>,
-    /// The sign-in typed, waiting to learn which login the project uses for the host: (host, body).
-    login_pending: Option<(String, Value)>,
+    /// The login the project uses for the host being signed in to (`GET /git-logins/:id`): it is
+    /// renewed, its username and kind offered first; null — none, a new login is added.
+    login_target: Value,
     watching: bool,
 }
 
@@ -118,9 +119,24 @@ impl GitTab {
             last_op: None,
             result: None,
             login: None,
-            login_pending: None,
+            login_target: Value::Null,
             watching: false,
         }
+    }
+
+    /// How to sign in: the kind of the login being renewed first.
+    fn ask_login_kind(&mut self, ctx: &mut Ctx) {
+        let Some(host) = self.login.as_ref().map(|l| l.0.clone()) else { return };
+        let mut items: Vec<(String, String)> =
+            vec![("token".into(), "Access token (recommended)".into()), ("password".into(), "Login and password".into())];
+        if self.login_target["kind"] == "password" {
+            items.reverse();
+        }
+        let title = match self.login_target["name"].as_str().filter(|n| !n.is_empty()).or(self.login_target["username"].as_str()) {
+            Some(who) => format!("Sign in again: {who} on {host}"),
+            None => format!("Sign in to {host}"),
+        };
+        ctx.pick("login-kind", title, items);
     }
 
     fn api(&self, rest: &str) -> String {
@@ -585,12 +601,10 @@ impl Screen for GitTab {
             }
             "L" => {
                 if let Some(host) = self.result.as_ref().and_then(|r| r.auth["host"].as_str()) {
+                    // first which login the project uses there: that one is renewed
                     self.login = Some((host.to_string(), String::new(), String::new()));
-                    ctx.pick(
-                        "login-kind",
-                        format!("Sign in to {host}"),
-                        vec![("token".into(), "Access token (recommended)".into()), ("password".into(), "Login and password".into())],
-                    );
+                    self.login_target = Value::Null;
+                    ctx.get("login-which", format!("/projects/{}/git-logins", enc(&self.id)));
                 }
             }
             "-" => self.space(ctx),
@@ -832,23 +846,19 @@ impl Screen for GitTab {
                 self.load_rest(ctx);
             }
             "login-which" => {
-                // the login the project uses for the host is renewed; without one, a new login (the host's default if it is the first)
-                let Some((host, body)) = self.login_pending.take() else { return };
-                let Some(v) = ctx.ok(result) else { return };
-                let used = v["effective"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|c| c["host"] == host.as_str())
-                    .and_then(|c| c["loginId"].as_str());
+                // the login the project uses for the host (its own, its group's or the default); none — a new one
+                let Some(host) = self.login.as_ref().map(|l| l.0.clone()) else { return };
+                let used = result.ok().and_then(|v| {
+                    v["effective"].as_array()?.iter().find(|c| c["host"] == host.as_str())?["loginId"].as_str().map(str::to_string)
+                });
                 match used {
-                    Some(id) => ctx.send("login-saved", Method::PATCH, format!("/git-logins/{}", enc(id)), body),
-                    None => {
-                        let mut body = body;
-                        body["host"] = json!(host);
-                        ctx.send("login-saved", Method::POST, "/git-logins".to_string(), body);
-                    }
+                    Some(id) => ctx.get("login-row", format!("/git-logins/{}", enc(&id))),
+                    None => self.ask_login_kind(ctx),
                 }
+            }
+            "login-row" => {
+                self.login_target = result.unwrap_or(Value::Null);
+                self.ask_login_kind(ctx);
             }
             _ => self.on_answer(key, result, ctx),
         }
@@ -977,7 +987,9 @@ impl GitTab {
                 (Some(kind), Some(l)) => {
                     l.1 = kind;
                     let host = l.0.clone();
-                    ctx.prompt("login-user", format!("Username on {host}"), "");
+                    // renewing a login: its username stays unless changed
+                    let user = self.login_target["username"].as_str().unwrap_or_default().to_string();
+                    ctx.prompt("login-user", format!("Username on {host}"), user);
                 }
                 _ => self.login = None,
             },
@@ -991,8 +1003,15 @@ impl GitTab {
             },
             "login-secret" => {
                 if let (Some(secret), Some((host, kind, user))) = (text.filter(|s| !s.is_empty()), self.login.take()) {
-                    self.login_pending = Some((host, json!({ "username": user, "kind": kind, "secret": secret })));
-                    ctx.get("login-which", format!("/projects/{}/git-logins", enc(&self.id)));
+                    let body = json!({ "username": user, "kind": kind, "secret": secret });
+                    match self.login_target["id"].as_str() {
+                        Some(id) => ctx.send("login-saved", Method::PATCH, format!("/git-logins/{}", enc(id)), body),
+                        None => {
+                            let mut body = body;
+                            body["host"] = json!(host);
+                            ctx.send("login-saved", Method::POST, "/git-logins".to_string(), body);
+                        }
+                    }
                 } else {
                     self.login = None;
                 }
