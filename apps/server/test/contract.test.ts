@@ -2977,7 +2977,12 @@ test('project and group shells', async () => {
 
 test('preview of a port: the app from the root with Host rewritten', async () => {
   const { createServer } = await import('node:http');
-  const app = createServer((req, res) => res.end(`${req.url} ${req.headers.host}`));
+  const app = createServer((req, res) => {
+    // a redirect built from the Host the app was given (FastAPI /items → /items/, Rails, Django)
+    if (req.url === '/items') return res.writeHead(307, { location: `http://${req.headers.host}/items/?a=1` }).end();
+    if (req.url === '/away') return res.writeHead(302, { location: 'https://example.com/login' }).end();
+    res.end(`${req.url} ${req.headers.host}`);
+  });
   // an upgrade (WebSocket, HMR): the handshake reaches the app, then bytes pass both ways
   app.on('upgrade', (req, socket) => {
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\nX-Seen-Host: ${req.headers.host}\r\n\r\n`);
@@ -2995,6 +3000,11 @@ test('preview of a port: the app from the root with Host rewritten', async () =>
     assert.equal((await call('POST', `/projects/${envProject.id}/preview`, { port: appPort })).json.previewPort, pp, 'same port — same preview');
     const body = await fetch(`http://127.0.0.1:${pp}/assets/app.js?x=1`).then((r) => r.text());
     assert.equal(body, `/assets/app.js?x=1 localhost:${appPort}`);
+    // the app's absolute redirect to itself stays on the preview (a phone, Tailscale, https)
+    const moved = await fetch(`http://127.0.0.1:${pp}/items`, { redirect: 'manual' });
+    assert.equal(moved.status, 307);
+    assert.equal(moved.headers.get('location'), '/items/?a=1');
+    assert.equal((await fetch(`http://127.0.0.1:${pp}/away`, { redirect: 'manual' })).headers.get('location'), 'https://example.com/login', 'another site is left alone');
 
     const { connect } = await import('node:net');
     const ws = connect(pp, '127.0.0.1');

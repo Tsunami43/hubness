@@ -188,6 +188,21 @@ function relayHtml(ur: IncomingMessage, res: ServerResponse) {
   });
 }
 
+/**
+ * A redirect the app built from the Host it was given (`localhost:<port>`) points at the app
+ * itself, which the browser can't reach (a phone, Tailscale, a container): keep only its path,
+ * so the browser stays on the preview's own origin, whatever that is (http, https behind Serve).
+ */
+export function previewLocation(location: string, host: string, port: number): string {
+  const m = /^(?:https?:)?\/\/([^/?#]*)(.*)$/is.exec(location);
+  if (!m) return location;
+  const authority = m[1]!.toLowerCase();
+  const names = ['localhost', '127.0.0.1', '[::1]', '0.0.0.0', host.includes(':') ? `[${host.toLowerCase()}]` : host.toLowerCase()];
+  if (!names.some((n) => authority === `${n}:${port}` || (port === 80 && authority === n))) return location;
+  // one leading slash: `//elsewhere` would be another site
+  return `/${m[2]!.replace(/^\/+/, '')}`;
+}
+
 function proxyServer(key: string, target: Target, touch: () => void): Server {
   const server = createServer(async (req, res) => {
     touch();
@@ -212,6 +227,7 @@ function proxyServer(key: string, target: Target, touch: () => void): Server {
       ur.on('error', () => res.destroy());
       ur.on('aborted', () => res.destroy());
       const status = ur.statusCode ?? 502;
+      if (typeof ur.headers.location === 'string') ur.headers.location = previewLocation(ur.headers.location, t.host, t.port);
       const html = page && status !== 204 && status !== 304 && String(ur.headers['content-type'] ?? '').includes('text/html') && !ur.headers['content-encoding'];
       if (html) return relayHtml(ur, res);
       res.writeHead(status, ur.headers);

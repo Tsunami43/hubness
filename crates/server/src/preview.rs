@@ -387,6 +387,28 @@ async fn relay_html(mut parts: hyper::http::response::Parts, mut body: Incoming)
     Response::from_parts(parts, body)
 }
 
+/// A redirect the app built from the Host it was given (`localhost:<port>`) points at the app
+/// itself, which the browser can't reach (a phone, Tailscale, a container): keep only its path,
+/// so the browser stays on the preview's own origin, whatever that is (http, https behind Serve).
+pub fn preview_location(location: &str, host: &str, port: u16) -> String {
+    let lower = location.to_ascii_lowercase();
+    let Some(after) = ["http://", "https://", "//"].iter().find_map(|p| lower.starts_with(p).then(|| &location[p.len()..])) else {
+        return location.to_string();
+    };
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let (authority, rest) = (after[..end].to_ascii_lowercase(), &after[end..]);
+    let host = host.to_ascii_lowercase();
+    let own = if host.contains(':') { format!("[{host}]") } else { host };
+    let ours = ["localhost", "127.0.0.1", "[::1]", "0.0.0.0", own.as_str()]
+        .iter()
+        .any(|n| authority == format!("{n}:{port}") || (port == 80 && authority == *n));
+    if !ours {
+        return location.to_string();
+    }
+    // one leading slash: `//elsewhere` would be another site
+    format!("/{}", rest.trim_start_matches('/'))
+}
+
 async fn proxy(req: Request<Incoming>, own_port: u16, key: String, target: Target) -> Result<Response<Body>, std::convert::Infallible> {
     // preview ports are as reachable as the hub: the same sign-in (the browser's session
     // cookie), or the agents' browser with its pass for this port
@@ -450,7 +472,12 @@ async fn proxy(req: Request<Incoming>, own_port: u16, key: String, target: Targe
         let (parts, _) = res.into_parts();
         return Ok(Response::from_parts(parts, Body::empty()));
     }
-    let (parts, body) = res.into_parts();
+    let (mut parts, body) = res.into_parts();
+    if let Some(loc) = header(&parts.headers, "location").map(|l| preview_location(l, &host, port))
+        && let Ok(v) = HeaderValue::from_str(&loc)
+    {
+        parts.headers.insert(hyper::header::LOCATION, v);
+    }
     let html = page
         && parts.status != StatusCode::NO_CONTENT
         && parts.status != StatusCode::NOT_MODIFIED
@@ -495,6 +522,34 @@ mod tests {
         assert_eq!(inject_point(b"<p>"), None);
         let once = inject_html(b"<head></head>");
         assert_eq!(inject_html(&once), once, "never twice");
+    }
+
+    #[test]
+    fn an_absolute_redirect_to_the_app_itself_keeps_only_its_path() {
+        for loc in [
+            "http://localhost:8000/items/",
+            "HTTP://LOCALHOST:8000/items/",
+            "http://127.0.0.1:8000/items/",
+            "//localhost:8000/items/",
+            "https://[::1]:8000/items/",
+            "http://0.0.0.0:8000/items/",
+        ] {
+            assert_eq!(preview_location(loc, "127.0.0.1", 8000), "/items/", "{loc}");
+        }
+        assert_eq!(preview_location("http://localhost:8000", "127.0.0.1", 8000), "/");
+        assert_eq!(preview_location("http://localhost:8000?next=1", "127.0.0.1", 8000), "/?next=1");
+        assert_eq!(
+            preview_location("http://localhost:8000//evil.example/x", "127.0.0.1", 8000),
+            "/evil.example/x",
+            "never protocol-relative"
+        );
+        assert_eq!(preview_location("http://172.17.0.2:8000/x", "172.17.0.2", 8000), "/x", "the container address");
+        assert_eq!(preview_location("http://localhost/x", "127.0.0.1", 80), "/x", "port 80 needs no port");
+        for loc in
+            ["http://localhost:9000/x", "https://example.com/login", "/items/", "items/", "http://user@localhost:8000/x", "mailto:a@b"]
+        {
+            assert_eq!(preview_location(loc, "127.0.0.1", 8000), loc, "{loc}");
+        }
     }
 
     #[test]
