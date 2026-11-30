@@ -110,6 +110,7 @@ export function GitPage() {
           <Select
             label={t('git.switchBranch')}
             size="sm"
+            className="w-full"
             value={git.branch ?? ''}
             onChange={(b) => b !== git.branch && void switchBranch(run, b)}
             options={[
@@ -119,7 +120,7 @@ export function GitPage() {
             ]}
           />
         </div>
-        <Button size="sm" disabled={!!op} onClick={() => void sync()} title={git.upstream ?? t('git.noUpstream')}>
+        <Button size="sm" className="shrink-0" disabled={!!op} onClick={() => void sync()} title={git.upstream ?? t('git.noUpstream')}>
           {op && ['pull', 'push', 'fetch'].includes(op) ? (
             <Loader2 className="size-3.5 animate-spin" />
           ) : !git.upstream ? (
