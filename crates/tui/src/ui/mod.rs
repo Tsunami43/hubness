@@ -1,6 +1,7 @@
 //! Shared widgets and helpers of the TUI.
 
 pub mod code;
+pub mod icons;
 pub mod input;
 pub mod markdown;
 pub mod term;

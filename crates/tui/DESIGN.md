@@ -133,6 +133,11 @@ in the status line). `i` / `a` / `o` type, `Esc` stops typing, `:w` / `Ctrl+S` s
 - Rounded borders; the focused pane uses the theme's active border color, others are muted.
 - A status line at the bottom: the mode, where you are, messages, running agents, the hub.
 - Nerd Font icons (Omarchy ships Nerd Fonts); `HUBNESS_TUI_ICONS=0` turns them off.
+  Files (tree, search results, git changes) get the web app's per-type icons in their
+  colors (`ui/icons.rs`).
+- Code is highlighted with syntect plus bat's grammars (`two-face`: TypeScript, TSX, TOML,
+  Dockerfile…), in the viewer and the editor alike; the colors are the palette's, mapped to
+  scopes by the same rules as the web app's highlighter (`ui/code.rs`).
 
 ## Hubs and signing in
 

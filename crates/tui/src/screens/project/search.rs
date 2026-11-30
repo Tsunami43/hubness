@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::{Opener, enc};
 use crate::core::{Action, Ctx, Handled, Screen};
+use crate::ui::icons::file_icon_span;
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::{Theme, block};
 
@@ -422,6 +423,7 @@ impl Screen for SearchTab {
                         path.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), path.clone()));
                     ListItem::new(Line::from(vec![
                         Span::styled(if *open { "▾ " } else { "▸ " }, t.muted_style()),
+                        file_icon_span(&name, false, false),
                         Span::styled(name, t.bold()),
                         Span::styled(format!("  {dir}"), t.muted_style()),
                         Span::styled(format!("  {count}"), t.accent_style()),
