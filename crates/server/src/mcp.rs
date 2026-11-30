@@ -2,7 +2,10 @@
 //! run as `hubness mcp`. The agent gets:
 //! - `open_pane` / `close_pane`: show a site preview, a file, or a diff next to the chat;
 //! - `preview_*`: its own headless browser (on the hub) to open the app it builds, look at
-//!   screenshots, click, type, run JavaScript and read the console — to check its work.
+//!   screenshots, click, type, run JavaScript and read the console — to check its work;
+//! - `hub_*`: read and change the hub itself (projects, SSH connections, settings —
+//!   `hub_tools.rs`). Their list and their work are the hub's: this process forwards the
+//!   calls, and waits for the person's answer to a change by polling.
 //!
 //! The hub attaches it to every agent session.
 //!
@@ -155,15 +158,29 @@ fn text(t: &str, is_error: bool) -> Value {
 
 /// POST JSON to the hub (plain HTTP/1.1 to the local hub; no TLS needed): (status, body).
 async fn post_hub(hub_url: &str, path: &str, body: &Value) -> Result<(u16, String), String> {
+    request_hub(hub_url, "POST", path, Some(body)).await
+}
+
+/// GET from the hub: (status, body).
+async fn get_hub(hub_url: &str, path: &str) -> Result<(u16, String), String> {
+    request_hub(hub_url, "GET", path, None).await
+}
+
+async fn request_hub(hub_url: &str, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String), String> {
     let authority = hub_url.strip_prefix("http://").ok_or("HUB_URL must be http://")?.trim_end_matches('/');
     let mut stream = tokio::net::TcpStream::connect(authority).await.map_err(|e| e.to_string())?;
-    let body = body.to_string();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
-        body.len(),
-        auth =
-            std::env::var("HUB_TOKEN").ok().filter(|t| !t.is_empty()).map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default()
-    );
+    let auth =
+        std::env::var("HUB_TOKEN").ok().filter(|t| !t.is_empty()).map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let req = match body {
+        Some(body) => {
+            let body = body.to_string();
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        None => format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{auth}Connection: close\r\n\r\n"),
+    };
     stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
@@ -208,6 +225,70 @@ async fn call_hub(hub_url: &str, session_id: &str, pane: Value) -> Result<(), St
     Ok(())
 }
 
+/// How often a hub_* change asks whether the person answered.
+const POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The hub's own tools (`hub_tools.rs`); none when the hub can't be asked (the others still work).
+async fn hub_tools(hub_url: &str, session_id: &str) -> Vec<Value> {
+    if session_id.is_empty() {
+        return vec![];
+    }
+    match get_hub(hub_url, &format!("/api/sessions/{session_id}/hub/tools")).await {
+        Ok((status, raw)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Array(list)) => list,
+            _ => vec![],
+        },
+        _ => vec![],
+    }
+}
+
+/// `encodeURIComponent`: everything but letters, digits and `-_.!~*'()` is escaped.
+fn encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A hub_* call: forwarded; a change waits for the person's answer in the feed.
+async fn hub_call(hub_url: &str, session_id: &str, tool: &str, args: &Value) -> Value {
+    if session_id.is_empty() {
+        return text("hubness session is not set", true);
+    }
+    let args = if args.is_object() { args.clone() } else { json!({}) };
+    let answer = |r: Result<(u16, String), String>| -> Result<Value, Value> {
+        let (status, raw) = r.map_err(|e| text(&format!("Error: {e}"), true))?;
+        let v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+        if !(200..300).contains(&status) {
+            let msg = v.get("error").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("hub responded {status}"));
+            return Err(text(&msg, true));
+        }
+        Ok(v)
+    };
+    let mut r = match answer(post_hub(hub_url, &format!("/api/sessions/{session_id}/hub"), &json!({ "tool": tool, "args": args })).await) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    while let Some(id) = r.get("pending").and_then(Value::as_str).filter(|p| !p.is_empty()).map(String::from) {
+        tokio::time::sleep(POLL).await;
+        r = match answer(get_hub(hub_url, &format!("/api/sessions/{session_id}/hub/{}", encode_component(&id))).await) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    }
+    let t = match r.get("text") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    };
+    text(&t, r.get("isError").and_then(Value::as_bool).unwrap_or(false))
+}
+
 async fn handle(hub_url: &str, session_id: &str, m: &Value) -> Value {
     let id = m["id"].clone();
     let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -218,7 +299,11 @@ async fn handle(hub_url: &str, session_id: &str, m: &Value) -> Value {
             "serverInfo": { "name": "hubness", "version": env!("CARGO_PKG_VERSION") }
         })),
         "ping" => reply(json!({})),
-        "tools/list" => reply(json!({ "tools": tools() })),
+        "tools/list" => {
+            let mut list = tools().as_array().cloned().unwrap_or_default();
+            list.extend(hub_tools(hub_url, session_id).await);
+            reply(json!({ "tools": list }))
+        }
         "tools/call" => {
             let name = m["params"]["name"].as_str().unwrap_or_default();
             let args = &m["params"]["arguments"];
@@ -249,6 +334,7 @@ async fn handle(hub_url: &str, session_id: &str, m: &Value) -> Value {
                     Err(e) => text(&format!("Error: {e}"), true),
                 },
                 other if other.starts_with("preview_") => browser(hub_url, session_id, args, &other["preview_".len()..]).await,
+                other if other.starts_with("hub_") => hub_call(hub_url, session_id, other, args).await,
                 other => text(&format!("Unknown tool {other}"), true),
             };
             reply(result)
@@ -288,6 +374,13 @@ pub async fn run_stdio() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_ids_are_escaped_like_encode_uri_component() {
+        assert_eq!(encode_component("hub:r1"), "hub%3Ar1");
+        assert_eq!(encode_component("a-b_c.d!~*'()"), "a-b_c.d!~*'()");
+        assert_eq!(encode_component("я /"), "%D1%8F%20%2F");
+    }
 
     #[test]
     fn chunked_bodies_are_put_together_by_bytes() {

@@ -74,7 +74,11 @@ crates/         Rust server, API client and terminal UI (Cargo workspace)
 - `secrets.ts` — encrypted per-project secrets (`HUBNESS_SECRET_KEY` or `<data>/secret.key`).
 - `manifest.ts` — project manifest `.hub/hub.yaml` (links, hosts, containers, units),
   shown in the UI and passed to the agent as context.
-- `mcp/hub-mcp.ts` — stdio MCP server attached to agent sessions (`open_pane` tool).
+- `mcp/hub-mcp.ts` — stdio MCP server attached to agent sessions (`open_pane`, `preview_*`, and
+  the hub's `hub_*` tools it forwards). `hub-tools.ts` (`hub-tools-spec.ts` lists them) lets an
+  agent read the hub and change it: every change waits for an approval card with `hub` in the
+  feed (`POST /sessions/:id/hub`, polled at `/sessions/:id/hub/:requestId`), whatever the
+  permission mode.
 - `mcp-servers.ts`, `extensions.ts` — Harness → MCP (servers × agents, written to each agent's
   own config through `agents/mcp-config.ts`) and each agent's skills / rules / subagents /
   commands; every agent module declares its own paths (`agents/<kind>/extensions.ts`).

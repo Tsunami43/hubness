@@ -23,6 +23,7 @@ pub mod git_providers;
 pub mod harness;
 pub mod home;
 pub mod http;
+pub mod hub_tools;
 pub mod inbox;
 pub mod kanban;
 pub mod languages;

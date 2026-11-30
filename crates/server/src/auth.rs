@@ -101,11 +101,13 @@ fn is_agent_token(token: &str) -> bool {
     AGENT_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.values().any(|t| eq(t, token)))
 }
 
-/// The session of an MCP route (`/sessions/<id>/pane|browser`, with or without `/api`).
+/// The session of an MCP route (`/sessions/<id>/pane|browser|hub`, `/sessions/<id>/hub/<tools
+/// or a request id>`, with or without `/api`).
 fn agent_route(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/api").unwrap_or(path).strip_prefix("/sessions/")?;
     let (id, tail) = rest.split_once('/')?;
-    (!id.is_empty() && matches!(tail, "pane" | "browser")).then_some(id)
+    let hub = tail == "hub" || tail.strip_prefix("hub/").is_some_and(|t| !t.is_empty() && !t.contains('/'));
+    (!id.is_empty() && (matches!(tail, "pane" | "browser") || hub)).then_some(id)
 }
 
 /// Who makes a request.
@@ -515,7 +517,14 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
 
-        for path in ["/sessions/s-own/pane", "/sessions/s-own/browser", "/api/sessions/s-own/pane"] {
+        for path in [
+            "/sessions/s-own/pane",
+            "/sessions/s-own/browser",
+            "/api/sessions/s-own/pane",
+            "/sessions/s-own/hub",
+            "/api/sessions/s-own/hub/tools",
+            "/api/sessions/s-own/hub/hub%3Aabc",
+        ] {
             assert!(matches!(identify(&db, &h, path), Some(Principal::Agent)), "{path}");
         }
         for path in [
@@ -525,6 +534,10 @@ mod tests {
             "/sessions/s-own/messages",
             "/sessions/s-own/pane/x",
             "/sessions//pane",
+            "/sessions/s-other/hub",
+            "/sessions/s-own/hub/",
+            "/sessions/s-own/hub/x/y",
+            "/sessions/s-own/approvals/hub:abc",
             "/projects",
             "/projects/p1/environment",
             "/settings",

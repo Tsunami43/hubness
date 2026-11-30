@@ -67,6 +67,8 @@ enum Task {
     /// An option picked for the question being asked (`__other` — type one).
     Answer(Option<String>),
     AnswerText(Option<String>),
+    /// Why the pending request is denied (typed after `N`).
+    DenyReason(Option<String>),
     /// The project name to move the chat into.
     Convert(Option<String>),
     Converted(anyhow::Result<Value>),
@@ -149,9 +151,32 @@ impl SessionView {
             self.ask_next(ctx);
             return;
         }
-        let body =
-            if allow { json!({ "decision": "allow" }) } else { json!({ "decision": "deny", "reason": "The user denied this action" }) };
+        // a hub change goes back to the agent as "declined", with no made-up reason
+        let body = match (allow, p["hub"].is_object()) {
+            (true, _) => json!({ "decision": "allow" }),
+            (false, true) => json!({ "decision": "deny" }),
+            (false, false) => json!({ "decision": "deny", "reason": "The user denied this action" }),
+        };
         ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), body, done(None));
+    }
+
+    /// A hub change: allow it and the same kind for the rest of the session.
+    fn allow_for_session(&mut self, ctx: &mut Ctx) {
+        let Some(p) = self.pending().filter(|p| p["hub"].is_object()).cloned() else { return };
+        let rid = p["requestId"].as_str().unwrap_or_default();
+        ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), json!({ "decision": "allow", "remember": true }), done(None));
+    }
+
+    /// Deny the pending request with a reason (the agent reads it).
+    fn deny_with_reason(&mut self, reason: Option<String>, ctx: &mut Ctx) {
+        let (Some(reason), Some(p)) = (reason, self.pending().cloned()) else { return };
+        let rid = p["requestId"].as_str().unwrap_or_default();
+        ctx.request(
+            Method::POST,
+            self.path(&format!("/approvals/{rid}")),
+            json!({ "decision": "deny", "reason": reason.trim() }),
+            done(None),
+        );
     }
 
     fn ask_next(&mut self, ctx: &mut Ctx) {
@@ -297,9 +322,13 @@ impl Screen for SessionView {
 
     fn actions(&self) -> Vec<Action> {
         let mut a = vec![];
-        if self.pending().is_some() {
+        if let Some(p) = self.pending() {
             a.push(Action::new("y", "Allow / answer"));
+            if p["hub"].is_object() {
+                a.push(Action::new("Y", "Allow this kind of hub change for the rest of the session"));
+            }
             a.push(Action::new("n", "Deny"));
+            a.push(Action::new("N", "Deny with a reason"));
         }
         if self.session["status"] == "running" || self.session["status"] == "waiting" {
             a.push(Action::new("s", "Stop the agent"));
@@ -334,7 +363,9 @@ impl Screen for SessionView {
         let kind = self.session["agent"]["kind"].as_str().unwrap_or("claude-code").to_string();
         match key {
             "y" => self.decide(true, ctx),
+            "Y" => self.allow_for_session(ctx),
             "n" => self.decide(false, ctx),
+            "N" if self.pending().is_some() => ctx.prompt(Reply::text(Task::DenyReason), "Why not / what to do instead", ""),
             "s" => ctx.request(Method::POST, self.path("/stop"), Value::Null, done(None)),
             "i" => self.focus = Focus::Composer,
             "f" => ctx.prompt(Reply::text(Task::AttachPath), "Attach a local file (path)", ""),
@@ -488,6 +519,7 @@ impl Screen for SessionView {
             Task::Model(None) | Task::Mode(None) | Task::Rename(_) => {}
             Task::Answer(answer) => self.on_answer(answer, ctx),
             Task::AnswerText(text) => self.answered(text, ctx),
+            Task::DenyReason(reason) => self.deny_with_reason(reason, ctx),
             Task::Convert(name) => {
                 if let Some(name) = name {
                     ctx.request(Method::POST, self.path("/convert"), json!({ "name": name }), Task::Converted);

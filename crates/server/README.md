@@ -50,7 +50,8 @@ refused (DNS rebinding: a rebound page must not claim the first-run setup); the 
 server always checks it. A password change ends the account's other sessions.
 Migration v7 keeps only the first account of hubs that had several. The hub MCP server of an agent session
 calls it back with a random token of that session from its environment; the token opens only
-that session's `POST /api/sessions/<id>/{pane,browser}`, never the rest of the API.
+that session's `POST /api/sessions/<id>/{pane,browser,hub}` and `GET /api/sessions/<id>/hub/{tools,<request id>}`,
+never the rest of the API (nor the approvals: the agent can't answer its own hub change).
 
 The hub speaks plain HTTP — across untrusted networks put it behind an HTTPS reverse proxy
 (Caddy, nginx) or a VPN (Tailscale, WireGuard). The TypeScript server has no sign-in and
@@ -88,6 +89,7 @@ v4): it is a development server, and its sandbox does not keep an agent away fro
 | Agents | Claude Code (stream-json, approvals, limits) | done |
 | Agents | Codex, OpenCode and Grok over ACP (load/resume, models, modes, client-side policy, provider retries) | done |
 | MCP | `hubness mcp`: the hub MCP server (`open_pane`, `close_pane`) attached to every agent session | done |
+| Hub tools | `hub_*` tools of `hubness mcp` (`hub_tools.rs`): `GET /sessions/:id/hub/tools`, `POST /sessions/:id/hub`, `GET /sessions/:id/hub/:requestId`; a change asks in the feed (approval with `hub`), `remember` allows its kind for the session | done |
 | Context | system prompt: hub instructions, project, group, manifest | done |
 | Secrets | `/projects/:id/secrets` (same AES-256-GCM format and keys), passing them to agents | done |
 | Files | tree, read/write (conflict-safe), create/rename/delete, file list, browse, search (ripgrep + fallback), `/watch` SSE (inotify) | done |

@@ -111,6 +111,7 @@ pub fn event_lines(e: &Value, detail: Detail) -> Vec<Line<'static>> {
             }
             out
         }
+        "approval" if e["hub"].is_object() => hub_approval(e, &t),
         "approval" => {
             let pending = e["status"] == "pending";
             let mut out = vec![Line::from(vec![
@@ -185,4 +186,42 @@ fn indent(l: Line<'static>) -> Line<'static> {
     let mut spans = vec![Span::raw("    ")];
     spans.extend(l.spans);
     Line::from(spans).style(l.style)
+}
+
+/// A change to the hub the agent asked for (hub MCP `hub_*` tools): the title and what changes
+/// while it waits; one line on what came of it once answered (as the web app shows it).
+fn hub_approval(e: &Value, t: &Theme) -> Vec<Line<'static>> {
+    let hub = &e["hub"];
+    let title = hub["title"].as_str().unwrap_or_default().to_string();
+    match e["status"].as_str().unwrap_or_default() {
+        "pending" => {
+            let mut out = vec![
+                Line::styled("  ? The agent asks to change the hub", Style::default().fg(t.warn)),
+                Line::from(vec![
+                    Span::styled(format!("    {title}"), Style::default().fg(t.warn).add_modifier(Modifier::BOLD)),
+                    Span::styled("  — y allow · Y for this session · n deny · N with a reason", Style::default().fg(t.warn)),
+                ]),
+            ];
+            out.extend(
+                hub["lines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|l| Line::styled(format!("    {l}"), t.muted_style())),
+            );
+            out
+        }
+        status => {
+            let reason = e["reason"].as_str().filter(|r| !r.is_empty());
+            let (mark, text, bad) = match status {
+                "allowed" if hub["remembered"] == true => ("✓", format!("Allowed for this session: {title}"), false),
+                "allowed" => ("✓", format!("Allowed: {title}"), false),
+                "denied" => ("✗", reason.map_or_else(|| format!("Declined: {title}"), |r| format!("Declined: {title} — {r}")), true),
+                _ => ("✗", format!("Not answered: {title}"), true),
+            };
+            let style = if bad { Style::default().fg(t.warn) } else { t.muted_style() };
+            vec![Line::styled(format!("  {mark} {text}"), style)]
+        }
+    }
 }
