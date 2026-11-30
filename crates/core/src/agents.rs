@@ -484,6 +484,27 @@ pub struct HarnessExtensions {
     pub agents: Vec<SubagentInfo>,
     pub commands: Vec<CommandInfo>,
     pub plugins: Vec<PluginInfo>,
+    /// How plugins of this agent are installed (commands or a config snippet); None — the
+    /// hub reads none.
+    #[serde(rename = "pluginsHowTo")]
+    pub plugins_how_to: Option<String>,
+    /// The folders a new subagent / command of this agent is written to.
+    pub targets: HarnessExtensionTargets,
+}
+
+/// Where new subagents and commands of an agent go.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessExtensionTargets {
+    pub agents: ExtensionTargets,
+    pub commands: ExtensionTargets,
+}
+
+/// Where a new file goes per scope; None — the agent reads none there (Codex has no
+/// subagents), and `project` also without a project picked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionTargets {
+    pub user: Option<String>,
+    pub project: Option<String>,
 }
 
 /// A rules file (`GET|PUT /api/harness/:kind/rules`) or an extension file (`GET …/file`).

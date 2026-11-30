@@ -95,7 +95,7 @@ fn items_of(ext: &HarnessExtensions, section: usize) -> Vec<Item> {
 
 /// What comes back to the view: its loads and saves, and the answers of its prompts.
 pub enum ExtTask {
-    Loaded(anyhow::Result<HarnessExtensions>),
+    Loaded(Box<anyhow::Result<HarnessExtensions>>),
     /// The picked project (`<id>\u{1f}<name>`, `""` for none); `None` when cancelled.
     Project(Option<String>),
     RulesOpened(anyhow::Result<RulesFileContent>),
@@ -127,7 +127,7 @@ impl ExtView {
     pub fn load(&mut self, ctx: &Ctx) {
         self.loaded = true;
         let (kind, project) = self.scope();
-        ctx.call(move |c| async move { c.extensions(&kind, project.as_deref()).await }, ExtTask::Loaded);
+        ctx.call(move |c| async move { Box::new(c.extensions(&kind, project.as_deref()).await) }, ExtTask::Loaded);
     }
 
     pub fn editing(&self) -> bool {
@@ -300,11 +300,13 @@ impl ExtView {
 
     pub fn on_msg(&mut self, task: ExtTask, ctx: &mut Ctx) {
         match task {
-            ExtTask::Loaded(Ok(v)) => {
-                self.data = Some(v);
-                self.error = None;
-            }
-            ExtTask::Loaded(Err(e)) => self.error = Some(e.to_string()),
+            ExtTask::Loaded(r) => match *r {
+                Ok(v) => {
+                    self.data = Some(v);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            },
             ExtTask::Project(Some(id)) => {
                 self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
                 self.nav.reset();

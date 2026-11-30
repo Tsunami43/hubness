@@ -329,7 +329,11 @@ impl Agent for Opencode {
 
     fn extensions(&self, project: Option<&Path>) -> Layout {
         let base = config_dir();
-        let mut l = Layout::default();
+        let mut l = Layout {
+            subagent_mode: Some("subagent"),
+            plugins_how_to: Some("// opencode.json\n{ \"plugin\": [\"<npm-package>\"] }"),
+            ..Layout::default()
+        };
         for (dirs, name) in [(&mut l.skills, "skill"), (&mut l.agents, "agent"), (&mut l.commands, "command")] {
             dirs.push((base.join(name), ExtensionScope::User));
             dirs.push((base.join(format!("{name}s")), ExtensionScope::User));

@@ -4,7 +4,10 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use hubness_core::{CommandInfo, ExtensionScope, HarnessExtensions, PluginInfo, RulesFileInfo, SkillInfo, SubagentInfo};
+use hubness_core::{
+    CommandInfo, ExtensionScope, ExtensionTargets, HarnessExtensionTargets, HarnessExtensions, PluginInfo, RulesFileInfo, SkillInfo,
+    SubagentInfo,
+};
 
 use crate::agents::Agent;
 use crate::error::{ApiResult, HttpError};
@@ -164,6 +167,12 @@ pub(crate) struct Layout {
     pub(crate) rules: Vec<Rules>,
     pub(crate) agents: Vec<Dir>,
     pub(crate) commands: Vec<Dir>,
+    /// How a new subagent file names itself: by default `name` and `description` in its
+    /// frontmatter; with a mode (OpenCode), the file name is the name and the frontmatter
+    /// carries `mode: <subagent_mode>`.
+    pub(crate) subagent_mode: Option<&'static str>,
+    /// How plugins of this agent are installed: commands or a config snippet (Plugins page).
+    pub(crate) plugins_how_to: Option<&'static str>,
     /// From the agent's own config: agents listed in it, plugins and their skills.
     pub(crate) more_agents: Vec<SubagentInfo>,
     pub(crate) plugins: Vec<PluginInfo>,
@@ -260,12 +269,26 @@ pub(super) fn rules_of(l: &Layout) -> Vec<RulesFileInfo> {
         .collect()
 }
 
+/// The folder a new file of `scope` goes to: the first of that scope that exists, else the first.
+pub(super) fn target_dir(dirs: &[Dir], scope: ExtensionScope) -> Option<&Path> {
+    let mut of = dirs.iter().filter(|(_, s)| *s == scope).map(|(d, _)| d.as_path());
+    let first = of.clone().next();
+    of.find(|d| is_dir(d)).or(first)
+}
+
+fn targets_of(dirs: &[Dir]) -> ExtensionTargets {
+    ExtensionTargets { user: target_dir(dirs, ExtensionScope::User).map(p), project: target_dir(dirs, ExtensionScope::Project).map(p) }
+}
+
 pub(super) fn extensions_of(agent: &dyn Agent, project: Option<&Path>) -> HarnessExtensions {
     let l = agent.extensions(project);
     let mut agents: Vec<SubagentInfo> = l.agents.iter().flat_map(agents_in).collect();
     let rules = rules_of(&l);
+    let targets = HarnessExtensionTargets { agents: targets_of(&l.agents), commands: targets_of(&l.commands) };
     agents.extend(l.more_agents);
     HarnessExtensions {
+        plugins_how_to: l.plugins_how_to.map(String::from),
+        targets,
         kind: agent.kind().to_string(),
         skills: l.skills.iter().flat_map(skills_in).collect(),
         rules,
@@ -284,4 +307,167 @@ pub(super) fn listed_rules(agent: &dyn Agent, project: Option<&Path>, path: Opti
         .find(|r| r.path == path)
         .map(|_| PathBuf::from(path))
         .ok_or_else(|| HttpError::new(403, "Not a rules file of this agent"))
+}
+
+// ---------- new subagents and commands, edits, the trash ----------
+
+const MAX_ITEM_BODY: usize = 256 * 1024;
+
+/// What a new subagent / command is made of (`POST /api/harness/subagents|commands`).
+#[derive(serde::Deserialize)]
+pub(super) struct ItemBody {
+    name: String,
+    description: String,
+    body: String,
+    scope: ItemScope,
+    agents: Vec<String>,
+    replace: Option<bool>,
+}
+
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ItemScope {
+    User,
+    Project,
+}
+
+/// Subagents or commands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ItemKind {
+    Agents,
+    Commands,
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// Move a subagent or command file into the hub trash (<data>/trash/extensions).
+fn item_to_trash(data_dir: &Path, path: &Path, kind: &str) -> ApiResult<()> {
+    let dir = data_dir.join("trash").join("extensions");
+    std::fs::create_dir_all(&dir)?;
+    let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut target = dir.join(format!("{}-{kind}-{base}", now_ms()));
+    let mut i = 2;
+    while target.exists() {
+        target = dir.join(format!("{}-{kind}-{i}-{base}", now_ms()));
+        i += 1;
+    }
+    if let Err(e) = std::fs::rename(path, &target) {
+        if e.raw_os_error() != Some(libc::EXDEV) {
+            return Err(e.into());
+        }
+        std::fs::copy(path, &target)?;
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// A frontmatter value: JSON-quoted (valid YAML) unless it is plain enough as is.
+fn yaml_value(v: &str) -> String {
+    let mut chars = v.chars();
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '/' | '-'))
+        && !v.ends_with(' ');
+    if plain { v.to_string() } else { serde_json::to_string(v).expect("json") }
+}
+
+/// A new subagent or command: `<name>.md` with frontmatter in the target folder of `scope`
+/// of every picked agent. All targets are checked before any is written; an existing file is
+/// replaced only with `replace` (the old one goes to the hub trash).
+pub(super) fn create_item(data_dir: &Path, kind: ItemKind, b: ItemBody, project: Option<&Path>) -> ApiResult<()> {
+    let name = b.name.trim();
+    let name_ok = (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !name_ok {
+        return Err(HttpError::bad_request("name: letters, digits, - and _ (at most 64)"));
+    }
+    let description = b.description.trim();
+    if kind == ItemKind::Agents && description.is_empty() {
+        return Err(HttpError::bad_request("description is required"));
+    }
+    if b.body.trim().is_empty() {
+        return Err(HttpError::bad_request(if kind == ItemKind::Agents { "instructions are required" } else { "the prompt is required" }));
+    }
+    if b.body.len() > MAX_ITEM_BODY {
+        return Err(HttpError::new(413, "body: at most 256 KB"));
+    }
+    if b.scope == ItemScope::Project && project.is_none() {
+        return Err(HttpError::bad_request("Pick a project for a project subagent or command"));
+    }
+    if b.agents.is_empty() {
+        return Err(HttpError::bad_request("Pick at least one agent"));
+    }
+    let what = if kind == ItemKind::Agents { "subagents" } else { "commands" };
+    let scope = if b.scope == ItemScope::Project { ExtensionScope::Project } else { ExtensionScope::User };
+    let mut seen: Vec<&str> = vec![];
+    let mut files: Vec<(&'static str, PathBuf, String)> = vec![];
+    for k in &b.agents {
+        if seen.contains(&k.as_str()) {
+            continue;
+        }
+        seen.push(k);
+        let agent = crate::agents::get(k)?;
+        let l = agent.extensions(project);
+        let dirs = if kind == ItemKind::Agents { &l.agents } else { &l.commands };
+        let Some(dir) = target_dir(dirs, scope) else {
+            let pr = if b.scope == ItemScope::Project { "project " } else { "" };
+            return Err(HttpError::bad_request(format!("{} has no {pr}{what}", agent.label())));
+        };
+        let file = dir.join(format!("{name}.md"));
+        if file.exists() && b.replace != Some(true) {
+            return Err(HttpError::new(
+                409,
+                format!(
+                    "{} already has “{name}” ({}) — pass replace to swap it (the old one goes to the hub trash)",
+                    agent.label(),
+                    p(&file)
+                ),
+            ));
+        }
+        let fields: Vec<(&str, &str)> = match (kind, l.subagent_mode) {
+            (ItemKind::Commands, _) if description.is_empty() => vec![],
+            (ItemKind::Commands, _) => vec![("description", description)],
+            (ItemKind::Agents, Some(mode)) => vec![("description", description), ("mode", mode)],
+            (ItemKind::Agents, None) => vec![("name", name), ("description", description)],
+        };
+        let head = if fields.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = fields.iter().map(|(k, v)| format!("{k}: {}", yaml_value(v))).collect();
+            format!("---\n{}\n---\n\n", lines.join("\n"))
+        };
+        files.push((agent.kind(), file, format!("{head}{}\n", b.body.trim())));
+    }
+    for (k, file, text) in files {
+        if file.exists() {
+            item_to_trash(data_dir, &file, k)?;
+        }
+        write_config(&file, &text, false)?;
+    }
+    Ok(())
+}
+
+/// A subagent or command markdown file of the agent's user or project folders (the only
+/// ones it may change).
+pub(super) fn writable_item(agent: &dyn Agent, project: Option<&Path>, path: Option<&str>) -> ApiResult<PathBuf> {
+    let path = path.filter(|p| !p.is_empty()).ok_or_else(|| HttpError::bad_request("path is required"))?;
+    let ext = extensions_of(agent, project);
+    let scope = ext
+        .agents
+        .iter()
+        .find(|x| x.path == path)
+        .map(|x| x.scope)
+        .or_else(|| ext.commands.iter().find(|x| x.path == path).map(|x| x.scope));
+    match scope {
+        Some(s) if s != ExtensionScope::Plugin && path.ends_with(".md") => Ok(PathBuf::from(path)),
+        _ => Err(HttpError::new(403, "Not a subagent or command file of this agent")),
+    }
+}
+
+pub(super) fn delete_item(data_dir: &Path, agent: &dyn Agent, project: Option<&Path>, path: Option<&str>) -> ApiResult<()> {
+    let file = writable_item(agent, project, path)?;
+    if file.exists() {
+        item_to_trash(data_dir, &file, agent.kind())?;
+    }
+    Ok(())
 }

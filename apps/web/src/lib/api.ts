@@ -1,4 +1,5 @@
 import type {
+  ExtensionCreateInput,
   HarnessExtensionsAll,
   McpCatalogResponse,
   SkillContent,
@@ -164,6 +165,11 @@ export const api = {
     req<RulesFileContent>('PUT', `/harness/${kind}/rules${q({ path, project })}`, { content }),
   extensionFile: (kind: AgentKind, path: string, project?: string) => req<RulesFileContent>('GET', `/harness/${kind}/file${q({ path, project })}`),
   extensionsAll: (project?: string) => req<HarnessExtensionsAll>('GET', `/harness/extensions${q({ project })}`),
+  extensionCreate: (type: 'subagents' | 'commands', input: ExtensionCreateInput, project?: string) =>
+    req<HarnessExtensionsAll>('POST', `/harness/${type}${q({ project })}`, input),
+  saveExtensionFile: (kind: AgentKind, path: string, content: string, project?: string) =>
+    req<RulesFileContent>('PUT', `/harness/${kind}/file${q({ path, project })}`, { content }),
+  extensionDelete: (kind: AgentKind, path: string, project?: string) => req<HarnessExtensionsAll>('DELETE', `/harness/${kind}/file${q({ path, project })}`),
   mcpCatalog: (query: string, cursor?: string) => req<McpCatalogResponse>('GET', `/harness/mcp/catalog${q({ q: query || undefined, cursor })}`),
   skills: (project?: string) => req<SkillsResponse>('GET', `/harness/skills${q({ project })}`),
   skill: (name: string, agent?: AgentKind, project?: string) => req<SkillContent>('GET', `/harness/skills/${encodeURIComponent(name)}${q({ agent, project })}`),

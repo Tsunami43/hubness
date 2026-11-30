@@ -118,7 +118,9 @@ pub fn routes() -> Router<AppState> {
         .route("/harness/mcp/{name}/agents/{kind}", put(mcp_connect_route).delete(mcp_disconnect_route))
         .route("/harness/{kind}/extensions", get(extensions_route))
         .route("/harness/{kind}/rules", get(rules_get).put(rules_put))
-        .route("/harness/{kind}/file", get(file_get))
+        .route("/harness/subagents", post(subagents_post))
+        .route("/harness/commands", post(commands_post))
+        .route("/harness/{kind}/file", get(file_get).put(file_put).delete(file_delete))
 }
 
 #[derive(Deserialize)]
@@ -184,10 +186,64 @@ async fn catalog_get(Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<McpCatal
 }
 
 /// Every agent's extensions at once (the cross-agent Rules / Subagents / Commands / Plugins pages).
+fn extensions_all_of(project: Option<&Path>) -> HarnessExtensionsAll {
+    HarnessExtensionsAll { agents: AGENTS.iter().map(|a| extensions_of(*a, project)).collect() }
+}
+
 async fn extensions_all(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<HarnessExtensionsAll>> {
     let dir = project_dir(&s, &q)?;
-    let agents = AGENTS.iter().map(|a| extensions_of(*a, dir.as_deref())).collect();
-    Ok(axum::Json(HarnessExtensionsAll { agents }))
+    Ok(axum::Json(extensions_all_of(dir.as_deref())))
+}
+
+// ---------- new subagents and commands, edits ----------
+
+async fn subagents_post(
+    State(s): State<AppState>,
+    Query(q): Query<ExtQuery>,
+    JsonBody(b): JsonBody<ItemBody>,
+) -> ApiResult<axum::Json<HarnessExtensionsAll>> {
+    let dir = project_dir(&s, &q)?;
+    create_item(&s.config().data_dir, ItemKind::Agents, b, dir.as_deref())?;
+    Ok(axum::Json(extensions_all_of(dir.as_deref())))
+}
+
+async fn commands_post(
+    State(s): State<AppState>,
+    Query(q): Query<ExtQuery>,
+    JsonBody(b): JsonBody<ItemBody>,
+) -> ApiResult<axum::Json<HarnessExtensionsAll>> {
+    let dir = project_dir(&s, &q)?;
+    create_item(&s.config().data_dir, ItemKind::Commands, b, dir.as_deref())?;
+    Ok(axum::Json(extensions_all_of(dir.as_deref())))
+}
+
+/// A subagent or command file saved in place.
+async fn file_put(
+    State(s): State<AppState>,
+    UrlPath(kind): UrlPath<String>,
+    Query(q): Query<ExtQuery>,
+    JsonBody(b): JsonBody<RulesBody>,
+) -> ApiResult<axum::Json<RulesFileContent>> {
+    let agent = agents::get(&kind)?;
+    let dir = project_dir(&s, &q)?;
+    let path = writable_item(agent, dir.as_deref(), q.path.as_deref())?;
+    if b.content.len() as u64 > MAX_RULES {
+        return Err(HttpError::new(413, "content: at most 1 MB"));
+    }
+    write_config(&path, &b.content, false)?;
+    Ok(axum::Json(RulesFileContent { path: p(&path), exists: true, content: b.content }))
+}
+
+/// A subagent or command file moved into the hub trash.
+async fn file_delete(
+    State(s): State<AppState>,
+    UrlPath(kind): UrlPath<String>,
+    Query(q): Query<ExtQuery>,
+) -> ApiResult<axum::Json<HarnessExtensionsAll>> {
+    let agent = agents::get(&kind)?;
+    let dir = project_dir(&s, &q)?;
+    delete_item(&s.config().data_dir, agent, dir.as_deref(), q.path.as_deref())?;
+    Ok(axum::Json(extensions_all_of(dir.as_deref())))
 }
 
 // ---------- skills across the agents ----------

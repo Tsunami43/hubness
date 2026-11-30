@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Subagents and commands are created on their Harness pages ("New subagent", "New
+  command"): a name, a description and the instructions or prompt, global or for the picked
+  project, written as each picked agent's own markdown file (OpenCode's with
+  `mode: subagent`). A click on a badge opens the file in an editor, with a move to the hub
+  trash; the folders each agent reads are listed under the table. The Plugins page shows how
+  each agent installs plugins (the `claude plugin` commands, OpenCode's `opencode.json`).
 - The TUI follows the hub's version: on a remote hub that runs another hubness version it
   offers to install that version (newer or older, signed) and reopens on the same hub; `n`
   keeps its own version until the hub changes. A machine with its own hub service is only
