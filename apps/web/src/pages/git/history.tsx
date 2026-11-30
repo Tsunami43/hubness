@@ -5,13 +5,97 @@ import type { GitCommit, GitStash } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { confirmDialog } from '../../components/Confirm';
 import { useApi } from '../../lib/query';
-import { laneColor } from '../../lib/gitGraph';
+import { laneColor, type GraphRow } from '../../lib/gitGraph';
 import { DiffView } from '../../components/DiffView';
 import { Button, ErrorLine, inputCls } from '../../components/ui';
 import { t } from '../../i18n';
 import { dropStash } from './actions';
 import { type Ctx } from './types';
 import { Act, Acts, Busy, Detail } from './ui';
+
+// ---------- commit graph ----------
+
+const LANE_W = 12;
+const PAD = 8;
+/** Height of the strip in the middle of a row that holds the node and the curves. */
+const KNOT_H = 16;
+const R = 5;
+const STROKE = 1.6;
+/** Lanes drawn at most: a narrow sidebar keeps room for the subjects. */
+export const GRAPH_MAX = 6;
+const laneX = (i: number) => PAD + i * LANE_W;
+export const graphWidth = (lanes: number) => PAD * 2 + (Math.min(lanes, GRAPH_MAX) - 1) * LANE_W;
+
+/** Straight lanes stretched to any height (above or below a node, or past an unfolded commit). */
+function Lanes({ lanes, width, skip }: { lanes: (string | null)[]; width: number; skip?: number }) {
+  return (
+    <svg width={width} className="block min-h-0 flex-1" preserveAspectRatio="none" viewBox={`0 0 ${width} 10`} aria-hidden>
+      {lanes.map((h, i) =>
+        h && i < GRAPH_MAX && i !== skip ? <path key={i} d={`M${laneX(i)} 0V10`} stroke={laneColor(i)} strokeWidth={STROKE} vectorEffect="non-scaling-stroke" /> : null,
+      )}
+    </svg>
+  );
+}
+
+/** The graph column of a commit row: lanes from above, the node with its branch and merge curves, lanes below. */
+export function GraphCell({ row, width, head }: { row: GraphRow; width: number; head: boolean }) {
+  const mid = KNOT_H / 2;
+  const x = laneX(row.col);
+  const node = row.merge ? 4 : 3.5;
+  const visible = (i: number) => i < GRAPH_MAX;
+  const paths: { d: string; color: string }[] = [];
+  row.above.forEach((h, i) => {
+    if (visible(i) && h && i !== row.col && !row.childCols.includes(i) && row.below[i] === h) paths.push({ d: `M${laneX(i)} 0V${KNOT_H}`, color: laneColor(i) });
+  });
+  if (!row.tip && row.childCols.includes(row.col)) paths.push({ d: `M${x} 0V${mid - node}`, color: laneColor(row.col) });
+  if (row.parentCols.includes(row.col)) paths.push({ d: `M${x} ${mid + node}V${KNOT_H}`, color: laneColor(row.col) });
+  for (const i of row.childCols) {
+    if (i === row.col || !visible(i)) continue;
+    const xi = laneX(i);
+    const dir = i > row.col ? -1 : 1;
+    // a branch merged here: down from the top, turning towards the node
+    paths.push({ d: `M${xi} 0V${mid - R}Q${xi} ${mid} ${xi + dir * R} ${mid}H${x - dir * node}`, color: laneColor(i) });
+  }
+  for (const k of row.parentCols) {
+    if (k === row.col || !visible(k)) continue;
+    const xk = laneX(k);
+    const dir = k > row.col ? 1 : -1;
+    const through = row.above[k] && row.above[k] === row.below[k];
+    // into a lane that goes on, or opening a new one downwards
+    paths.push({
+      d: through ? `M${x + dir * node} ${mid}H${xk}` : `M${x + dir * node} ${mid}H${xk - dir * R}Q${xk} ${mid} ${xk} ${mid + R}V${KNOT_H}`,
+      color: laneColor(k),
+    });
+  }
+  const color = laneColor(row.col);
+  return (
+    <span className="flex shrink-0 flex-col self-stretch" style={{ width }}>
+      <Lanes lanes={row.above} width={width} skip={row.tip ? row.col : undefined} />
+      <svg width={width} height={KNOT_H} className="block shrink-0" aria-hidden>
+        {paths.map((p, i) => (
+          <path key={i} d={p.d} stroke={p.color} strokeWidth={STROKE} fill="none" />
+        ))}
+        {visible(row.col) ? (
+          row.merge ? (
+            <rect x={x - node} y={mid - node} width={node * 2} height={node * 2} fill="none" stroke={color} strokeWidth={STROKE} transform={`rotate(45 ${x} ${mid})`} />
+          ) : (
+            <circle cx={x} cy={mid} r={node} fill={head ? color : 'none'} stroke={color} strokeWidth={STROKE} />
+          )
+        ) : null}
+      </svg>
+      <Lanes lanes={row.below} width={width} />
+    </span>
+  );
+}
+
+/** Lanes going on past an unfolded commit's details. */
+export function GraphTail({ row, width }: { row: GraphRow; width: number }) {
+  return (
+    <span className="flex shrink-0 flex-col self-stretch" style={{ width }}>
+      <Lanes lanes={row.below} width={width} />
+    </span>
+  );
+}
 
 export function authorColor(name: string) {
   let h = 0;

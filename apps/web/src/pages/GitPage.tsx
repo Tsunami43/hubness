@@ -18,7 +18,8 @@ import { Select } from '../components/Select';
 import { t } from '../i18n';
 import { discard, switchBranch } from './git/actions';
 import { BranchDetail, BranchLine } from './git/branches';
-import { authorColor, CommitDetails, RefTag, StashDetail } from './git/history';
+import { authorColor, CommitDetails, GraphCell, graphWidth, GraphTail, RefTag, StashDetail } from './git/history';
+import { layoutGraph, type GraphRow } from '../lib/gitGraph';
 import { type Ctx, type OpResult, type Run } from './git/types';
 
 /**
@@ -100,6 +101,8 @@ export function GitPage() {
   const stateName = git.state ? t(`git.state.${git.state}` as 'git.state.merge') : null;
   const conflicts = files.filter((f) => f.conflicted).length;
   const commits = log.data?.commits ?? [];
+  const graph = layoutGraph(commits);
+  const laneWidth = graphWidth(graph.width);
 
   return (
     <div className="flex min-h-0 w-full flex-col text-[13px]">
@@ -221,7 +224,7 @@ export function GitPage() {
       <Section title={t('git.history')} defaultOpen>
         {log.error ? <ErrorLine error={log.error} /> : null}
         {log.loading && !log.data ? <Spinner /> : null}
-        {commits.length ? commits.map((c) => <CommitRow key={c.hash} c={c} ctx={ctx} />) : log.data ? <p className="px-3 py-2 text-muted">{t('git.noCommits')}</p> : null}
+        {commits.length ? commits.map((c, i) => <CommitRow key={c.hash} c={c} ctx={ctx} row={graph.rows[i]!} width={laneWidth} />) : log.data ? <p className="px-3 py-2 text-muted">{t('git.noCommits')}</p> : null}
         {log.data?.more ? (
           <button type="button" onClick={() => setLogLimit((n) => n + 100)} className="w-full px-3 py-2 text-left text-xs text-accent hover:bg-sunken">
             {t('git.loadMore')}
@@ -407,40 +410,39 @@ function Fold({ head, children }: { head: ReactNode; children: ReactNode }) {
   );
 }
 
-function CommitRow({ c, ctx }: { c: GitCommit; ctx: Ctx }) {
-  const initials = c.author
-    .split(/\s+/)
-    .map((w) => w[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
+/** A History row: the commit graph on the left (lanes, branch and merge curves), subject and author on the right. */
+function CommitRow({ c, ctx, row, width }: { c: GitCommit; ctx: Ctx; row: GraphRow; width: number }) {
+  const [open, setOpen] = useState(false);
+  const head = c.refs.some((r) => r === 'HEAD' || r.startsWith('HEAD -> '));
   return (
-    <Fold
-      head={
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold text-bg" style={{ background: authorColor(c.author) }} title={c.author}>
-            {initials}
+    <div>
+      <button type="button" onClick={() => setOpen(!open)} className={`flex w-full min-w-0 items-stretch gap-1.5 pr-3 pl-3 text-left hover:bg-sunken ${open ? 'bg-sunken' : ''}`}>
+        <GraphCell row={row} width={width} head={head} />
+        <span className="min-w-0 flex-1 py-1">
+          <span className="block truncate">
+            {c.subject}
+            {c.refs.length ? (
+              <span className="ml-2 inline-flex gap-1 align-middle">
+                {c.refs.slice(0, 2).map((r) => (
+                  <RefTag key={r} name={r} />
+                ))}
+              </span>
+            ) : null}
           </span>
-          <span className="min-w-0 flex-1">
-            <span className="block truncate">
-              {c.subject}
-              {c.refs.length ? (
-                <span className="ml-2 inline-flex gap-1 align-middle">
-                  {c.refs.slice(0, 2).map((r) => (
-                    <RefTag key={r} name={r} />
-                  ))}
-                </span>
-              ) : null}
-            </span>
-            <span className="block truncate text-xs text-muted">
-              {c.author} · {relative(c.date)}
-            </span>
+          <span className="block truncate text-xs text-muted">
+            <span style={{ color: authorColor(c.author) }}>{c.author}</span> · {c.short} · {relative(c.date)}
           </span>
         </span>
-      }
-    >
-      <CommitDetails ctx={ctx} c={c} />
-    </Fold>
+      </button>
+      {open ? (
+        <div className="flex min-w-0 gap-1.5 pr-3 pl-3">
+          <GraphTail row={row} width={width} />
+          <div className="min-w-0 flex-1">
+            <CommitDetails ctx={ctx} c={c} />
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
