@@ -1,17 +1,16 @@
 #!/bin/sh
 # Install hubness: the `hubness` command (the hub with the web app inside, its management
-# commands and the terminal UI), or with --tui-only its client build (no server code).
+# commands and the terminal UI). One build for every machine: one that only uses hubs
+# elsewhere answers "n" to starting the hub (or passes --no-start).
 #
 #   curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --tui-only
 #
 # Options (or environment variables):
-#   --tui-only            the client build, for a hub elsewhere           HUBNESS_TUI_ONLY=1
 #   --version X           a release instead of the latest one             HUBNESS_VERSION=X
 #   --dir DIR             where the binary goes (default ~/.local/bin)    HUBNESS_INSTALL_DIR=DIR
-#   --from-source         build with cargo (the full build needs Node.js) HUBNESS_FROM_SOURCE=1
+#   --from-source         build with cargo (and Node.js for the web app)  HUBNESS_FROM_SOURCE=1
 #   --data-dir DIR        start the hub service with this data folder
-#   --no-start            only install
+#   --no-start            only install (--tui-only, from when there was a client build, too)
 #   --uninstall           remove the binary and the service (data stays)
 #
 # Re-running it upgrades in place (so does `hubness update`). Pre-0.2 binaries (`hubcli`,
@@ -32,7 +31,6 @@ MINISIGN="${HUBNESS_MINISIGN:-minisign}"
 
 INSTALL_DIR="${HUBNESS_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${HUBNESS_VERSION:-}"
-TUI_ONLY="${HUBNESS_TUI_ONLY:-0}"
 FROM_SOURCE="${HUBNESS_FROM_SOURCE:-0}"
 DATA_DIR=""
 START=auto
@@ -60,15 +58,14 @@ Install hubness: the hubness command (hub with the web app inside, terminal UI, 
 
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- [options]
 
-  --tui-only      the client build (terminal UI, webapp) for a hub elsewhere
   --version X     a release instead of the latest one
   --dir DIR       where the binary goes (default ~/.local/bin)
-  --from-source   build with cargo (the full build also needs Node.js 24+)
+  --from-source   build with cargo (also needs Node.js 24+ for the web app)
   --data-dir DIR  where the hub keeps its data; starts the service without asking
-  --no-start      only install; don't offer to start the hub
+  --no-start      only install; don't offer to start the hub (to use hubs elsewhere)
   --uninstall     remove the binary and the service (data stays)
 
-Environment: HUBNESS_VERSION, HUBNESS_INSTALL_DIR, HUBNESS_TUI_ONLY=1, HUBNESS_FROM_SOURCE=1
+Environment: HUBNESS_VERSION, HUBNESS_INSTALL_DIR, HUBNESS_FROM_SOURCE=1
 (with HUBNESS_SOURCE_REF=<branch> to build another branch).
 USAGE
 }
@@ -76,7 +73,11 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --tui-only) TUI_ONLY=1 ;;
+      --tui-only)
+        # there is one build now (it has the TUI); for a hub elsewhere it just isn't started
+        warn "--tui-only is gone: hubness is one build with the TUI; installing it without starting a hub"
+        START=no
+        ;;
       --from-source) FROM_SOURCE=1 ;;
       --uninstall) ACTION=uninstall ;;
       --version)
@@ -111,7 +112,7 @@ parse_args() {
     shift
   done
   VERSION="${VERSION#v}"
-  if [ "$TUI_ONLY" = 1 ]; then FLAVOR=client; else FLAVOR=full; fi
+  if [ "${HUBNESS_TUI_ONLY:-0}" = 1 ]; then START=no; fi
 }
 
 # ---------------------------------------------------------------- downloads
@@ -183,9 +184,10 @@ install_release() {
     VERSION="${VERSION#v}"
     [ -n "$VERSION" ] || die "the release has an empty VERSION file"
   fi
-  name="hubness-$VERSION-$target-$FLAVOR"
+  # "-full": the name from when there was also a client build
+  name="hubness-$VERSION-$target-full"
   url="$RELEASES/download/v$VERSION/$name.tar.gz"
-  step "Downloading hubness $VERSION for $target ($FLAVOR build)"
+  step "Downloading hubness $VERSION for $target"
   fetch "$url" "$TMP/$name.tar.gz" || die "can't download $url
   (is $VERSION a released version? Or try --from-source)"
   check_release "$RELEASES/download/v$VERSION" "$name.tar.gz"
@@ -201,33 +203,20 @@ install_source() {
   step "Fetching the source ($SOURCE_REPO, $ref)"
   git clone -q --depth 1 --branch "$ref" "$SOURCE_REPO" "$TMP/src" || die "can't clone $SOURCE_REPO at $ref"
   BUILT="$TMP/root/bin"
-  if [ "$FLAVOR" = full ]; then
-    have node || die "the full build embeds the web app, which needs Node.js 24+ to build (or use --tui-only)"
-    have npx || die "npx (from Node.js) is needed to run pnpm"
-    step "Building the web app (pnpm $PNPM_VERSION via npx)"
-    (cd "$TMP/src" && npx -y "pnpm@$PNPM_VERSION" install --frozen-lockfile --silent &&
-      npx -y "pnpm@$PNPM_VERSION" --filter @hubness/web run build >/dev/null) || die "the web build failed"
-    features="--features embed-web"
-  else
-    features="--no-default-features"
-  fi
-  step "Building hubness ($FLAVOR, cargo release; this takes a few minutes)"
-  # shellcheck disable=SC2086 # $features is two words on purpose
-  cargo install --quiet --locked $features --root "$TMP/root" --path "$TMP/src/crates/hubness" || die "cargo failed to build hubness"
+  have node || die "hubness embeds the web app, which needs Node.js 24+ to build"
+  have npx || die "npx (from Node.js) is needed to run pnpm"
+  step "Building the web app (pnpm $PNPM_VERSION via npx)"
+  (cd "$TMP/src" && npx -y "pnpm@$PNPM_VERSION" install --frozen-lockfile --silent &&
+    npx -y "pnpm@$PNPM_VERSION" --filter @hubness/web run build >/dev/null) || die "the web build failed"
+  step "Building hubness (cargo release; this takes a few minutes)"
+  cargo install --quiet --locked --features embed-web --root "$TMP/root" --path "$TMP/src/crates/hubness" || die "cargo failed to build hubness"
 }
 
 # ---------------------------------------------------------------- install / uninstall
 
 do_install() {
-  # the client build has no server: over a full build it would break a running hub service
-  if [ "$FLAVOR" = client ] && [ -x "$INSTALL_DIR/hubness" ] &&
-    "$INSTALL_DIR/hubness" --version 2>/dev/null | grep -q '(full)'; then
-    die "$INSTALL_DIR/hubness is the full build (it has the hub server, and the terminal UI too:
-  hubness tui). The client build would replace it; install it elsewhere with --dir DIR,
-  or remove the full build first with --uninstall"
-  fi
   upgraded=0
-  if [ "$FLAVOR" = full ] && [ -x "$INSTALL_DIR/hubness" ]; then upgraded=1; fi
+  if [ -x "$INSTALL_DIR/hubness" ]; then upgraded=1; fi
   check_old
   if [ "$FROM_SOURCE" = 1 ]; then install_source; else install_release; fi
   mkdir -p "$INSTALL_DIR"
@@ -254,11 +243,7 @@ do_install() {
       say ""
     fi
   fi
-  if [ "$FLAVOR" = client ]; then
-    say "${B}Next:${N}"
-    say "  hubness tui                 ${D}asks for the hub's address on the first run${N}"
-    say "  hubness webapp --url ADDR   ${D}open the hub's web app in the browser${N}"
-  elif [ "$MIGRATED" = 1 ]; then
+  if [ "$MIGRATED" = 1 ]; then
     :
   elif [ "$upgraded" = 1 ]; then
     if service_active; then
@@ -271,7 +256,7 @@ do_install() {
     say "${B}Next:${N}"
     say "  hubness server start        ${D}run the hub in the background (http://127.0.0.1:8787)${N}"
     say "  hubness user add <name>     ${D}the hub's account (or create it at the first visit)${N}"
-    say "  hubness tui                 ${D}terminal UI (or: hubness webapp)${N}"
+    say "  hubness tui                 ${D}terminal UI, for this hub or one elsewhere (or: hubness webapp)${N}"
   fi
 }
 
@@ -296,14 +281,10 @@ check_old() {
 migrate_old() {
   for b in hubcli hubtui; do
     [ -e "$INSTALL_DIR/$b" ] || continue
-    if [ "$b" = hubcli ] && [ "$OLD_SERVICE" = 1 ] && [ "$FLAVOR" = client ]; then
-      warn "kept $INSTALL_DIR/hubcli: the hub service still runs it and the client build has no server"
-      continue
-    fi
     rm -f "${INSTALL_DIR:?}/${b:?}"
     ok "removed the old $INSTALL_DIR/$b (hubness replaces it)"
   done
-  [ "$OLD_SERVICE" = 1 ] && [ "$FLAVOR" = full ] || return 0
+  [ "$OLD_SERVICE" = 1 ] || return 0
   MIGRATED=1
   if [ "$OLD_ACTIVE" = 1 ]; then
     step "Moving the running hub service from hubcli to hubness"
@@ -338,7 +319,7 @@ setup_hub() {
   if [ -z "$DATA_DIR" ]; then
     has_tty || return 1 # no terminal (CI, provisioning): pass --data-dir to start
     say ""
-    ask "Start the hub now as a background service?" "Y/n"
+    ask "Run a hub on this machine (a background service)? No: only use hubs elsewhere (hubness tui)" "Y/n"
     case "$answer" in [nN]*) return 1 ;; esac
     # shellcheck disable=SC2088 # shown to the user as typed; expanded just below
     ask "Where should the hub keep its data (database, logs, keys)?" "~/.local/share/hubness"
@@ -365,7 +346,7 @@ setup_hub() {
 }
 
 do_uninstall() {
-  # the full build (or a pre-0.2 hubcli) removes the service; the client build has none
+  # hubness (or a pre-0.2 hubcli) removes the service; an old client build has none
   for b in hubness hubcli; do
     if [ -x "$INSTALL_DIR/$b" ] && "$INSTALL_DIR/$b" server uninstall </dev/null 2>/dev/null; then break; fi
   done

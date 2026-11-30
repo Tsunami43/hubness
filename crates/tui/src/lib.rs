@@ -68,8 +68,8 @@ pub enum Outcome {
 /// Run the TUI until the user quits. `url` (a URL or an address) overrides the last saved
 /// hub; without either the connect screen asks for one. A hub with accounts gets the
 /// sign-in screen unless a stored session is still valid (`user` prefills the username).
-/// `follow`: on a hub of another version, offer to switch this binary to it (the client
-/// build); otherwise only say how.
+/// `follow`: on a remote hub of another version, offer to switch this binary to it (nothing
+/// on this machine depends on it); otherwise only say how.
 pub async fn run(url: Option<&str>, user: Option<&str>, follow: bool) -> anyhow::Result<Outcome> {
     let mut target = match url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) if u.starts_with("http://") || u.starts_with("https://") => Target::Hub(hubs::key(u)),

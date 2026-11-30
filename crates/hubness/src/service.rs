@@ -236,6 +236,11 @@ impl Systemd {
     }
 }
 
+/// The hub service is installed on this machine (running or not).
+pub fn is_installed() -> bool {
+    Paths::from_env().is_ok_and(|p| p.unit.exists())
+}
+
 /// The service is installed and running (`hubness update` restarts it on the new binary).
 /// `false` without a systemd user manager.
 pub fn is_active() -> bool {

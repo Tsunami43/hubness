@@ -11,9 +11,9 @@ curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh |
 
 It downloads the latest release for your OS and CPU, checks its sha256 (and its release signature when `minisign` is installed; `hubness update` always checks it) and puts one
 command, `hubness`, into `~/.local/bin`: the hub (server with the web app inside), its
-management commands, the terminal UI and self-update. `--tui-only` installs the client build
-of the same command instead — the terminal UI and `webapp` for a hub on another machine, no
-server code.
+management commands, the terminal UI and self-update. It is the same command on every
+machine: one that only uses a hub elsewhere answers "n" to running a hub (or passes
+`--no-start`) and uses `hubness tui` and `hubness webapp`.
 
 On a first install in a terminal it asks where the hub keeps its data (default
 `~/.local/share/hubness`), starts it as a service and offers to create an account. Later the
@@ -23,11 +23,10 @@ folder is shown in Settings → Storage (web) and Settings → Connection (TUI) 
 Options go after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --tui-only     # client build: TUI only
 curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --version 0.2.0
 curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --from-source  # cargo (+ Node.js for the web app)
 curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --data-dir /srv/hubness  # no questions
-curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --no-start     # binaries only
+curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --no-start     # no hub here (TUI for hubs elsewhere)
 curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --uninstall    # data stays
 ```
 
@@ -67,11 +66,11 @@ the next start opens it directly. `Space H` switches between saved hubs or adds 
 `hubness tui --url <address>` opens another one from the command line.
 
 The TUI follows the hub's version, never the other way round: screens whose API changed
-between two versions may fail. On a hub that runs another hubness version the client build
-offers to install that version (newer or older, signed like `hubness update`) and reopens on
-the same hub; `n` keeps its own version until the hub changes again. The full build also runs
-this machine's hub, so it only says how: `hubness server restart` when its own hub still runs
-the binary from before an update, otherwise `hubness update --version X` or the client build.
+between two versions may fail. On a remote hub that runs another hubness version, a machine
+without its own hub service is offered that version (newer or older, signed like `hubness
+update`), and the TUI reopens on the same hub; `n` keeps its own version until the hub changes
+again. Where the binary also runs this machine's hub it only says how: `hubness server restart`
+when that hub still runs the binary from before an update, otherwise `hubness update --version X`.
 
 **Remote use.** The hub listens on `127.0.0.1` by default. The simplest way in keeps it
 there and forwards the port over SSH:

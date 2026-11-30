@@ -85,7 +85,7 @@ pub struct App {
     pub quit: bool,
     /// Set with `quit` to open another hub instead of exiting.
     pub next: Option<Next>,
-    /// This binary may be switched to the hub's version (the client build).
+    /// This binary may be switched to a remote hub's version (no hub service here).
     follow: bool,
     /// The hub's version, once asked (after the sign-in: `/system/version` needs it).
     hub_version: Option<String>,
@@ -107,13 +107,13 @@ pub enum Next {
 enum VersionAdvice {
     /// Same version, or one that isn't a release (a dev build): nothing.
     None,
-    /// The client build: offer to switch this binary to the hub's version.
+    /// A remote hub and nothing here to break: offer to switch this binary to its version.
     Follow,
-    /// The full build on its own machine's hub, which is older: the service still runs the
-    /// binary from before the last update.
+    /// This machine's own hub, older than this TUI: the service still runs the binary from
+    /// before the last update.
     Restart,
-    /// The full build elsewhere: it also runs this machine's hub, so it isn't switched from
-    /// the TUI, only told how.
+    /// This binary isn't switched from the TUI (it also runs this machine's hub, the hub is
+    /// this machine's, or it is a cargo build): only say how.
     Manual,
 }
 
@@ -125,8 +125,9 @@ fn version_advice(hub: &str, tui: &str, follow: bool, local: bool) -> VersionAdv
     }
     match compare(hub, tui) {
         Ordering::Equal => VersionAdvice::None,
-        _ if follow => VersionAdvice::Follow,
+        // a hub on this machine may run this very binary: never switched from under it
         Ordering::Less if local => VersionAdvice::Restart,
+        _ if follow && !local => VersionAdvice::Follow,
         _ => VersionAdvice::Manual,
     }
 }
@@ -374,9 +375,8 @@ impl App {
                 format!("{gap}\n\nThe hub service still runs the binary from before the last update: hubness server restart")
             }
             VersionAdvice::Manual => format!(
-                "{gap}\n\nThis is the full build, which also runs this machine's hub, so it isn't switched from here:\n  \
-                 hubness update --version {version}   (changes this machine's hub too)\n\
-                 or install the client build for remote hubs: install.sh --tui-only"
+                "{gap}\n\nThis binary isn't switched from the TUI: it also runs this machine's hub, or it is a cargo build. To match the hub:\n  \
+                 hubness update --version {version}   (a hub service on this machine restarts on it too)"
             ),
         };
         crate::hubs::keep_version(&url, &version);
@@ -1295,12 +1295,15 @@ mod tests {
     fn the_tui_follows_the_hub_version() {
         use VersionAdvice::*;
         assert_eq!(version_advice("0.4.9", "0.4.9", true, false), None);
-        // the client build follows the hub either way, also down
+        // a remote hub, no hub service here: follow it either way, also down
         assert_eq!(version_advice("0.5.0", "0.4.9", true, false), Follow);
-        assert_eq!(version_advice("0.4.1", "0.4.9", true, true), Follow);
-        // the full build is never switched from the TUI
+        assert_eq!(version_advice("0.4.1", "0.4.9", true, false), Follow);
+        // this machine's hub is never switched from under it
+        assert_eq!(version_advice("0.4.1", "0.4.9", true, true), Restart);
         assert_eq!(version_advice("0.4.1", "0.4.9", false, true), Restart);
-        assert_eq!(version_advice("0.5.0", "0.4.9", false, true), Manual);
+        assert_eq!(version_advice("0.5.0", "0.4.9", true, true), Manual);
+        // a hub service here (or a cargo build): only told how
+        assert_eq!(version_advice("0.5.0", "0.4.9", false, false), Manual);
         assert_eq!(version_advice("0.4.1", "0.4.9", false, false), Manual);
         assert_eq!(version_advice("dev", "0.4.9", true, false), None);
     }
@@ -1320,8 +1323,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hubness-tui-follow-{}", std::process::id()));
         // SAFETY: the only test that reads the store from XDG_CONFIG_HOME
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
-        let (_rt, mut app) = app();
-        app.follow = true;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // a remote hub (this machine's own is never switched from under it)
+        let mut app = {
+            let _guard = rt.enter();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            App::new(hubness_client::Client::new("http://hub.invalid:1", None).unwrap(), tx, None, None, true)
+        };
         app.on_hub_version("0.0.1".into());
         assert!(matches!(&app.modal, Some((APP, Modal::Confirm { .. }, _))), "a hub of another version asks");
         app.modal = None;

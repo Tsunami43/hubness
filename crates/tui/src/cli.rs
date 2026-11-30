@@ -1,5 +1,4 @@
-//! Command-line arguments of `hubness tui`, shared by the full and the client build so both
-//! take the same flags and only this file changes when they do.
+//! Command-line arguments of `hubness tui`.
 
 /// Connection settings of the terminal UI.
 #[derive(Debug, Clone, clap::Args)]

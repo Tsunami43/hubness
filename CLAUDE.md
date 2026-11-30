@@ -119,15 +119,14 @@ both servers, backed by a contract test.
   GitHub Releases, `src/update.rs`: installs only archives listed in a `SHA256SUMS` signed
   with the key in `minisign.pub`, built in; `HUBNESS_RELEASE_URL` points it at another release
   folder, also `file://`, `HUBNESS_RELEASE_PUBKEY` at another key), plus hidden `mcp` and `git-credential-helper` that the server
-  starts from its own executable (`current_exe`). Two flavors of the same binary: the
-  default feature `server` is the full build (feature `embed-web` compiles the web app in),
-  `--no-default-features` the client build (tui, webapp, update; no server code — keep
-  `cargo tree -p hubness --no-default-features` free of `hubness-server`). TUI flags live in
-  `hubness_tui::cli::Args`; saved hubs in `tui/src/hubs.rs`. The TUI follows the hub's version:
-  on another one the client build offers to switch to it (`hubness_tui::Outcome::FollowHub` →
-  `update::follow_hub`, then the TUI starts again); the server is never changed for a TUI.
+  starts from its own executable (`current_exe`). One build for every machine (feature
+  `embed-web` compiles the web app in); a machine that only uses hubs elsewhere never starts
+  one. TUI flags live in `hubness_tui::cli::Args`; saved hubs in `tui/src/hubs.rs`. The TUI
+  follows the hub's version: on a remote hub of another version, with no hub service on this
+  machine, it offers to switch to it (`hubness_tui::Outcome::FollowHub` → `update::follow_hub`,
+  then the TUI starts again); the server is never changed for a TUI.
 - `install.sh` (repo root) — POSIX `curl … | sh` installer of the GitHub Release archives
-  (`--tui-only` for the client build, `--from-source`, `--version`, `--uninstall`;
+  (`--from-source`, `--version`, `--no-start`, `--uninstall`;
   `HUBNESS_RELEASE_URL` points it at another release folder for tests).
   `.github/workflows/release.yml` builds them on a `v*.*.*` tag and signs `SHA256SUMS` with
   the `MINISIGN_SECRET_KEY` secret (see `RELEASING.md`);
@@ -147,7 +146,6 @@ pnpm start    # production server, serves the built web app
 
 cargo run -p hubness -- serve   # the Rust server (same port and data folder)
 cargo run -p hubness -- tui     # terminal UI (asks for a hub; --url, HUBNESS_URL)
-cargo build -p hubness --no-default-features   # the client build (no server code)
 pnpm check:rust                 # cargo fmt --check, clippy -D warnings, cargo test
 pnpm test:contract:rust         # contract tests against the Rust server
 ```
