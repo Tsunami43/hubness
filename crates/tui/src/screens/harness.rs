@@ -15,16 +15,16 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
 
 use hubness_core::{
-    AccountMode, AgentsResponse, HarnessAction, HarnessActionId as Id, HarnessInfo, HarnessOneResponse, HarnessProtocol, LimitWindow,
-    ModelOption, ModelStyle, VersionStatus,
+    AccountMode, AccountOpResult, AgentsResponse, HarnessAction, HarnessActionId as Id, HarnessInfo, HarnessOneResponse, HarnessProtocol,
+    LimitWindow, ModelOption, ModelStyle, VersionStatus,
 };
 
-use super::harness_ext::{ExtView, SECTIONS};
+use super::harness_ext::{ExtTask, ExtView, SECTIONS};
 use super::harness_mcp::McpTab;
 use super::harness_skills::SkillsTab;
-use super::kit::{bar_with, copy, report, row, since, until};
+use super::kit::{bar_with, copy, report, report_output, row, since, until};
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Hit, Screen, decode};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Reply, Screen};
 use crate::ui::term::JobTerm;
 use crate::ui::{Theme, block};
 
@@ -34,6 +34,9 @@ pub struct HarnessScreen {
     initial: Option<String>,
     tabs: Option<Tabs>,
 }
+
+/// The screen's own job: the agent list its tabs are made of.
+struct AgentsLoaded(anyhow::Result<AgentsResponse>);
 
 impl HarnessScreen {
     pub fn new(kind: Option<&str>) -> Self {
@@ -73,7 +76,7 @@ impl Screen for HarnessScreen {
                     self.build(&agents, ctx);
                 }
             }
-            None => ctx.get("agents", "/agents"),
+            None => ctx.call(|c| async move { c.agents().await }, AgentsLoaded),
         }
     }
 
@@ -91,17 +94,16 @@ impl Screen for HarnessScreen {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        let result = match &mut self.tabs {
-            Some(t) => match t.on_task(key, result, ctx) {
-                Some(r) => r,
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        let msg = match &mut self.tabs {
+            Some(t) => match t.on_msg(msg, ctx) {
+                Some(m) => m,
                 None => return,
             },
-            None => result,
+            None => msg,
         };
-        if key == "agents"
-            && let Some(agents) = ctx.parse::<AgentsResponse>(result)
-        {
+        let Ok(AgentsLoaded(result)) = msg.take() else { return };
+        if let Some(agents) = ctx.ok(result) {
             if self.tabs.is_none() {
                 self.build(&agents, ctx);
             }
@@ -269,6 +271,31 @@ struct Job {
     focused: bool,
 }
 
+/// What comes back to an agent tab: its loads and jobs, and the answers of its prompts.
+// a message is boxed once on its way (`Msg`): a large variant costs nothing
+#[allow(clippy::large_enum_variant)]
+enum Task {
+    Info(anyhow::Result<HarnessOneResponse>),
+    Agents(anyhow::Result<AgentsResponse>),
+    /// Typed input reached the terminal job.
+    Input(anyhow::Result<Value>),
+    Killed(anyhow::Result<Value>),
+    ConfirmLogout(bool),
+    /// An action started: a terminal job, or `{ok, output}` when it finished at once.
+    Started(Id, anyhow::Result<Value>),
+    Copy(Option<String>),
+    /// A provider account picked (`<provider>\u{1f}<account>`).
+    Account(Option<String>),
+    /// What to do with the picked account (`switch` / `logout`).
+    AccountOp(Option<String>),
+    ConfirmAccountLogout(bool),
+    AccountDone(anyhow::Result<AccountOpResult>),
+    /// A model picked (an id, `__custom` or `__clear`).
+    Model(Option<String>),
+    ModelId(Option<String>),
+    ModelSaved(anyhow::Result<()>),
+}
+
 impl Job {
     fn input(&mut self, data: &str, ctx: &mut Ctx) {
         self.pending.push_str(data);
@@ -281,7 +308,7 @@ impl Job {
         }
         self.sending = true;
         let data = std::mem::take(&mut self.pending);
-        ctx.send("input", Method::POST, format!("/jobs/{}/input", self.term.id), json!({ "data": data }));
+        ctx.request(Method::POST, format!("/jobs/{}/input", self.term.id), json!({ "data": data }), Task::Input);
     }
 }
 
@@ -330,7 +357,8 @@ impl AgentTab {
 
     fn load(&mut self, ctx: &Ctx, refresh: bool) {
         self.refreshing = refresh;
-        ctx.get("info", format!("/harness/{}{}", self.kind, if refresh { "?refresh=1" } else { "" }));
+        let kind = self.kind.clone();
+        ctx.call(move |c| async move { c.harness(&kind, refresh).await }, Task::Info);
     }
 
     /// The action `id`; a runnable one first (install may come as a script and a root
@@ -391,15 +419,16 @@ impl AgentTab {
         }
         let (cols, rows) = JobTerm::size_for(self.area);
         ctx.info(format!("{} {}…", action_label(id), self.label()));
-        let id = id.as_str();
-        ctx.send(format!("job:{id}"), Method::POST, format!("/harness/{}/actions/{id}", self.kind), json!({ "cols": cols, "rows": rows }));
+        // not `Client::harness_action`: an action may finish at once with `{ok, output}`
+        let path = format!("/harness/{}/actions/{}", self.kind, id.as_str());
+        ctx.request(Method::POST, path, json!({ "cols": cols, "rows": rows }), move |r| Task::Started(id, r));
     }
 
     fn close_job(&mut self, ctx: &mut Ctx) {
         if let Some(job) = self.job.take() {
             // a sign-in nobody finishes would hang forever: closing stops it (installs keep running)
             if job.term.running && matches!(job.action, Id::Login | Id::LoginConsole | Id::Logout) {
-                ctx.send("killed", Method::POST, format!("/jobs/{}/kill", job.term.id), Value::Null);
+                ctx.request(Method::POST, format!("/jobs/{}/kill", job.term.id), Value::Null, Task::Killed);
             }
             ctx.close_stream("job");
             self.load(ctx, false);
@@ -435,11 +464,12 @@ impl AgentTab {
                 return;
             }
         }
-        ctx.pick("model", "Default model — used when a session has no model set", items);
+        ctx.pick(Reply::text(Task::Model), "Default model — used when a session has no model set", items);
     }
 
     fn set_model(&self, model: Option<&str>, ctx: &mut Ctx) {
-        ctx.send("saved-model", Method::PUT, format!("/harness/{}/default-model", self.kind), json!({ "model": model }));
+        let (kind, model) = (self.kind.clone(), model.map(String::from));
+        ctx.call(move |c| async move { c.set_default_model(&kind, model.as_deref()).await }, Task::ModelSaved);
     }
 
     fn lines(&self, ctx: &Ctx) -> Vec<Line<'static>> {
@@ -675,6 +705,131 @@ impl AgentTab {
 }
 
 impl AgentTab {
+    /// One arm per job; the longer ones are the methods below.
+    fn on_agent_task(&mut self, task: Task, ctx: &mut Ctx) {
+        match task {
+            Task::Info(result) => self.on_info(result),
+            Task::Agents(result) => {
+                if let Ok(v) = result {
+                    ctx.shared.agents = Some(v);
+                }
+                if self.job.is_none() {
+                    self.load(ctx, false);
+                }
+            }
+            Task::Input(result) => {
+                ctx.ok(result);
+                if let Some(job) = &mut self.job {
+                    job.sending = false;
+                    job.flush(ctx);
+                }
+            }
+            Task::Killed(result) => {
+                ctx.ok(result);
+            }
+            Task::ConfirmLogout(yes) => {
+                if yes {
+                    self.run(Id::Logout, ctx);
+                }
+            }
+            Task::Started(action, result) => self.on_started(action, result, ctx),
+            Task::Copy(cmd) => {
+                if let Some(cmd) = cmd {
+                    copy(ctx, &cmd);
+                }
+            }
+            Task::Account(id) => self.on_account_picked(id, ctx),
+            Task::AccountOp(op) => self.on_account_op(op, ctx),
+            Task::ConfirmAccountLogout(yes) => {
+                if yes && let Some((p, a)) = self.account.clone() {
+                    self.account_op(&p, &a, "logout", ctx);
+                }
+            }
+            Task::AccountDone(result) => {
+                self.account = None;
+                match result {
+                    Ok(v) => report_output(ctx, "account", v.ok, &v.output),
+                    Err(e) => ctx.error(e),
+                }
+                self.load(ctx, false);
+            }
+            Task::Model(id) => self.on_model_picked(id, ctx),
+            Task::ModelId(m) => {
+                if let Some(m) = m {
+                    let m = m.trim().to_string();
+                    self.set_model((!m.is_empty()).then_some(m.as_str()), ctx);
+                }
+            }
+            Task::ModelSaved(result) => {
+                if ctx.ok(result).is_some() {
+                    ctx.info("default model saved");
+                }
+                self.load(ctx, false);
+            }
+        }
+    }
+
+    fn on_info(&mut self, result: anyhow::Result<HarnessOneResponse>) {
+        self.refreshing = false;
+        match result {
+            Ok(v) => {
+                self.data = Some(v);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// An action started: its terminal opens, or (finished at once) its result is reported.
+    fn on_started(&mut self, action: Id, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        let Some(v) = ctx.ok(result) else { return };
+        if v["id"].is_string() {
+            let term = JobTerm::new(&v);
+            ctx.stream("job", term.stream_path());
+            self.job = Some(Job { term, action, pending: String::new(), sending: false, focused: true });
+            ctx.info("typing goes to the terminal · Ctrl+] leaves it (then w closes, x stops)");
+        } else {
+            // an action that finished at once: `{ok, output}`
+            report(ctx, action_label(action), &v);
+            self.load(ctx, false);
+        }
+    }
+
+    fn on_account_picked(&mut self, id: Option<String>, ctx: &mut Ctx) {
+        let Some((provider, account)) = id.as_deref().and_then(|id| id.split_once('\u{1f}')) else { return };
+        self.account = Some((provider.to_string(), account.to_string()));
+        let items = vec![("switch".to_string(), "Use this account".to_string()), ("logout".to_string(), "Sign out".to_string())];
+        ctx.pick(Reply::text(Task::AccountOp), format!("{provider} · {account}"), items);
+    }
+
+    fn on_account_op(&mut self, op: Option<String>, ctx: &mut Ctx) {
+        match (op, self.account.clone()) {
+            (Some(op), Some((p, a))) if op == "logout" => {
+                ctx.confirm(Reply::yes(Task::ConfirmAccountLogout), "Sign out", format!("Sign out of {p} ({a})?"), true);
+            }
+            (Some(op), Some((p, a))) => self.account_op(&p, &a, &op, ctx),
+            _ => self.account = None,
+        }
+    }
+
+    fn account_op(&self, provider: &str, account: &str, op: &str, ctx: &mut Ctx) {
+        let (kind, provider, account, op) = (self.kind.clone(), provider.to_string(), account.to_string(), op.to_string());
+        ctx.call(move |c| async move { c.account_op(&kind, &provider, &account, &op).await }, Task::AccountDone);
+    }
+
+    fn on_model_picked(&mut self, id: Option<String>, ctx: &mut Ctx) {
+        match id.as_deref() {
+            Some("__custom") => ctx.prompt(
+                Reply::text(Task::ModelId),
+                "Model id (provider/model)",
+                self.info().and_then(|i| i.default_model.clone()).unwrap_or_default(),
+            ),
+            Some("__clear" | "default") => self.set_model(None, ctx),
+            Some(m) => self.set_model(Some(m), ctx),
+            None => {}
+        }
+    }
+
     fn set_view(&mut self, view: usize, ctx: &mut Ctx) {
         self.view = view % (SECTIONS.len() + 1);
         self.ext.reset_selection();
@@ -793,7 +948,7 @@ impl Screen for AgentTab {
                 "w" => self.close_job(ctx),
                 "x" => {
                     if let Some(j) = &self.job {
-                        ctx.send("killed", Method::POST, format!("/jobs/{}/kill", j.term.id), Value::Null);
+                        ctx.request(Method::POST, format!("/jobs/{}/kill", j.term.id), Value::Null, Task::Killed);
                     }
                 }
                 "O" => match self.job.as_ref().and_then(|j| last_link(&j.term.contents())) {
@@ -815,7 +970,7 @@ impl Screen for AgentTab {
         }
         match key {
             "r" => self.load(ctx, true),
-            "o" => ctx.confirm("logout", "Sign out", format!("Sign out of {}?", self.label()), true),
+            "o" => ctx.confirm(Reply::yes(Task::ConfirmLogout), "Sign out", format!("Sign out of {}?", self.label()), true),
             "p" => {
                 let Some(info) = self.info() else { return };
                 let items = info
@@ -830,7 +985,7 @@ impl Screen for AgentTab {
                         )
                     })
                     .collect();
-                ctx.pick("account", "Provider account", items);
+                ctx.pick(Reply::text(Task::Account), "Provider account", items);
             }
             "m" => self.pick_model(ctx),
             "c" => {
@@ -843,7 +998,7 @@ impl Screen for AgentTab {
                         (a.command.clone(), format!("{}: {}{root}", action_label(a.id), a.command))
                     })
                     .collect();
-                ctx.pick("copy", "Copy a command", items);
+                ctx.pick(Reply::text(Task::Copy), "Copy a command", items);
             }
             k => {
                 if let Some(id) = self.offered().into_iter().find(|id| action_key(*id) == k) {
@@ -929,138 +1084,18 @@ impl Screen for AgentTab {
                 ));
             }
             // the hub drops its harness cache when the job exits: re-read it and the agent list
-            ctx.get("agents", "/agents");
+            ctx.call(|c| async move { c.agents().await }, Task::Agents);
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        if matches!(key, "ext" | "ext-project" | "rules-open" | "rules-saved" | "ext-editor-cmd" | "ext-discard") {
-            self.ext.on_task(key, result, ctx);
-            return;
-        }
-        match key {
-            "info" => {
-                self.refreshing = false;
-                match decode::<HarnessOneResponse>(result) {
-                    Ok(v) => {
-                        self.data = Some(v);
-                        self.error = None;
-                    }
-                    Err(e) => self.error = Some(e.to_string()),
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        match msg.take::<Task>() {
+            Ok(task) => self.on_agent_task(task, ctx),
+            Err(msg) => {
+                if let Ok(task) = msg.take::<ExtTask>() {
+                    self.ext.on_msg(task, ctx);
                 }
             }
-            "agents" => {
-                if let Ok(v) = decode::<AgentsResponse>(result) {
-                    ctx.shared.agents = Some(v);
-                }
-                if self.job.is_none() {
-                    self.load(ctx, false);
-                }
-            }
-            "input" => {
-                ctx.ok(result);
-                if let Some(job) = &mut self.job {
-                    job.sending = false;
-                    job.flush(ctx);
-                }
-            }
-            "killed" => {
-                ctx.ok(result);
-            }
-            "logout" => {
-                if matches!(result, Ok(Value::Bool(true))) {
-                    self.run(Id::Logout, ctx);
-                }
-            }
-            k if k.starts_with("job:") => {
-                let Some(action) = Id::parse(&k[4..]) else { return };
-                let Some(v) = ctx.ok(result) else { return };
-                if v["id"].is_string() {
-                    let term = JobTerm::new(&v);
-                    ctx.stream("job", term.stream_path());
-                    self.job = Some(Job { term, action, pending: String::new(), sending: false, focused: true });
-                    ctx.info("typing goes to the terminal · Ctrl+] leaves it (then w closes, x stops)");
-                } else {
-                    // an action that finished at once: `{ok, output}`
-                    report(ctx, action_label(action), &v);
-                    self.load(ctx, false);
-                }
-            }
-            "copy" => {
-                if let Ok(Value::String(cmd)) = result {
-                    copy(ctx, &cmd);
-                }
-            }
-            "account" => {
-                if let Ok(Value::String(id)) = result
-                    && let Some((provider, account)) = id.split_once('\u{1f}')
-                {
-                    self.account = Some((provider.to_string(), account.to_string()));
-                    let items =
-                        vec![("switch".to_string(), "Use this account".to_string()), ("logout".to_string(), "Sign out".to_string())];
-                    ctx.pick("account-op", format!("{provider} · {account}"), items);
-                }
-            }
-            "account-op" => match (result, self.account.clone()) {
-                (Ok(Value::String(op)), Some((p, a))) if op == "logout" => {
-                    ctx.confirm("account-logout", "Sign out", format!("Sign out of {p} ({a})?"), true);
-                }
-                (Ok(Value::String(op)), Some((p, a))) => {
-                    ctx.send(
-                        "account-done",
-                        Method::POST,
-                        format!("/harness/{}/accounts/{}/{}/{op}", self.kind, super::session::enc(&p), super::session::enc(&a)),
-                        Value::Null,
-                    );
-                }
-                _ => self.account = None,
-            },
-            "account-logout" => {
-                if matches!(result, Ok(Value::Bool(true)))
-                    && let Some((p, a)) = self.account.clone()
-                {
-                    ctx.send(
-                        "account-done",
-                        Method::POST,
-                        format!("/harness/{}/accounts/{}/{}/logout", self.kind, super::session::enc(&p), super::session::enc(&a)),
-                        Value::Null,
-                    );
-                }
-            }
-            "account-done" => {
-                self.account = None;
-                match result {
-                    Ok(v) => report(ctx, "account", &v),
-                    Err(e) => ctx.error(e),
-                }
-                self.load(ctx, false);
-            }
-            "model" => {
-                if let Ok(Value::String(id)) = result {
-                    match id.as_str() {
-                        "__custom" => ctx.prompt(
-                            "model-id",
-                            "Model id (provider/model)",
-                            self.info().and_then(|i| i.default_model.clone()).unwrap_or_default(),
-                        ),
-                        "__clear" | "default" => self.set_model(None, ctx),
-                        m => self.set_model(Some(m), ctx),
-                    }
-                }
-            }
-            "model-id" => {
-                if let Ok(Value::String(m)) = result {
-                    let m = m.trim().to_string();
-                    self.set_model((!m.is_empty()).then_some(m.as_str()), ctx);
-                }
-            }
-            "saved-model" => {
-                if ctx.ok(result).is_some() {
-                    ctx.info("default model saved");
-                }
-                self.load(ctx, false);
-            }
-            _ => {}
         }
     }
 

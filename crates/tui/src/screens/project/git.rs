@@ -609,7 +609,7 @@ impl Screen for GitTab {
             (Panel::Files, "d") => {
                 if let Some((f, _)) = self.sel_file().filter(|(f, _)| f["conflicted"] != true) {
                     let p = f["path"].as_str().unwrap_or_default().to_string();
-                    ctx.confirm(&format!("discard:{p}"), "Discard", format!("Discard the changes of {p}? This can't be undone."), true);
+                    ctx.confirm(format!("discard:{p}"), "Discard", format!("Discard the changes of {p}? This can't be undone."), true);
                 }
             }
             (Panel::Files, "c") => {
@@ -637,25 +637,25 @@ impl Screen for GitTab {
             (Panel::Branches, "M") => {
                 if let (Some(b), Some(cur)) = (self.sel_branch().filter(|b| b["current"] != true), &branch) {
                     let name = b["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("merge:{name}"), "Merge", format!("Merge {name} into {cur}?"), false);
+                    ctx.confirm(format!("merge:{name}"), "Merge", format!("Merge {name} into {cur}?"), false);
                 }
             }
             (Panel::Branches, "r") => {
                 if let (Some(b), Some(cur)) = (self.sel_branch().filter(|b| b["current"] != true), &branch) {
                     let name = b["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("rebase:{name}"), "Rebase", format!("Rebase {cur} onto {name}?"), false);
+                    ctx.confirm(format!("rebase:{name}"), "Rebase", format!("Rebase {cur} onto {name}?"), false);
                 }
             }
             (Panel::Branches, "d") => {
                 if let Some(b) = self.sel_branch().filter(|b| b["current"] != true && b["remote"] != true) {
                     let name = b["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("delete-branch:{name}"), "Delete branch", format!("Delete the branch {name}?"), true);
+                    ctx.confirm(format!("delete-branch:{name}"), "Delete branch", format!("Delete the branch {name}?"), true);
                 }
             }
             (Panel::Commits, "b") => {
                 if let Some(c) = self.sel_commit() {
                     ctx.prompt(
-                        &format!("branch-at:{}", c["hash"].as_str().unwrap_or_default()),
+                        format!("branch-at:{}", c["hash"].as_str().unwrap_or_default()),
                         format!("New branch at {}", c["short"].as_str().unwrap_or_default()),
                         "",
                     );
@@ -671,7 +671,7 @@ impl Screen for GitTab {
                 if let Some(c) = self.sel_commit() {
                     let short = c["short"].as_str().unwrap_or_default();
                     ctx.confirm(
-                        &format!("revert:{}", c["hash"].as_str().unwrap_or_default()),
+                        format!("revert:{}", c["hash"].as_str().unwrap_or_default()),
                         "Revert",
                         format!("Make a commit that reverts {short}?"),
                         false,
@@ -683,7 +683,7 @@ impl Screen for GitTab {
                     let short = c["short"].as_str().unwrap_or_default();
                     let target = branch.clone().unwrap_or_else(|| "HEAD".into());
                     ctx.pick(
-                        &format!("reset:{}", c["hash"].as_str().unwrap_or_default()),
+                        format!("reset:{}", c["hash"].as_str().unwrap_or_default()),
                         format!("Reset {target} to {short}"),
                         vec![
                             ("soft".into(), "soft — keep the changes staged".into()),
@@ -712,7 +712,7 @@ impl Screen for GitTab {
             (Panel::Stash, "d") => {
                 if let Some(s) = self.sel_stash() {
                     let r = s["ref"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("drop:{r}"), "Drop stash", format!("Drop {r}? This can't be undone."), true);
+                    ctx.confirm(format!("drop:{r}"), "Drop stash", format!("Drop {r}? This can't be undone."), true);
                 }
             }
             _ => {}
@@ -818,7 +818,7 @@ impl Screen for GitTab {
                 if op == "delete-branch" && !r.ok && r.output.to_lowercase().contains("not fully merged") && body["force"] != true {
                     let name = body["branch"].as_str().unwrap_or_default();
                     ctx.confirm(
-                        &format!("force-delete:{name}"),
+                        format!("force-delete:{name}"),
                         "Not merged",
                         format!("{name} is not fully merged. Delete it anyway?"),
                         true,
@@ -932,7 +932,7 @@ impl GitTab {
                 if let Some(mode) = text {
                     if mode == "hard" {
                         ctx.confirm(
-                            &format!("reset-hard:{arg}"),
+                            format!("reset-hard:{arg}"),
                             "reset --hard",
                             "Reset --hard throws away every uncommitted change. Continue?",
                             true,

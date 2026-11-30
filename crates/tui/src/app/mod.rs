@@ -11,7 +11,7 @@ use ratatui::layout::{Position, Rect};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::core::{Action, AppEvent, Ctx, Handled, Hit, Modal, Request, Route, Screen, ScreenId, Shared, next_screen_id};
+use crate::core::{Action, AppEvent, Ctx, Handled, Hit, Modal, Reply, Request, Route, Screen, ScreenId, Shared, next_screen_id};
 use crate::keymap::{self, Cmd, Lookup};
 use crate::login::{LoginEvent, LoginForm};
 use crate::screens;
@@ -97,6 +97,17 @@ pub enum Next {
 
 const CACHE: usize = 12;
 const APP: ScreenId = 0;
+
+/// The app's own jobs (screen `APP`): the sign-in and the hub-wide data of `Shared`.
+enum AppTask {
+    Login(anyhow::Result<hubness_core::LoginResponse>),
+    LoggedOut,
+    Agents(anyhow::Result<hubness_core::AgentsResponse>),
+    Settings(anyhow::Result<Value>),
+    Sessions(anyhow::Result<Vec<Value>>),
+    Projects(anyhow::Result<Vec<Value>>),
+    Groups(anyhow::Result<Vec<Value>>),
+}
 
 impl App {
     pub fn new(
@@ -196,7 +207,7 @@ impl App {
         items.push(("add".into(), "Add a hub…".into()));
         self.modal = Some((
             APP,
-            Modal::Pick { title: "Switch hub".into(), items, filter: String::new(), selected: 0, key: "hubs".into() },
+            Modal::Pick { title: "Switch hub".into(), items, filter: String::new(), selected: 0, key: Reply::from("hubs") },
             TextInput::default(),
         ));
     }
@@ -222,20 +233,19 @@ impl App {
             LoginEvent::Quit => self.quit = true,
             LoginEvent::OtherHub => self.switch_hub(None),
             LoginEvent::Submit { username, password } => {
-                let c = self.ctx.client.clone();
                 self.ctx.screen = APP;
-                self.ctx.task("login", async move { Ok(serde_json::to_value(c.login(&username, &password).await?)?) });
+                self.ctx.call(move |c| async move { c.login(&username, &password).await }, AppTask::Login);
             }
             LoginEvent::None => {}
         }
     }
 
-    fn on_login_result(&mut self, result: anyhow::Result<Value>) {
+    fn on_login_result(&mut self, result: anyhow::Result<hubness_core::LoginResponse>) {
         let Some(form) = &mut self.login else { return };
         match result {
             Ok(v) => {
-                let user = v["user"]["username"].as_str().map(String::from).unwrap_or_else(|| form.username());
-                crate::hubs::remember(self.ctx.client.base(), v["token"].as_str(), Some(&user));
+                let user = Some(v.user.username).filter(|u| !u.is_empty()).unwrap_or_else(|| form.username());
+                crate::hubs::remember(self.ctx.client.base(), Some(&v.token), Some(&user));
                 self.user = Some(user);
                 self.login = None;
                 self.ctx.status = None;
@@ -253,23 +263,29 @@ impl App {
     /// Hub-wide data shared by the screens.
     fn refresh_shared(&mut self) {
         self.ctx.screen = APP;
-        self.ctx.get("shared:agents", "/agents");
-        self.ctx.get("shared:settings", "/settings");
-        self.ctx.get("shared:sessions", "/sessions?all=1");
-        self.ctx.get("shared:projects", "/projects");
-        self.ctx.get("shared:groups", "/groups");
+        self.ctx.call(|c| async move { c.agents().await }, AppTask::Agents);
+        self.ctx.fetch("/settings", AppTask::Settings);
+        self.ctx.fetch("/sessions?all=1", AppTask::Sessions);
+        self.ctx.fetch("/projects", AppTask::Projects);
+        self.ctx.fetch("/groups", AppTask::Groups);
     }
 
-    fn on_shared(&mut self, key: &str, result: anyhow::Result<Value>) {
-        let Ok(v) = result else { return };
-        let list = |v: Value| v.as_array().cloned().unwrap_or_default();
-        match key {
-            "shared:agents" => self.ctx.shared.agents = serde_json::from_value(v).ok(),
-            "shared:settings" => self.ctx.shared.settings = v,
-            "shared:sessions" => self.ctx.shared.sessions = list(v),
-            "shared:projects" => self.ctx.shared.projects = list(v),
-            "shared:groups" => self.ctx.shared.groups = list(v),
-            _ => {}
+    /// The app's own jobs; a failed load keeps what the app had.
+    fn on_app_task(&mut self, task: AppTask) {
+        let shared = &mut self.ctx.shared;
+        match task {
+            AppTask::Login(result) => self.on_login_result(result),
+            AppTask::LoggedOut => self.sign_out(Some("Signed out".into())),
+            AppTask::Agents(Ok(v)) => shared.agents = Some(v),
+            AppTask::Settings(Ok(v)) => shared.settings = v,
+            AppTask::Sessions(Ok(v)) => shared.sessions = v,
+            AppTask::Projects(Ok(v)) => shared.projects = v,
+            AppTask::Groups(Ok(v)) => shared.groups = v,
+            AppTask::Agents(Err(_))
+            | AppTask::Settings(Err(_))
+            | AppTask::Sessions(Err(_))
+            | AppTask::Projects(Err(_))
+            | AppTask::Groups(Err(_)) => {}
         }
     }
 
@@ -422,7 +438,11 @@ impl App {
                         form.paste(&text);
                     }
                 }
-                AppEvent::Task { screen: APP, key, result } if key == "login" => self.on_login_result(result),
+                AppEvent::Msg { screen: APP, msg } => {
+                    if let Ok(AppTask::Login(result)) = msg.take() {
+                        self.on_login_result(result);
+                    }
+                }
                 // answers to requests made before the session ended
                 _ => {}
             }
@@ -440,17 +460,21 @@ impl App {
 
     fn handle_app(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::Task { screen: APP, key, result } if key == "logout" => {
-                let _ = result;
-                self.sign_out(Some("Signed out".into()));
-            }
             AppEvent::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => self.on_key(k),
             AppEvent::Input(Event::Paste(text)) => self.on_paste(&text),
             AppEvent::Input(Event::Mouse(m)) => self.on_mouse(m),
             AppEvent::Input(_) => {}
-            AppEvent::Task { screen: APP, key, result } => self.on_shared(&key, result),
+            AppEvent::Task { screen: APP, .. } => {}
             AppEvent::Task { screen, key, result } => {
                 self.with_screen_id(screen, |s, ctx| s.on_task(&key, result, ctx));
+            }
+            AppEvent::Msg { screen: APP, msg } => {
+                if let Ok(task) = msg.take() {
+                    self.on_app_task(task);
+                }
+            }
+            AppEvent::Msg { screen, msg } => {
+                self.with_screen_id(screen, |s, ctx| s.on_msg(msg, ctx));
             }
             AppEvent::Stream { screen: APP, msg, .. } => self.on_global(&msg),
             AppEvent::Stream { screen, key, msg } => {
@@ -848,9 +872,9 @@ impl App {
             self.ctx.info("This hub has no accounts: there is nothing to log out of");
             return;
         }
-        let c = self.ctx.client.clone();
         self.ctx.screen = APP;
-        self.ctx.task("logout", async move { c.logout().await.map(|_| Value::Null) });
+        // signed out here whatever the hub answers
+        self.ctx.call(|c| async move { c.logout().await }, |_| AppTask::LoggedOut);
     }
 
     /// Run a screen action by its key.
@@ -883,7 +907,7 @@ impl App {
         }
         self.modal = Some((
             APP,
-            Modal::Pick { title: "Go to".into(), items, filter: String::new(), selected: 0, key: "jump".into() },
+            Modal::Pick { title: "Go to".into(), items, filter: String::new(), selected: 0, key: Reply::from("jump") },
             TextInput::default(),
         ));
     }
@@ -923,7 +947,7 @@ impl App {
         }
         self.modal = Some((
             APP,
-            Modal::Pick { title: ":".into(), items, filter: String::new(), selected: 0, key: "palette".into() },
+            Modal::Pick { title: ":".into(), items, filter: String::new(), selected: 0, key: Reply::from("palette") },
             TextInput::default(),
         ));
     }
@@ -965,17 +989,17 @@ impl App {
 
     fn modal_key(&mut self, k: KeyEvent) {
         let Some((owner, modal, mut input)) = self.modal.take() else { return };
-        let mut answer: Option<(String, Value)> = None;
+        let mut answer: Option<(Reply, Value)> = None;
         let mut keep = None;
         // a live filter's text so far, sent to its screen while the prompt stays open
-        let mut live: Option<(String, String)> = None;
+        let mut live: Option<(Reply, String)> = None;
         match modal {
             Modal::Input { title, value, key, secret, multiline } => match input.on_key(k) {
                 InputEvent::Submit => answer = Some((key, Value::String(input.value()))),
                 // a live filter goes back to what it was
-                InputEvent::Cancel if is_live_filter(&key) => answer = Some((key, Value::String(value))),
+                InputEvent::Cancel if key.is_live() => answer = Some((key, Value::String(value))),
                 InputEvent::Cancel => answer = Some((key, Value::Null)),
-                InputEvent::Changed if is_live_filter(&key) => {
+                InputEvent::Changed if key.is_live() => {
                     live = Some((key.clone(), input.value()));
                     keep = Some(Modal::Input { title, value, key, secret, multiline });
                 }
@@ -1039,7 +1063,7 @@ impl App {
             self.modal = Some((owner, m, input));
         }
         if let Some((key, text)) = live {
-            self.with_screen_id(owner, |s, ctx| s.on_task(&key, Ok(Value::String(text)), ctx));
+            self.answer(owner, &key, Value::String(text));
         }
         if let Some((key, value)) = answer {
             if owner == APP {
@@ -1061,9 +1085,17 @@ impl App {
                     self.switch_hub(url);
                 }
             } else {
-                self.with_screen_id(owner, |s, ctx| s.on_task(&key, Ok(value), ctx));
+                self.answer(owner, &key, value);
             }
         }
+    }
+
+    /// A modal's answer to the screen that opened it: a typed message or a keyed task result.
+    fn answer(&mut self, owner: ScreenId, key: &Reply, value: Value) {
+        match key.msg(value.clone()) {
+            Some(msg) => self.with_screen_id(owner, |s, ctx| s.on_msg(msg, ctx)),
+            None => self.with_screen_id(owner, |s, ctx| s.on_task(key.key().unwrap_or_default(), Ok(value), ctx)),
+        };
     }
 
     /// Where a session lives: its project, group, or the chats.
@@ -1085,9 +1117,9 @@ fn filtered<'a>(items: &'a [(String, String)], filter: &str) -> Vec<(&'a (String
 /// A prompt that filters a list: the screen gets the text on every key (`/` filters as
 /// you type), and Esc restores the filter it had. Keys are `filter` or `<what>-filter`,
 /// behind the prefixes of tabs (`tab2:filter`).
+#[cfg(test)]
 fn is_live_filter(key: &str) -> bool {
-    let own = key.rsplit(':').next().unwrap_or(key);
-    own == "filter" || own.ends_with("-filter")
+    Reply::from(key).is_live()
 }
 
 pub fn session_label(s: &Value, shared: &Shared) -> String {

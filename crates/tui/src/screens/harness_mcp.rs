@@ -6,7 +6,6 @@
 //! Project servers and the hub's built-in server are read-only.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use hubness_client::Method;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -18,13 +17,11 @@ use hubness_core::{
     McpAgentInfo, McpAgentScope, McpCatalogEntry, McpCatalogResponse, McpCatalogVar, McpInstallKind, McpInstallOption, McpResponse,
     McpServerInfo, McpServerInput, McpTransport,
 };
-use serde_json::Value;
 
 use super::harness_ext::tilde;
 use super::kit::{MultiPick, Nav, click_items, click_select, clicked_row, s};
-use super::session::enc;
 use crate::core::Modal;
-use crate::core::{Action, Ctx, Handled, Hit, Screen, decode};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Reply, Screen};
 use crate::ui::theme::icon;
 use crate::ui::{Theme, block};
 
@@ -67,9 +64,9 @@ fn input(
     url: String,
     pairs: BTreeMap<String, String>,
     agents: Vec<String>,
-) -> Value {
+) -> McpServerInput {
     let stdio = transport == McpTransport::Stdio;
-    let input = McpServerInput {
+    McpServerInput {
         name,
         transport,
         command: command.filter(|_| stdio),
@@ -78,8 +75,67 @@ fn input(
         url: (!stdio).then_some(url),
         headers: (!stdio).then_some(pairs),
         agents,
-    };
-    serde_json::to_value(input).unwrap_or_default()
+    }
+}
+
+/// What comes back to the tab, by job: the server list and its changes, the catalog install
+/// and the add-by-hand prompts.
+enum Task {
+    Loaded(anyhow::Result<McpResponse>),
+    /// Connect, disconnect, add or delete: the matrix after the change.
+    Changed(anyhow::Result<McpResponse>),
+    /// The picked project (`<id>\u{1f}<name>`, `""` for none).
+    Project(Option<String>),
+    ConfirmDelete(String, bool),
+    Catalog(CatalogTask),
+    /// An answer of the catalog install's prompts.
+    Install(InstallStep, Option<String>),
+    /// An answer of the add-by-hand prompts.
+    Add(AddStep, Option<String>),
+}
+
+enum CatalogTask {
+    Query(Option<String>),
+    /// A page of results: the first one (`more == false`) or the next.
+    Found {
+        more: bool,
+        result: anyhow::Result<McpCatalogResponse>,
+    },
+    /// The picked entry (its index or `more`).
+    Entry(Option<String>),
+    /// The picked install option (`<entry>:<option>`).
+    Option(Option<String>),
+}
+
+#[derive(Clone, Copy)]
+enum InstallStep {
+    Name,
+    Args,
+    Url,
+    Var,
+    Agents,
+}
+
+#[derive(Clone, Copy)]
+enum AddStep {
+    Name,
+    Transport,
+    Command,
+    Url,
+    Pairs,
+    Agents,
+}
+
+fn install(step: InstallStep) -> Reply {
+    Reply::text(move |a| Task::Install(step, a))
+}
+
+fn add(step: AddStep) -> Reply {
+    Reply::text(move |a| Task::Add(step, a))
+}
+
+fn catalog(wrap: fn(Option<String>) -> CatalogTask) -> Reply {
+    Reply::text(move |a| Task::Catalog(wrap(a)))
 }
 
 /// What the tab is, in plain words (the line under the tab bar).
@@ -111,12 +167,13 @@ impl McpTab {
         Self::default()
     }
 
-    fn query(&self) -> String {
-        self.project.as_ref().map(|(id, _)| format!("?project={}", enc(id))).unwrap_or_default()
+    fn project_id(&self) -> Option<String> {
+        self.project.as_ref().map(|(id, _)| id.clone())
     }
 
     fn load(&self, ctx: &Ctx) {
-        ctx.get("mcp", format!("/harness/mcp{}", self.query()));
+        let project = self.project_id();
+        ctx.call(move |c| async move { c.mcp(project.as_deref()).await }, Task::Loaded);
     }
 
     fn servers(&self) -> &[McpServerInfo] {
@@ -142,6 +199,7 @@ impl McpTab {
     fn toggle(&mut self, ctx: &mut Ctx) {
         let (Some(server), Some(agent)) = (self.selected(), self.agents().get(self.col).cloned()) else { return };
         let (name, kind, label) = (server.name.as_str(), agent.kind.as_str(), agent.label.as_str());
+        let (n, k, project) = (name.to_string(), kind.to_string(), self.project_id());
         match server.agents.get(kind).copied().flatten() {
             Some(McpAgentScope::Builtin) => ctx.info("the hub attaches its built-in server to every hub session by itself"),
             Some(McpAgentScope::Project) => {
@@ -150,19 +208,14 @@ impl McpTab {
             }
             Some(McpAgentScope::User) => {
                 ctx.info(format!("disconnecting {name} from {label}…"));
-                ctx.send(
-                    "changed",
-                    Method::DELETE,
-                    format!("/harness/mcp/{}/agents/{}{}", enc(name), enc(kind), self.query()),
-                    Value::Null,
-                );
+                ctx.call(move |c| async move { c.mcp_disconnect(&n, &k, project.as_deref()).await }, Task::Changed);
             }
             None => {
                 if let Some(e) = &agent.error {
                     return ctx.error(e.clone());
                 }
                 ctx.info(format!("connecting {name} to {label}…"));
-                ctx.send("changed", Method::PUT, format!("/harness/mcp/{}/agents/{}{}", enc(name), enc(kind), self.query()), Value::Null);
+                ctx.call(move |c| async move { c.mcp_connect(&n, &k, project.as_deref()).await }, Task::Changed);
             }
         }
     }
@@ -172,22 +225,28 @@ impl McpTab {
         ctx.info(format!("adding {}…", d.name));
         let transport = d.transport.unwrap_or(McpTransport::Stdio);
         let body = input(d.name, transport, Some(d.command), d.args, d.url, d.pairs, kinds);
-        ctx.send("changed", Method::POST, format!("/harness/mcp{}", self.query()), body);
+        self.add_server(body, ctx);
+    }
+
+    fn add_server(&self, body: McpServerInput, ctx: &mut Ctx) {
+        let project = self.project_id();
+        ctx.call(move |c| async move { c.mcp_add(&body, project.as_deref()).await }, Task::Changed);
     }
 
     // ---------- the catalog ----------
 
     fn search(&mut self, cursor: Option<&str>, ctx: &mut Ctx) {
-        let mut path = format!("/harness/mcp/catalog?q={}", enc(&self.query));
-        if let Some(c) = cursor {
-            path.push_str(&format!("&cursor={}", enc(c)));
-        }
+        let (q, cursor) = (self.query.clone(), cursor.map(String::from));
+        let more = cursor.is_some();
         ctx.info(if self.query.is_empty() {
             "loading popular servers…".to_string()
         } else {
             format!("searching the MCP Registry for “{}”…", self.query)
         });
-        ctx.get(if cursor.is_some() { "catalog-more" } else { "catalog" }, path);
+        ctx.call(
+            move |c| async move { c.mcp_catalog(&q, cursor.as_deref()).await },
+            move |result| Task::Catalog(CatalogTask::Found { more, result }),
+        );
     }
 
     fn pick_entry(&self, ctx: &mut Ctx) {
@@ -209,7 +268,7 @@ impl McpTab {
         } else {
             format!("MCP Registry: {}", self.query)
         };
-        ctx.pick("cat-entry", title, items);
+        ctx.pick(catalog(CatalogTask::Entry), title, items);
     }
 
     fn option_label(o: &McpInstallOption) -> String {
@@ -235,7 +294,7 @@ impl McpTab {
             option: Some(option),
             ..Default::default()
         };
-        ctx.prompt("cat-name", "MCP server name (letters, digits, - and _)", entry.suggested_name.clone());
+        ctx.prompt(install(InstallStep::Name), "MCP server name (letters, digits, - and _)", entry.suggested_name.clone());
     }
 
     /// The next question of the install: placeholders in the command or URL, then each variable,
@@ -249,13 +308,13 @@ impl McpTab {
             if stdio && inst.args.iter().any(|a| placeholder(a)) {
                 let cmd = inst.option.as_ref().and_then(|o| o.command.clone()).unwrap_or_default();
                 return ctx.prompt(
-                    "cat-args",
+                    install(InstallStep::Args),
                     format!("Arguments for {cmd}: replace the <…> parts (split on spaces)"),
                     inst.args.join(" "),
                 );
             }
             if !stdio && placeholder(&inst.url) {
-                return ctx.prompt("cat-url", "URL: replace the {…} parts", inst.url.clone());
+                return ctx.prompt(install(InstallStep::Url), "URL: replace the {…} parts", inst.url.clone());
             }
         }
         let i = self.install.next - 1;
@@ -275,7 +334,7 @@ impl McpTab {
             let title =
                 format!("{what} {} ({}){}", v.name, notes.join(", "), if desc.is_empty() { String::new() } else { format!(": {desc}") });
             let value = v.value.clone().unwrap_or_default();
-            return ctx.modal(Modal::Input { title, value, key: "cat-var".into(), secret: v.secret, multiline: false });
+            return ctx.modal(Modal::Input { title, value, key: install(InstallStep::Var), secret: v.secret, multiline: false });
         }
         let transport = self.install.transport();
         let mut chosen = vec![];
@@ -294,7 +353,7 @@ impl McpTab {
                 }
             })
             .collect();
-        self.pick_agents = MultiPick::new("cat-agents", format!("Install {} for", self.install.name), items, chosen);
+        self.pick_agents = MultiPick::new(install(InstallStep::Agents), format!("Install {} for", self.install.name), items, chosen);
         self.pick_agents.open(ctx, 0);
     }
 
@@ -307,7 +366,156 @@ impl McpTab {
         let Some(o) = inst.option else { return };
         ctx.info(format!("installing {}…", inst.name));
         let body = input(inst.name, o.transport, o.command, inst.args, inst.url, inst.values, kinds);
-        ctx.send("changed", Method::POST, format!("/harness/mcp{}", self.query()), body);
+        self.add_server(body, ctx);
+    }
+
+    // ---------- answers, by job ----------
+
+    /// The catalog: the search, its pages, the picked entry and install option.
+    fn on_catalog(&mut self, task: CatalogTask, ctx: &mut Ctx) {
+        match task {
+            CatalogTask::Query(q) => {
+                let Some(q) = q else { return };
+                self.query = q.trim().to_string();
+                self.search(None, ctx);
+            }
+            CatalogTask::Found { more, result } => {
+                let Some(v) = ctx.ok(result) else { return };
+                if more {
+                    self.catalog.extend(v.entries);
+                } else {
+                    self.catalog = v.entries;
+                }
+                self.cursor = v.next_cursor;
+                if self.catalog.is_empty() {
+                    return ctx.info(format!("nothing found for “{}”", self.query));
+                }
+                ctx.info(format!("{} servers", self.catalog.len()));
+                self.pick_entry(ctx);
+            }
+            CatalogTask::Entry(id) => {
+                let Some(id) = id else { return };
+                if id == "more" {
+                    let c = self.cursor.clone();
+                    return self.search(c.as_deref(), ctx);
+                }
+                let Some(entry) = id.parse::<usize>().ok().and_then(|i| self.catalog.get(i).cloned()) else { return };
+                match entry.options.len() {
+                    0 => ctx.error(format!(
+                        "{} has no install option the hub knows — see {}",
+                        entry.title,
+                        entry.repository.as_deref().or(entry.website.as_deref()).unwrap_or("its page")
+                    )),
+                    1 => self.choose_option(&entry, entry.options[0].clone(), ctx),
+                    _ => {
+                        let items = entry.options.iter().enumerate().map(|(i, o)| (format!("{id}:{i}"), Self::option_label(o))).collect();
+                        ctx.pick(catalog(CatalogTask::Option), format!("{}: how to run it", entry.title), items);
+                    }
+                }
+            }
+            CatalogTask::Option(id) => {
+                let Some(id) = id else { return };
+                let Some((e, o)) = id.split_once(':').and_then(|(e, o)| Some((e.parse::<usize>().ok()?, o.parse::<usize>().ok()?))) else {
+                    return;
+                };
+                let Some(entry) = self.catalog.get(e).cloned() else { return };
+                if let Some(option) = entry.options.get(o).cloned() {
+                    self.choose_option(&entry, option, ctx);
+                }
+            }
+        }
+    }
+
+    /// The catalog install's questions: the name, placeholders, variables, the agents.
+    fn on_install(&mut self, step: InstallStep, answer: String, ctx: &mut Ctx) {
+        match step {
+            InstallStep::Name => {
+                let name = answer.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                self.install.name = name;
+                self.install.next = 0;
+            }
+            InstallStep::Args => self.install.args = answer.split_whitespace().map(String::from).collect(),
+            InstallStep::Url => self.install.url = answer.trim().to_string(),
+            InstallStep::Var => {
+                let i = self.install.next.saturating_sub(1);
+                let Some(v) = self.install.vars.get(i).cloned() else { return };
+                let value = answer.trim().to_string();
+                if value.is_empty() && v.required {
+                    ctx.error(format!("{} is required", v.name));
+                } else {
+                    if !value.is_empty() {
+                        self.install.values.insert(v.name, value);
+                    }
+                    self.install.next += 1;
+                }
+            }
+            InstallStep::Agents => {
+                if self.pick_agents.answer(Some(answer), ctx) == Some(true) {
+                    self.install_submit(ctx);
+                }
+                return;
+            }
+        }
+        self.ask_next(ctx);
+    }
+
+    /// Adding a server by hand: name, transport, command or URL, env or headers, agents.
+    fn on_add(&mut self, step: AddStep, answer: String, ctx: &mut Ctx) {
+        match step {
+            AddStep::Name => {
+                let name = answer.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                self.draft.name = name;
+                let items = vec![
+                    ("stdio".to_string(), "stdio — a local command".to_string()),
+                    ("http".to_string(), "HTTP — a remote server (streamable HTTP)".to_string()),
+                    ("sse".to_string(), "SSE — a remote server (server-sent events)".to_string()),
+                ];
+                ctx.pick(add(AddStep::Transport), format!("{} — transport", self.draft.name), items);
+            }
+            AddStep::Transport => {
+                let transport = McpTransport::ALL.into_iter().find(|t| t.as_str() == answer).unwrap_or(McpTransport::Stdio);
+                self.draft.transport = Some(transport);
+                if transport == McpTransport::Stdio {
+                    ctx.prompt(add(AddStep::Command), "Command and arguments (split on spaces)", "");
+                } else {
+                    ctx.prompt(add(AddStep::Url), "URL (https://…)", "");
+                }
+            }
+            AddStep::Command => {
+                let mut words = answer.split_whitespace().map(String::from);
+                self.draft.command = words.next().unwrap_or_default();
+                self.draft.args = words.collect();
+                ctx.prompt(add(AddStep::Pairs), "Environment: KEY=value; KEY2=value (optional)", "");
+            }
+            AddStep::Url => {
+                self.draft.url = answer.trim().to_string();
+                ctx.prompt(add(AddStep::Pairs), "Headers: Name: value; Name2: value (optional)", "");
+            }
+            AddStep::Pairs => {
+                let transport = self.draft.transport.unwrap_or(McpTransport::Stdio);
+                match Self::pairs(&answer, if transport == McpTransport::Stdio { '=' } else { ':' }) {
+                    Ok(p) => self.draft.pairs = p,
+                    Err(e) => return ctx.error(e),
+                }
+                let usable: Vec<String> = self
+                    .agents()
+                    .iter()
+                    .filter(|a| a.supported && a.error.is_none() && a.transports.contains(&transport))
+                    .map(|a| a.kind.clone())
+                    .collect();
+                ctx.prompt(add(AddStep::Agents), "Add to agents (comma-separated)", usable.join(", "));
+            }
+            AddStep::Agents => {
+                let kinds: Vec<String> = answer.split([',', ' ']).map(str::trim).filter(|k| !k.is_empty()).map(String::from).collect();
+                self.submit(kinds, ctx);
+            }
+        }
     }
 
     /// `KEY=value` / `Name: value` pairs separated by `;`.
@@ -400,17 +608,17 @@ impl Screen for McpTab {
         match key {
             "a" => {
                 self.draft = Draft::default();
-                ctx.prompt("add-name", "MCP server name (letters, digits, - and _)", "");
+                ctx.prompt(add(AddStep::Name), "MCP server name (letters, digits, - and _)", "");
             }
-            "c" => ctx.prompt("cat-query", "Search the MCP Registry (empty: popular servers)", self.query.clone()),
+            "c" => ctx.prompt(catalog(CatalogTask::Query), "Search the MCP Registry (empty: popular servers)", self.query.clone()),
             "r" => self.load(ctx),
             "x" => {
                 if let Some(srv) = self.selected().filter(|s| !s.built_in) {
-                    let name = srv.name;
+                    let name = srv.name.clone();
                     ctx.confirm(
-                        &format!("delete:{name}"),
+                        Reply::yes(move |yes| Task::ConfirmDelete(name.clone(), yes)),
                         "Remove MCP server",
-                        format!("Remove {name} from every agent's user config?"),
+                        format!("Remove {} from every agent's user config?", srv.name),
                         true,
                     );
                 }
@@ -424,7 +632,7 @@ impl Screen for McpTab {
                         .filter(|p| p["kind"] == "normal")
                         .map(|p| (format!("{}\u{1f}{}", s(&p["id"], ""), s(&p["name"], "")), s(&p["name"], "").to_string())),
                 );
-                ctx.pick("project", "Show a project's MCP servers too", items);
+                ctx.pick(Reply::text(Task::Project), "Show a project's MCP servers too", items);
             }
             "[" => self.move_col(-1),
             "]" => self.move_col(1),
@@ -465,179 +673,36 @@ impl Screen for McpTab {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        match key {
-            "mcp" => match decode::<McpResponse>(result) {
-                Ok(v) => {
-                    self.data = Some(v);
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            "changed" => {
-                if let Some(v) = ctx.parse::<McpResponse>(result) {
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        let Ok(task) = msg.take::<Task>() else { return };
+        match task {
+            Task::Loaded(Ok(v)) => {
+                self.data = Some(v);
+                self.error = None;
+            }
+            Task::Loaded(Err(e)) => self.error = Some(e.to_string()),
+            Task::Changed(result) => {
+                if let Some(v) = ctx.ok(result) {
                     self.data = Some(v);
                     ctx.info("saved to the agents' config files");
                 }
             }
-            "project" => {
-                if let Ok(Value::String(id)) = result {
-                    self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
-                    self.load(ctx);
+            Task::Project(Some(id)) => {
+                self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
+                self.load(ctx);
+            }
+            Task::Project(None) => {}
+            Task::ConfirmDelete(name, yes) => {
+                if yes {
+                    let project = self.project_id();
+                    ctx.call(move |c| async move { c.mcp_delete(&name, project.as_deref()).await }, Task::Changed);
                 }
             }
-            k if k.starts_with("delete:") => {
-                if matches!(result, Ok(Value::Bool(true))) {
-                    let name = &k["delete:".len()..];
-                    ctx.send("changed", Method::DELETE, format!("/harness/mcp/{}{}", enc(name), self.query()), Value::Null);
-                }
-            }
-            "cat-query" => {
-                let Ok(Value::String(q)) = result else { return };
-                self.query = q.trim().to_string();
-                self.search(None, ctx);
-            }
-            "catalog" | "catalog-more" => {
-                let Some(v) = ctx.parse::<McpCatalogResponse>(result) else { return };
-                if key == "catalog" {
-                    self.catalog = v.entries;
-                } else {
-                    self.catalog.extend(v.entries);
-                }
-                self.cursor = v.next_cursor;
-                if self.catalog.is_empty() {
-                    return ctx.info(format!("nothing found for “{}”", self.query));
-                }
-                ctx.info(format!("{} servers", self.catalog.len()));
-                self.pick_entry(ctx);
-            }
-            "cat-entry" => {
-                let Ok(Value::String(id)) = result else { return };
-                if id == "more" {
-                    let c = self.cursor.clone();
-                    return self.search(c.as_deref(), ctx);
-                }
-                let Some(entry) = id.parse::<usize>().ok().and_then(|i| self.catalog.get(i).cloned()) else { return };
-                match entry.options.len() {
-                    0 => ctx.error(format!(
-                        "{} has no install option the hub knows — see {}",
-                        entry.title,
-                        entry.repository.as_deref().or(entry.website.as_deref()).unwrap_or("its page")
-                    )),
-                    1 => self.choose_option(&entry, entry.options[0].clone(), ctx),
-                    _ => {
-                        let items = entry.options.iter().enumerate().map(|(i, o)| (format!("{id}:{i}"), Self::option_label(o))).collect();
-                        ctx.pick("cat-option", format!("{}: how to run it", entry.title), items);
-                    }
-                }
-            }
-            "cat-option" => {
-                let Ok(Value::String(id)) = result else { return };
-                let Some((e, o)) = id.split_once(':').and_then(|(e, o)| Some((e.parse::<usize>().ok()?, o.parse::<usize>().ok()?))) else {
-                    return;
-                };
-                let Some(entry) = self.catalog.get(e).cloned() else { return };
-                if let Some(option) = entry.options.get(o).cloned() {
-                    self.choose_option(&entry, option, ctx);
-                }
-            }
-            "cat-name" => {
-                let Ok(Value::String(name)) = result else { return };
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    return;
-                }
-                self.install.name = name;
-                self.install.next = 0;
-                self.ask_next(ctx);
-            }
-            "cat-args" => {
-                let Ok(Value::String(text)) = result else { return };
-                self.install.args = text.split_whitespace().map(String::from).collect();
-                self.ask_next(ctx);
-            }
-            "cat-url" => {
-                let Ok(Value::String(url)) = result else { return };
-                self.install.url = url.trim().to_string();
-                self.ask_next(ctx);
-            }
-            "cat-var" => {
-                let Ok(Value::String(value)) = result else { return };
-                let i = self.install.next.saturating_sub(1);
-                let Some(v) = self.install.vars.get(i).cloned() else { return };
-                let value = value.trim().to_string();
-                if value.is_empty() && v.required {
-                    ctx.error(format!("{} is required", v.name));
-                } else {
-                    if !value.is_empty() {
-                        self.install.values.insert(v.name, value);
-                    }
-                    self.install.next += 1;
-                }
-                self.ask_next(ctx);
-            }
-            "cat-agents" => {
-                if self.pick_agents.answer(&result, ctx) == Some(true) {
-                    self.install_submit(ctx);
-                }
-            }
-            "add-name" => {
-                let Ok(Value::String(name)) = result else { return };
-                let name = name.trim().to_string();
-                if name.is_empty() {
-                    return;
-                }
-                self.draft.name = name;
-                let items = vec![
-                    ("stdio".to_string(), "stdio — a local command".to_string()),
-                    ("http".to_string(), "HTTP — a remote server (streamable HTTP)".to_string()),
-                    ("sse".to_string(), "SSE — a remote server (server-sent events)".to_string()),
-                ];
-                ctx.pick("add-transport", format!("{} — transport", self.draft.name), items);
-            }
-            "add-transport" => {
-                let Ok(Value::String(tr)) = result else { return };
-                let transport = McpTransport::ALL.into_iter().find(|t| t.as_str() == tr).unwrap_or(McpTransport::Stdio);
-                self.draft.transport = Some(transport);
-                if transport == McpTransport::Stdio {
-                    ctx.prompt("add-command", "Command and arguments (split on spaces)", "");
-                } else {
-                    ctx.prompt("add-url", "URL (https://…)", "");
-                }
-            }
-            "add-command" => {
-                let Ok(Value::String(cmd)) = result else { return };
-                let mut words = cmd.split_whitespace().map(String::from);
-                self.draft.command = words.next().unwrap_or_default();
-                self.draft.args = words.collect();
-                ctx.prompt("add-pairs", "Environment: KEY=value; KEY2=value (optional)", "");
-            }
-            "add-url" => {
-                let Ok(Value::String(url)) = result else { return };
-                self.draft.url = url.trim().to_string();
-                ctx.prompt("add-pairs", "Headers: Name: value; Name2: value (optional)", "");
-            }
-            "add-pairs" => {
-                let Ok(Value::String(text)) = result else { return };
-                let transport = self.draft.transport.unwrap_or(McpTransport::Stdio);
-                match Self::pairs(&text, if transport == McpTransport::Stdio { '=' } else { ':' }) {
-                    Ok(p) => self.draft.pairs = p,
-                    Err(e) => return ctx.error(e),
-                }
-                let usable: Vec<String> = self
-                    .agents()
-                    .iter()
-                    .filter(|a| a.supported && a.error.is_none() && a.transports.contains(&transport))
-                    .map(|a| a.kind.clone())
-                    .collect();
-                ctx.prompt("add-agents", "Add to agents (comma-separated)", usable.join(", "));
-            }
-            "add-agents" => {
-                let Ok(Value::String(text)) = result else { return };
-                let kinds: Vec<String> = text.split([',', ' ']).map(str::trim).filter(|k| !k.is_empty()).map(String::from).collect();
-                self.submit(kinds, ctx);
-            }
-            _ => {}
+            Task::Catalog(t) => self.on_catalog(t, ctx),
+            Task::Install(step, Some(answer)) => self.on_install(step, answer, ctx),
+            Task::Add(step, Some(answer)) => self.on_add(step, answer, ctx),
+            // a cancelled prompt of the install or the add
+            Task::Install(_, None) | Task::Add(_, None) => {}
         }
     }
 
@@ -731,6 +796,33 @@ impl Screen for McpTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{last_modal, test_ctx};
+    use serde_json::Value;
+
+    /// Answer the last modal the tab asked for, as the app would; the next modal's title.
+    fn answer(tab: &mut McpTab, ctx: &mut Ctx, value: Value) -> Option<String> {
+        let (_, reply) = last_modal(ctx).expect("a modal");
+        ctx.requests.clear();
+        tab.on_msg(reply.msg(value).expect("a typed reply"), ctx);
+        last_modal(ctx).map(|(title, _)| title)
+    }
+
+    #[test]
+    fn adding_by_hand_asks_step_by_step() {
+        let mut ctx = test_ctx();
+        let mut tab = McpTab::new();
+        tab.on_action("a", &mut ctx);
+        let text = |s: &str| Value::String(s.into());
+        assert_eq!(answer(&mut tab, &mut ctx, text("docs")).as_deref(), Some("docs — transport"));
+        assert_eq!(answer(&mut tab, &mut ctx, text("http")).as_deref(), Some("URL (https://…)"));
+        assert_eq!(answer(&mut tab, &mut ctx, text(" https://d ")).as_deref(), Some("Headers: Name: value; Name2: value (optional)"));
+        assert_eq!(answer(&mut tab, &mut ctx, text("X-Key: 1")).as_deref(), Some("Add to agents (comma-separated)"));
+        assert_eq!((tab.draft.url.as_str(), tab.draft.transport), ("https://d", Some(McpTransport::Http)));
+        assert_eq!(tab.draft.pairs.get("X-Key").map(String::as_str), Some("1"));
+        // a cancelled prompt asks nothing more and keeps the draft
+        assert_eq!(answer(&mut tab, &mut ctx, Value::Null), None);
+        assert_eq!(tab.draft.name, "docs");
+    }
 
     #[test]
     fn pairs_parse() {
@@ -744,13 +836,22 @@ mod tests {
     #[test]
     fn add_bodies() {
         let pairs = McpTab::pairs("K=v", '=').expect("pairs");
-        let stdio =
-            input("gh".into(), McpTransport::Stdio, Some("gh-mcp".into()), vec!["-x".into()], String::new(), pairs, vec!["codex".into()]);
+        let stdio = serde_json::to_value(input(
+            "gh".into(),
+            McpTransport::Stdio,
+            Some("gh-mcp".into()),
+            vec!["-x".into()],
+            String::new(),
+            pairs,
+            vec!["codex".into()],
+        ))
+        .expect("json");
         assert_eq!(
             stdio,
             serde_json::json!({ "name": "gh", "transport": "stdio", "command": "gh-mcp", "args": ["-x"], "env": { "K": "v" }, "agents": ["codex"] })
         );
         let http = input("d".into(), McpTransport::Http, Some(String::new()), vec![], "https://d".into(), BTreeMap::new(), vec![]);
+        let http = serde_json::to_value(http).expect("json");
         assert_eq!(http, serde_json::json!({ "name": "d", "transport": "http", "url": "https://d", "headers": {}, "agents": [] }));
     }
 }

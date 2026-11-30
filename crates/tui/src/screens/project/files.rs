@@ -17,7 +17,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use serde_json::{Value, json};
 
 use super::{Opener, enc};
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Reply, Screen};
 use crate::screens::kit::{click_list, clicked_row};
 use crate::ui::{Theme, block, code};
 
@@ -135,6 +135,49 @@ impl Open {
     }
 }
 
+/// What comes back to the tab, by job (paths are relative to the project).
+enum Task {
+    /// A folder's entries (`""` — the root).
+    Tree(String, anyhow::Result<Value>),
+    /// The open file read (again).
+    File(String, anyhow::Result<Value>),
+    /// The open file read while it has unsaved edits: only to tell whether it changed on disk.
+    Probe(String, anyhow::Result<Value>),
+    Diff {
+        path: String,
+        untracked: bool,
+        result: anyhow::Result<Value>,
+    },
+    Saved(anyhow::Result<Value>),
+    /// What to do about a save conflict (`reload`, `overwrite`, `keep`).
+    Conflict(Option<String>),
+    EditorCommand(Option<String>),
+    Discard(bool),
+    /// Every file of the project, for the finder.
+    Files(anyhow::Result<Value>),
+    Find(Option<String>),
+    /// The name of a new file or folder.
+    Create {
+        dir: bool,
+        name: Option<String>,
+    },
+    Created {
+        dir: bool,
+        path: String,
+        result: anyhow::Result<Value>,
+    },
+    Rename {
+        from: String,
+        to: Option<String>,
+    },
+    Renamed {
+        from: String,
+        result: anyhow::Result<Value>,
+    },
+    ConfirmDelete(String, bool),
+    Deleted(String, anyhow::Result<Value>),
+}
+
 pub struct FilesTab {
     id: String,
     opener: Opener,
@@ -175,11 +218,13 @@ impl FilesTab {
     }
 
     fn load_dir(&self, dir: &str, ctx: &mut Ctx) {
-        ctx.get(format!("tree:{dir}"), self.api(&format!("/tree?path={}", enc(dir))));
+        let dir = dir.to_string();
+        ctx.fetch(self.api(&format!("/tree?path={}", enc(&dir))), move |r| Task::Tree(dir, r));
     }
 
     fn load_file(&self, path: &str, ctx: &mut Ctx) {
-        ctx.get(format!("file:{path}"), self.api(&format!("/file?path={}", enc(path))));
+        let path = path.to_string();
+        ctx.fetch(self.api(&format!("/file?path={}", enc(&path))), move |r| Task::File(path, r));
     }
 
     fn selected(&self) -> Option<&Row> {
@@ -330,7 +375,7 @@ impl FilesTab {
         if !force && let Some(h) = f.data["hash"].as_str() {
             body["baseHash"] = json!(h);
         }
-        ctx.send("saved", Method::PUT, self.api("/file"), body);
+        ctx.request(Method::PUT, self.api("/file"), body, Task::Saved);
         ctx.info("saving…");
     }
 
@@ -347,7 +392,8 @@ impl FilesTab {
         let api = self.api("/git/diff?path=");
         let Some(f) = &mut self.file else { return };
         if f.diff.take().is_none() {
-            ctx.get(format!("diff:{}", f.path), format!("{api}{}", enc(&f.path)));
+            let path = f.path.clone();
+            ctx.fetch(format!("{api}{}", enc(&path)), move |result| Task::Diff { path, untracked: false, result });
         }
     }
 
@@ -366,7 +412,7 @@ impl FilesTab {
             let p = f.path.clone();
             if f.editor.as_ref().is_some_and(Editor::dirty) {
                 // unsaved edits stay; only flag the file when its content really changed
-                ctx.get(format!("probe:{p}"), self.api(&format!("/file?path={}", enc(&p))));
+                ctx.fetch(self.api(&format!("/file?path={}", enc(&p))), move |r| Task::Probe(p, r));
             } else {
                 self.load_file(&p, ctx);
             }
@@ -403,11 +449,11 @@ impl FilesTab {
         match k.code {
             KeyCode::Char('s') if ctrl => self.save(false, ctx),
             // Vim's command line inside the editor: :w :q :wq :x :q!
-            KeyCode::Char(':') if normal => ctx.prompt("editor-cmd", ":", ""),
+            KeyCode::Char(':') if normal => ctx.prompt(Reply::text(Task::EditorCommand), ":", ""),
             KeyCode::Esc if normal => {
                 let dirty = self.file.as_ref().and_then(|f| f.editor.as_ref()).is_some_and(Editor::dirty);
                 if dirty {
-                    ctx.confirm("discard", "Unsaved changes", "Discard the unsaved changes of this file?", true);
+                    ctx.confirm(Reply::yes(Task::Discard), "Unsaved changes", "Discard the unsaved changes of this file?", true);
                 } else {
                     if let Some(f) = &mut self.file {
                         f.editor = None;
@@ -422,6 +468,194 @@ impl FilesTab {
             }
         }
         Handled::Yes
+    }
+
+    // ---------- answers, by job ----------
+
+    fn on_tree(&mut self, dir: String, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        match result {
+            Ok(v) => {
+                let list = v.as_array().into_iter().flatten().map(Entry::from_value).collect();
+                self.children.insert(dir, list);
+            }
+            Err(e) if dir.is_empty() => ctx.error(e),
+            Err(_) => {
+                // the folder is gone
+                self.children.remove(&dir);
+                self.expanded.remove(&dir);
+            }
+        }
+        self.rebuild();
+    }
+
+    fn on_file(&mut self, path: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        if self.file.as_ref().is_none_or(|f| f.path != path) {
+            return;
+        }
+        match result {
+            Ok(v) => {
+                // an open editor without edits follows the file only when its content changed
+                let same = self.file.as_ref().is_some_and(|f| f.data["content"] == v["content"]);
+                let reload_editor = !same && self.file.as_ref().and_then(|f| f.editor.as_ref()).is_some_and(|e| !e.dirty());
+                if same && self.file.as_ref().is_some_and(|f| f.editor.is_some()) {
+                    return;
+                }
+                self.set_data(v);
+                if reload_editor && let Some(f) = &mut self.file {
+                    let cursor = f.editor.as_ref().map(|e| e.state.cursor).unwrap_or(Index2::new(0, 0));
+                    let mut ed = Editor::new(f.data["content"].as_str().unwrap_or_default(), &f.path);
+                    let rows = ed.state.lines.len().saturating_sub(1);
+                    ed.state.cursor = Index2::new(cursor.row.min(rows), 0);
+                    ed.state.mode = f.editor.as_ref().map(|e| e.state.mode).unwrap_or(EditorMode::Normal);
+                    f.editor = Some(ed);
+                }
+            }
+            Err(e) => {
+                if let Some(f) = &mut self.file {
+                    f.gone = true;
+                    if f.data.is_null() {
+                        ctx.error(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_diff(&mut self, path: String, untracked: bool, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        let Some(v) = ctx.ok(result) else { return };
+        if self.file.as_ref().is_none_or(|f| f.path != path) {
+            return;
+        }
+        let text = v["diff"].as_str().unwrap_or_default();
+        if text.trim().is_empty() {
+            // an untracked file has no diff against the index: ask for it as untracked
+            if untracked {
+                ctx.info("no git changes in this file");
+            } else {
+                let api = self.api(&format!("/git/diff?path={}&untracked=1", enc(&path)));
+                ctx.fetch(api, move |result| Task::Diff { path, untracked: true, result });
+            }
+            return;
+        }
+        if let Some(f) = &mut self.file {
+            f.diff = Some(code::diff(text));
+            f.scroll = 0;
+        }
+    }
+
+    fn on_saved(&mut self, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        match result {
+            Ok(v) => {
+                self.set_data(v);
+                if let Some(f) = &mut self.file
+                    && let Some(ed) = &mut f.editor
+                {
+                    ed.original = f.data["content"].as_str().unwrap_or_default().to_string();
+                }
+                ctx.info("saved");
+            }
+            Err(e) if e.to_string().starts_with("409") => ctx.pick(
+                Reply::text(Task::Conflict),
+                "The file changed on disk since you started editing",
+                vec![
+                    ("reload".into(), "Load the version from disk (drop my edits)".into()),
+                    ("overwrite".into(), "Overwrite the file with my version".into()),
+                    ("keep".into(), "Keep editing".into()),
+                ],
+            ),
+            Err(e) => ctx.error(e),
+        }
+    }
+
+    fn on_conflict(&mut self, choice: Option<&str>, ctx: &mut Ctx) {
+        match choice {
+            Some("reload") => {
+                if let Some(f) = &mut self.file {
+                    f.editor = None;
+                    f.changed = false;
+                    let p = f.path.clone();
+                    self.load_file(&p, ctx);
+                    self.focus = Focus::Viewer;
+                }
+            }
+            Some("overwrite") => self.save(true, ctx),
+            _ => {}
+        }
+    }
+
+    fn on_discard(&mut self, yes: bool, ctx: &mut Ctx) {
+        if !yes {
+            return;
+        }
+        if let Some(f) = &mut self.file {
+            f.editor = None;
+            if f.changed {
+                let p = f.path.clone();
+                self.load_file(&p, ctx);
+            }
+        }
+        self.focus = Focus::Viewer;
+    }
+
+    /// A new file or folder named `name` in the folder new entries go into.
+    fn create(&mut self, dir: bool, name: Option<String>, ctx: &mut Ctx) {
+        let Some(name) = name.map(|s| s.trim().trim_matches('/').to_string()) else { return };
+        if name.is_empty() {
+            return;
+        }
+        let path = join(&self.target_dir(), &name);
+        let body = json!({ "path": path, "dir": dir });
+        ctx.request(Method::POST, self.api("/fs/create"), body, move |result| Task::Created { dir, path, result });
+    }
+
+    fn on_created(&mut self, dir: bool, asked: String, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        let Some(v) = ctx.ok(result) else { return };
+        let path = v["path"].as_str().map_or(asked, String::from);
+        let parent = parent_of(&path).to_string();
+        if !parent.is_empty() {
+            self.expanded.insert(parent.clone());
+        }
+        self.load_dir(&parent, ctx);
+        self.reveal(&path, ctx);
+        if !dir {
+            self.open(&path, None, ctx);
+        }
+        ctx.info(format!("created {path}"));
+    }
+
+    fn rename(&mut self, from: String, to: Option<String>, ctx: &mut Ctx) {
+        let Some(to) = to.map(|s| s.trim().trim_matches('/').to_string()) else { return };
+        if to.is_empty() || to == from {
+            return;
+        }
+        let body = json!({ "from": from, "to": to });
+        ctx.request(Method::POST, self.api("/fs/rename"), body, move |result| Task::Renamed { from, result });
+    }
+
+    fn on_renamed(&mut self, from: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        let Some(v) = ctx.ok(result) else { return };
+        let to = v["path"].as_str().unwrap_or_default().to_string();
+        for d in [parent_of(from).to_string(), parent_of(&to).to_string()] {
+            self.load_dir(&d, ctx);
+        }
+        if self.file.as_ref().is_some_and(|f| f.path == from) {
+            self.file = None;
+            self.open(&to, None, ctx);
+        }
+        self.reveal(&to, ctx);
+        ctx.info(format!("renamed to {to}"));
+    }
+
+    fn on_deleted(&mut self, path: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        if ctx.ok(result).is_none() {
+            return;
+        }
+        self.load_dir(parent_of(path), ctx);
+        if self.file.as_ref().is_some_and(|f| f.path == path || f.path.starts_with(&format!("{path}/"))) {
+            self.file = None;
+            self.focus = Focus::Tree;
+        }
+        ctx.info(format!("deleted {path}"));
     }
 
     fn draw_tree(&mut self, f: &mut Frame, area: Rect) {
@@ -643,24 +877,24 @@ impl Screen for FilesTab {
                 self.start_edit(ctx);
             }
             "d" => self.toggle_diff(ctx),
-            "f" => ctx.get("files", self.api("/files")),
-            "a" => {
-                let dir = self.target_dir();
-                ctx.prompt("create-file", format!("New file in /{dir}"), "");
-            }
-            "A" => {
-                let dir = self.target_dir();
-                ctx.prompt("create-dir", format!("New folder in /{dir}"), "");
+            "f" => ctx.fetch(self.api("/files"), Task::Files),
+            "a" | "A" => {
+                let (dir, what) = if key == "A" { (true, "folder") } else { (false, "file") };
+                ctx.prompt(Reply::text(move |name| Task::Create { dir, name }), format!("New {what} in /{}", self.target_dir()), "");
             }
             "r" => {
                 if let Some(r) = self.selected().cloned() {
-                    ctx.prompt(&format!("rename:{}", r.entry.path), format!("Rename / move {}", r.entry.path), r.entry.path.clone());
+                    let from = r.entry.path.clone();
+                    let reply = Reply::text(move |to| Task::Rename { from: from.clone(), to });
+                    ctx.prompt(reply, format!("Rename / move {}", r.entry.path), r.entry.path.clone());
                 }
             }
             "x" => {
                 if let Some(r) = self.selected().cloned() {
                     let what = if r.entry.dir { "folder and everything in it" } else { "file" };
-                    ctx.confirm(&format!("delete:{}", r.entry.path), "Delete", format!("Delete the {what} {}?", r.entry.path), true);
+                    let path = r.entry.path.clone();
+                    let reply = Reply::yes(move |yes| Task::ConfirmDelete(path.clone(), yes));
+                    ctx.confirm(reply, "Delete", format!("Delete the {what} {}?", r.entry.path), true);
                 }
             }
             "R" => {
@@ -725,137 +959,29 @@ impl Screen for FilesTab {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        if let Some(dir) = key.strip_prefix("tree:") {
-            match result {
-                Ok(v) => {
-                    let list = v.as_array().into_iter().flatten().map(Entry::from_value).collect();
-                    self.children.insert(dir.to_string(), list);
-                }
-                Err(e) if dir.is_empty() => ctx.error(e),
-                Err(_) => {
-                    // the folder is gone
-                    self.children.remove(dir);
-                    self.expanded.remove(dir);
-                }
-            }
-            self.rebuild();
-            return;
-        }
-        if let Some(path) = key.strip_prefix("probe:") {
-            if let (Ok(v), Some(f)) = (result, self.file.as_mut())
-                && f.path == path
-                && v["hash"] != f.data["hash"]
-            {
-                f.changed = true;
-            }
-            return;
-        }
-        if let Some(path) = key.strip_prefix("file:") {
-            if self.file.as_ref().is_none_or(|f| f.path != path) {
-                return;
-            }
-            match result {
-                Ok(v) => {
-                    // an open editor without edits follows the file only when its content changed
-                    let same = self.file.as_ref().is_some_and(|f| f.data["content"] == v["content"]);
-                    let reload_editor = !same && self.file.as_ref().and_then(|f| f.editor.as_ref()).is_some_and(|e| !e.dirty());
-                    if same && self.file.as_ref().is_some_and(|f| f.editor.is_some()) {
-                        return;
-                    }
-                    self.set_data(v);
-                    if reload_editor && let Some(f) = &mut self.file {
-                        let cursor = f.editor.as_ref().map(|e| e.state.cursor).unwrap_or(Index2::new(0, 0));
-                        let mut ed = Editor::new(f.data["content"].as_str().unwrap_or_default(), &f.path);
-                        let rows = ed.state.lines.len().saturating_sub(1);
-                        ed.state.cursor = Index2::new(cursor.row.min(rows), 0);
-                        ed.state.mode = f.editor.as_ref().map(|e| e.state.mode).unwrap_or(EditorMode::Normal);
-                        f.editor = Some(ed);
-                    }
-                }
-                Err(e) => {
-                    if let Some(f) = &mut self.file {
-                        f.gone = true;
-                        if f.data.is_null() {
-                            ctx.error(e);
-                        }
-                    }
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        let Ok(task) = msg.take::<Task>() else { return };
+        match task {
+            Task::Tree(dir, result) => self.on_tree(dir, result, ctx),
+            Task::File(path, result) => self.on_file(&path, result, ctx),
+            Task::Probe(path, result) => {
+                if let (Ok(v), Some(f)) = (result, self.file.as_mut())
+                    && f.path == path
+                    && v["hash"] != f.data["hash"]
+                {
+                    f.changed = true;
                 }
             }
-            return;
-        }
-        if let Some((untracked, path)) =
-            key.strip_prefix("diff:").map(|p| (false, p)).or_else(|| key.strip_prefix("diffu:").map(|p| (true, p)))
-        {
-            let Some(v) = ctx.ok(result) else { return };
-            let Some(f) = self.file.as_mut().filter(|f| f.path == path) else { return };
-            let text = v["diff"].as_str().unwrap_or_default();
-            if text.trim().is_empty() {
-                // an untracked file has no diff against the index: ask for it as untracked
-                if untracked {
-                    ctx.info("no git changes in this file");
-                } else {
-                    ctx.get(format!("diffu:{path}"), self.api(&format!("/git/diff?path={}&untracked=1", enc(path))));
-                }
-                return;
-            }
-            f.diff = Some(code::diff(text));
-            f.scroll = 0;
-            return;
-        }
-        match key {
-            "saved" => match result {
-                Ok(v) => {
-                    self.set_data(v);
-                    if let Some(f) = &mut self.file
-                        && let Some(ed) = &mut f.editor
-                    {
-                        ed.original = f.data["content"].as_str().unwrap_or_default().to_string();
-                    }
-                    ctx.info("saved");
-                }
-                Err(e) if e.to_string().starts_with("409") => ctx.pick(
-                    "conflict",
-                    "The file changed on disk since you started editing",
-                    vec![
-                        ("reload".into(), "Load the version from disk (drop my edits)".into()),
-                        ("overwrite".into(), "Overwrite the file with my version".into()),
-                        ("keep".into(), "Keep editing".into()),
-                    ],
-                ),
-                Err(e) => ctx.error(e),
-            },
-            "conflict" => match result.ok().as_ref().and_then(|v| v.as_str()) {
-                Some("reload") => {
-                    if let Some(f) = &mut self.file {
-                        f.editor = None;
-                        f.changed = false;
-                        let p = f.path.clone();
-                        self.load_file(&p, ctx);
-                        self.focus = Focus::Viewer;
-                    }
-                }
-                Some("overwrite") => self.save(true, ctx),
-                _ => {}
-            },
-            "editor-cmd" => {
-                if let Ok(Value::String(cmd)) = result {
+            Task::Diff { path, untracked, result } => self.on_diff(path, untracked, result, ctx),
+            Task::Saved(result) => self.on_saved(result, ctx),
+            Task::Conflict(choice) => self.on_conflict(choice.as_deref(), ctx),
+            Task::EditorCommand(cmd) => {
+                if let Some(cmd) = cmd {
                     self.editor_command(&cmd, ctx);
                 }
             }
-            "discard" => {
-                if result.ok() == Some(Value::Bool(true)) {
-                    if let Some(f) = &mut self.file {
-                        f.editor = None;
-                        if f.changed {
-                            let p = f.path.clone();
-                            self.load_file(&p, ctx);
-                        }
-                    }
-                    self.focus = Focus::Viewer;
-                }
-            }
-            "files" => {
+            Task::Discard(yes) => self.on_discard(yes, ctx),
+            Task::Files(result) => {
                 let Some(v) = ctx.ok(result) else { return };
                 let items: Vec<(String, String)> = v["files"]
                     .as_array()
@@ -864,86 +990,26 @@ impl Screen for FilesTab {
                     .filter_map(|p| p.as_str())
                     .map(|p| (p.to_string(), p.to_string()))
                     .collect();
-                ctx.pick("find", format!("Find a file ({})", items.len()), items);
+                ctx.pick(Reply::text(Task::Find), format!("Find a file ({})", items.len()), items);
             }
-            "find" => {
-                if let Some(p) = result.ok().as_ref().and_then(|v| v.as_str()) {
-                    let p = p.to_string();
+            Task::Find(path) => {
+                if let Some(p) = path {
                     self.reveal(&p, ctx);
                     self.open(&p, None, ctx);
                     self.focus = Focus::Viewer;
                 }
             }
-            "create-file" | "create-dir" => {
-                let Some(name) = result.ok().and_then(|v| v.as_str().map(|s| s.trim().trim_matches('/').to_string())) else { return };
-                if name.is_empty() {
-                    return;
-                }
-                let dir = self.target_dir();
-                let path = join(&dir, &name);
-                let is_dir = key == "create-dir";
-                ctx.send(
-                    format!("created:{}:{path}", if is_dir { "d" } else { "f" }),
-                    Method::POST,
-                    self.api("/fs/create"),
-                    json!({ "path": path, "dir": is_dir }),
-                );
-            }
-            k if k.starts_with("created:") => {
-                let Some(v) = ctx.ok(result) else { return };
-                let path = v["path"].as_str().unwrap_or(&k[10..]).to_string();
-                let parent = parent_of(&path).to_string();
-                if !parent.is_empty() {
-                    self.expanded.insert(parent.clone());
-                }
-                self.load_dir(&parent, ctx);
-                self.reveal(&path, ctx);
-                if k.starts_with("created:f") {
-                    self.open(&path, None, ctx);
-                }
-                ctx.info(format!("created {path}"));
-            }
-            k if k.starts_with("rename:") => {
-                let from = k[7..].to_string();
-                let Some(to) = result.ok().and_then(|v| v.as_str().map(|s| s.trim().trim_matches('/').to_string())) else { return };
-                if to.is_empty() || to == from {
-                    return;
-                }
-                ctx.send(format!("renamed:{from}"), Method::POST, self.api("/fs/rename"), json!({ "from": from, "to": to }));
-            }
-            k if k.starts_with("renamed:") => {
-                let Some(v) = ctx.ok(result) else { return };
-                let from = &k[8..];
-                let to = v["path"].as_str().unwrap_or_default().to_string();
-                for d in [parent_of(from).to_string(), parent_of(&to).to_string()] {
-                    self.load_dir(&d, ctx);
-                }
-                if self.file.as_ref().is_some_and(|f| f.path == from) {
-                    self.file = None;
-                    self.open(&to, None, ctx);
-                }
-                self.reveal(&to, ctx);
-                ctx.info(format!("renamed to {to}"));
-            }
-            k if k.starts_with("delete:") => {
-                if result.ok() == Some(Value::Bool(true)) {
-                    let path = k[7..].to_string();
-                    ctx.send(format!("deleted:{path}"), Method::POST, self.api("/fs/delete"), json!({ "path": path }));
+            Task::Create { dir, name } => self.create(dir, name, ctx),
+            Task::Created { dir, path, result } => self.on_created(dir, path, result, ctx),
+            Task::Rename { from, to } => self.rename(from, to, ctx),
+            Task::Renamed { from, result } => self.on_renamed(&from, result, ctx),
+            Task::ConfirmDelete(path, yes) => {
+                if yes {
+                    let p = path.clone();
+                    ctx.request(Method::POST, self.api("/fs/delete"), json!({ "path": path }), move |r| Task::Deleted(p, r));
                 }
             }
-            k if k.starts_with("deleted:") => {
-                if ctx.ok(result).is_none() {
-                    return;
-                }
-                let path = &k[8..];
-                self.load_dir(parent_of(path), ctx);
-                if self.file.as_ref().is_some_and(|f| f.path == path || f.path.starts_with(&format!("{path}/"))) {
-                    self.file = None;
-                    self.focus = Focus::Tree;
-                }
-                ctx.info(format!("deleted {path}"));
-            }
-            _ => {}
+            Task::Deleted(path, result) => self.on_deleted(&path, result, ctx),
         }
     }
 
@@ -1035,6 +1101,23 @@ impl Screen for FilesTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::test_ctx;
+
+    #[test]
+    fn folder_listings_come_back_typed() {
+        let mut ctx = test_ctx();
+        let mut tab = FilesTab::new("p1", Opener::default());
+        let root = json!([{ "path": "src", "name": "src", "dir": true }, { "path": "a.md", "name": "a.md" }]);
+        tab.on_msg(Msg::new("", Task::Tree(String::new(), Ok(root))), &mut ctx);
+        tab.expanded.insert("src".into());
+        tab.on_msg(Msg::new("", Task::Tree("src".into(), Ok(json!([{ "path": "src/m.rs", "name": "m.rs" }])))), &mut ctx);
+        let paths: Vec<&str> = tab.rows.iter().map(|r| r.entry.path.as_str()).collect();
+        assert_eq!(paths, ["src", "src/m.rs", "a.md"]);
+        // a folder that is gone closes; only a failed root is an error
+        tab.on_msg(Msg::new("", Task::Tree("src".into(), Err(anyhow::anyhow!("404: gone")))), &mut ctx);
+        assert!(!tab.expanded.contains("src") && ctx.status.is_none());
+        assert_eq!(tab.rows.len(), 2);
+    }
 
     fn e(path: &str, dir: bool) -> Entry {
         Entry { path: path.into(), name: path.rsplit('/').next().unwrap().into(), dir, ignored: false }

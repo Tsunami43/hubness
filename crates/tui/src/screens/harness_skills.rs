@@ -5,7 +5,6 @@
 //! repository, `x` removes a skill from every agent. Project and plugin skills are read-only.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use hubness_client::Method;
 use hubness_core::{
     ExtensionScope, SkillAgentInfo, SkillContent, SkillCreateInput, SkillImportInput, SkillImportPreview, SkillRow, SkillsResponse,
 };
@@ -14,12 +13,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
-use serde_json::{Value, json};
 
 use super::harness_ext::tilde;
 use super::kit::{MultiPick, Nav, TextView, click_items, click_select, clicked_row, s};
-use super::session::enc;
-use crate::core::{Action, Ctx, Handled, Hit, Screen, decode};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Reply, Screen};
 use crate::ui::theme::icon;
 use crate::ui::{Theme, block};
 
@@ -34,6 +31,60 @@ struct NewSkill {
     body: String,
 }
 
+/// A write that may answer 409 (an existing different skill): kept to send again with
+/// `replace` when confirmed.
+#[derive(Clone)]
+enum Write {
+    Create(SkillCreateInput),
+    Import(SkillImportInput),
+}
+
+/// What comes back to the tab, by job: the matrix and its changes, SKILL.md, writing a new
+/// skill and importing from git.
+enum Task {
+    Loaded(anyhow::Result<SkillsResponse>),
+    /// Connect, disconnect or delete: the matrix after the change.
+    Changed(anyhow::Result<SkillsResponse>),
+    /// A skill written (`imported == false`) or skills imported.
+    Written {
+        imported: bool,
+        result: anyhow::Result<SkillsResponse>,
+    },
+    ConfirmReplace(bool),
+    Viewed(anyhow::Result<SkillContent>),
+    /// The picked project (`<id>\u{1f}<name>`, `""` for none).
+    Project(Option<String>),
+    ConfirmDelete(String, bool),
+    /// An answer of the new-skill prompts.
+    New(NewStep, Option<String>),
+    /// An answer of the import prompts.
+    Import(ImportStep, Option<String>),
+    Previewed(anyhow::Result<SkillImportPreview>),
+}
+
+#[derive(Clone, Copy)]
+enum NewStep {
+    Name,
+    Description,
+    Body,
+    Agents,
+}
+
+#[derive(Clone, Copy)]
+enum ImportStep {
+    Url,
+    Skills,
+    Agents,
+}
+
+fn new_step(step: NewStep) -> Reply {
+    Reply::text(move |a| Task::New(step, a))
+}
+
+fn import_step(step: ImportStep) -> Reply {
+    Reply::text(move |a| Task::Import(step, a))
+}
+
 #[derive(Default)]
 pub struct SkillsTab {
     data: Option<SkillsResponse>,
@@ -43,8 +94,8 @@ pub struct SkillsTab {
     col: usize,
     project: Option<(String, String)>,
     draft: NewSkill,
-    /// The last POST that answered 409 (sent again with `replace: true` when confirmed).
-    retry: Option<(String, Value)>,
+    /// The last write (sent again with `replace: true` when it answers 409 and that is confirmed).
+    retry: Option<Write>,
     /// The import being set up: its preview, then the skills and agents chosen.
     preview: Option<SkillImportPreview>,
     pick_skills: MultiPick,
@@ -61,12 +112,13 @@ impl SkillsTab {
         Self::default()
     }
 
-    fn query(&self) -> String {
-        self.project.as_ref().map(|(id, _)| format!("?project={}", enc(id))).unwrap_or_default()
+    fn project_id(&self) -> Option<String> {
+        self.project.as_ref().map(|(id, _)| id.clone())
     }
 
     fn load(&self, ctx: &Ctx) {
-        ctx.get("skills", format!("/harness/skills{}", self.query()));
+        let project = self.project_id();
+        ctx.call(move |c| async move { c.skills(project.as_deref()).await }, Task::Loaded);
     }
 
     fn skills(&self) -> &[SkillRow] {
@@ -105,19 +157,10 @@ impl SkillsTab {
         let Some(skill) = self.selected() else { return };
         let name = skill.name.clone();
         let agent = (self.col > 0).then(|| self.agents().get(self.col - 1).map(|a| a.kind.clone())).flatten();
-        let mut path = format!("/harness/skills/{}", enc(&name));
-        let mut q = vec![];
-        if let Some(a) = agent.filter(|a| skill.agents.get(a).is_some_and(Option::is_some)) {
-            q.push(format!("agent={}", enc(&a)));
-        }
-        if let Some((id, _)) = &self.project {
-            q.push(format!("project={}", enc(id)));
-        }
-        if !q.is_empty() {
-            path.push_str(&format!("?{}", q.join("&")));
-        }
+        let agent = agent.filter(|a| skill.agents.get(a).is_some_and(Option::is_some));
+        let project = self.project_id();
         self.viewer = Some(TextView::new(format!("SKILL.md · {name} (read-only)"), false));
-        ctx.get("view", path);
+        ctx.call(move |c| async move { c.skill(&name, agent.as_deref(), project.as_deref()).await }, Task::Viewed);
     }
 
     /// Enter on a cell: copy the skill to the agent, or move the agent's copy to the trash.
@@ -127,6 +170,7 @@ impl SkillsTab {
         }
         let (Some(skill), Some(agent)) = (self.selected(), self.agents().get(self.col - 1).cloned()) else { return };
         let (name, kind, label) = (skill.name.as_str(), agent.kind.as_str(), agent.label.as_str());
+        let (n, k, project) = (name.to_string(), kind.to_string(), self.project_id());
         match skill.agents.get(kind).copied().flatten() {
             Some(scope @ (ExtensionScope::Project | ExtensionScope::Plugin)) => {
                 let from = skill.entries.iter().find(|e| e.agent == kind && e.scope == scope).map(|e| tilde(&e.path)).unwrap_or_default();
@@ -137,32 +181,164 @@ impl SkillsTab {
             }
             Some(ExtensionScope::User) => {
                 ctx.info(format!("moving {name} of {label} to the hub trash…"));
-                ctx.send(
-                    "changed",
-                    Method::DELETE,
-                    format!("/harness/skills/{}/agents/{}{}", enc(name), enc(kind), self.query()),
-                    Value::Null,
-                );
+                ctx.call(move |c| async move { c.skill_disconnect(&n, &k, project.as_deref()).await }, Task::Changed);
             }
             None => {
                 if !agent.supported {
                     return ctx.error(format!("{label}: the hub doesn't know where this agent keeps skills"));
                 }
                 ctx.info(format!("copying {name} to {label}…"));
-                ctx.send(
-                    "changed",
-                    Method::PUT,
-                    format!("/harness/skills/{}/agents/{}{}", enc(name), enc(kind), self.query()),
-                    Value::Null,
-                );
+                ctx.call(move |c| async move { c.skill_connect(&n, &k, project.as_deref()).await }, Task::Changed);
             }
         }
     }
 
-    /// A POST that may answer 409 (an existing different skill): kept to retry with `replace`.
-    fn post(&mut self, key: &str, path: String, body: Value, ctx: &mut Ctx) {
-        self.retry = Some((path.clone(), body.clone()));
-        ctx.send(key, Method::POST, path, body);
+    /// A write that may answer 409 (an existing different skill): kept to retry with `replace`.
+    fn write(&mut self, w: Write, ctx: &mut Ctx) {
+        self.retry = Some(w.clone());
+        self.send_write(w, ctx);
+    }
+
+    fn send_write(&self, w: Write, ctx: &mut Ctx) {
+        let project = self.project_id();
+        match w {
+            Write::Create(input) => ctx.call(
+                move |c| async move { c.skill_create(&input, project.as_deref()).await },
+                |result| Task::Written { imported: false, result },
+            ),
+            Write::Import(input) => ctx.call(
+                move |c| async move { c.skill_import(&input, project.as_deref()).await },
+                |result| Task::Written { imported: true, result },
+            ),
+        }
+    }
+
+    // ---------- answers, by job ----------
+
+    fn on_written(&mut self, imported: bool, result: anyhow::Result<SkillsResponse>, ctx: &mut Ctx) {
+        match result {
+            Ok(v) => {
+                self.data = Some(v);
+                self.retry = None;
+                ctx.info(if imported { "skills imported" } else { "skill written" });
+            }
+            Err(e) if e.to_string().starts_with("409:") => {
+                let msg = e.to_string().trim_start_matches("409:").trim().to_string();
+                ctx.confirm(Reply::yes(Task::ConfirmReplace), "Replace skill", format!("{msg}\n\nReplace it?"), true);
+            }
+            Err(e) => ctx.error(e),
+        }
+    }
+
+    fn on_viewed(&mut self, result: anyhow::Result<SkillContent>, ctx: &mut Ctx) {
+        match result {
+            Ok(v) => {
+                let mut text = v.content;
+                let files: Vec<String> = v.files.iter().map(|f| format!("  {} ({} B)", f.path, f.size)).collect();
+                text.push_str(&format!("\n\n──── {} · {} · {}\n{}", v.agent, v.scope.as_str(), tilde(&v.path), files.join("\n")));
+                if let Some(view) = &mut self.viewer {
+                    view.set(text);
+                }
+            }
+            Err(e) => {
+                self.viewer = None;
+                ctx.error(e);
+            }
+        }
+    }
+
+    /// Writing a new skill: name, description, instructions, agents.
+    fn on_new(&mut self, step: NewStep, answer: String, ctx: &mut Ctx) {
+        match step {
+            NewStep::Name => {
+                self.draft.name = answer.trim().to_string();
+                if !self.draft.name.is_empty() {
+                    ctx.prompt(new_step(NewStep::Description), "Description: what it does and when the agent should use it", "");
+                }
+            }
+            NewStep::Description => {
+                self.draft.description = answer.trim().to_string();
+                ctx.prompt_multiline(new_step(NewStep::Body), "Instructions (markdown; Alt+Enter for a new line, Enter saves)", "");
+            }
+            NewStep::Body => {
+                self.draft.body = answer;
+                let items = self.agent_items();
+                let chosen = items.iter().filter(|(k, _)| !k.starts_with('!')).map(|(k, _)| k.clone()).collect();
+                self.pick_agents = MultiPick::new(new_step(NewStep::Agents), format!("Write {} for", self.draft.name), items, chosen);
+                self.pick_agents.open(ctx, 0);
+            }
+            NewStep::Agents => {
+                if self.pick_agents.answer(Some(answer), ctx) != Some(true) {
+                    return;
+                }
+                let d = std::mem::take(&mut self.draft);
+                ctx.info(format!("writing {}…", d.name));
+                let input = SkillCreateInput {
+                    name: d.name,
+                    description: d.description,
+                    body: d.body,
+                    agents: self.pick_agents.chosen.clone(),
+                    replace: None,
+                };
+                self.write(Write::Create(input), ctx);
+            }
+        }
+    }
+
+    /// Importing from git: the repository, then the skills and the agents.
+    fn on_import(&mut self, step: ImportStep, answer: String, ctx: &mut Ctx) {
+        match step {
+            ImportStep::Url => {
+                let url = answer.trim().to_string();
+                if url.is_empty() {
+                    return;
+                }
+                ctx.info(format!("cloning {url}…"));
+                ctx.call(move |c| async move { c.skill_import_preview(&url).await }, Task::Previewed);
+            }
+            ImportStep::Skills => {
+                if self.pick_skills.answer(Some(answer), ctx) != Some(true) {
+                    return;
+                }
+                if self.pick_skills.chosen.is_empty() {
+                    return ctx.error("no skill chosen");
+                }
+                let items = self.agent_items();
+                let chosen = items.iter().filter(|(k, _)| !k.starts_with('!')).map(|(k, _)| k.clone()).collect();
+                self.pick_agents = MultiPick::new(import_step(ImportStep::Agents), "Import for", items, chosen);
+                self.pick_agents.open(ctx, 0);
+            }
+            ImportStep::Agents => {
+                if self.pick_agents.answer(Some(answer), ctx) != Some(true) {
+                    return;
+                }
+                let Some(preview) = &self.preview else { return };
+                let input = SkillImportInput {
+                    id: preview.id.clone(),
+                    skills: self.pick_skills.chosen.clone(),
+                    agents: self.pick_agents.chosen.clone(),
+                    replace: None,
+                };
+                ctx.info("importing…");
+                self.write(Write::Import(input), ctx);
+            }
+        }
+    }
+
+    fn on_previewed(&mut self, result: anyhow::Result<SkillImportPreview>, ctx: &mut Ctx) {
+        let Some(v) = ctx.ok(result) else { return };
+        let items: Vec<(String, String)> = v
+            .skills
+            .iter()
+            .map(|sk| {
+                let desc: String = sk.description.chars().take(70).collect();
+                (sk.name.clone(), format!("{} — {desc}", sk.name))
+            })
+            .collect();
+        ctx.info(format!("{} skills in {}", items.len(), v.url));
+        self.pick_skills = MultiPick::new(import_step(ImportStep::Skills), "Skills to import", items, vec![]);
+        self.preview = Some(v);
+        self.pick_skills.open(ctx, 1);
     }
 
     fn cell(&self, skill: &SkillRow, agent: &SkillAgentInfo) -> (String, Style) {
@@ -224,17 +400,17 @@ impl Screen for SkillsTab {
             "v" => self.view(ctx),
             "n" => {
                 self.draft = NewSkill::default();
-                ctx.prompt("new-name", "Skill name (letters, digits, - and _)", "");
+                ctx.prompt(new_step(NewStep::Name), "Skill name (letters, digits, - and _)", "");
             }
-            "i" => ctx.prompt("imp-url", "Git repository: https URL or owner/repo (e.g. anthropics/skills)", ""),
+            "i" => ctx.prompt(import_step(ImportStep::Url), "Git repository: https URL or owner/repo (e.g. anthropics/skills)", ""),
             "r" => self.load(ctx),
             "x" => {
                 if let Some(skill) = self.selected() {
-                    let name = skill.name;
+                    let name = skill.name.clone();
                     ctx.confirm(
-                        &format!("delete:{name}"),
+                        Reply::yes(move |yes| Task::ConfirmDelete(name.clone(), yes)),
                         "Remove skill",
-                        format!("Move {name} of every agent into the hub trash? Project and plugin copies stay."),
+                        format!("Move {} of every agent into the hub trash? Project and plugin copies stay.", skill.name),
                         true,
                     );
                 }
@@ -248,7 +424,7 @@ impl Screen for SkillsTab {
                         .filter(|p| p["kind"] == "normal")
                         .map(|p| (format!("{}\u{1f}{}", s(&p["id"], ""), s(&p["name"], "")), s(&p["name"], "").to_string())),
                 );
-                ctx.pick("project", "Show a project's skills too", items);
+                ctx.pick(Reply::text(Task::Project), "Show a project's skills too", items);
             }
             "[" => self.move_col(-1),
             "]" => self.move_col(1),
@@ -295,157 +471,47 @@ impl Screen for SkillsTab {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        match key {
-            "skills" => match decode::<SkillsResponse>(result) {
-                Ok(v) => {
-                    self.data = Some(v);
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            "changed" => {
-                if let Some(v) = ctx.parse::<SkillsResponse>(result) {
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        let Ok(task) = msg.take::<Task>() else { return };
+        match task {
+            Task::Loaded(Ok(v)) => {
+                self.data = Some(v);
+                self.error = None;
+            }
+            Task::Loaded(Err(e)) => self.error = Some(e.to_string()),
+            Task::Changed(result) => {
+                if let Some(v) = ctx.ok(result) {
                     self.data = Some(v);
                     ctx.info("saved to the agents' skills folders");
                 }
             }
-            "created" | "imported" => match decode::<SkillsResponse>(result) {
-                Ok(v) => {
-                    self.data = Some(v);
-                    self.retry = None;
-                    ctx.info(if key == "created" { "skill written" } else { "skills imported" });
-                }
-                Err(e) if e.to_string().starts_with("409:") => {
-                    let msg = e.to_string().trim_start_matches("409:").trim().to_string();
-                    ctx.confirm(&format!("replace:{key}"), "Replace skill", format!("{msg}\n\nReplace it?"), true);
-                }
-                Err(e) => ctx.error(e),
-            },
-            k if k.starts_with("replace:") => {
-                if matches!(result, Ok(Value::Bool(true)))
-                    && let Some((path, mut body)) = self.retry.take()
-                {
-                    body["replace"] = json!(true);
-                    ctx.send(&k["replace:".len()..], Method::POST, path, body);
+            Task::Written { imported, result } => self.on_written(imported, result, ctx),
+            Task::ConfirmReplace(yes) => {
+                if yes && let Some(w) = self.retry.take() {
+                    let w = match w {
+                        Write::Create(input) => Write::Create(SkillCreateInput { replace: Some(true), ..input }),
+                        Write::Import(input) => Write::Import(SkillImportInput { replace: Some(true), ..input }),
+                    };
+                    self.send_write(w, ctx);
                 }
             }
-            "view" => match decode::<SkillContent>(result) {
-                Ok(v) => {
-                    let mut text = v.content;
-                    let files: Vec<String> = v.files.iter().map(|f| format!("  {} ({} B)", f.path, f.size)).collect();
-                    text.push_str(&format!("\n\n──── {} · {} · {}\n{}", v.agent, v.scope.as_str(), tilde(&v.path), files.join("\n")));
-                    if let Some(view) = &mut self.viewer {
-                        view.set(text);
-                    }
-                }
-                Err(e) => {
-                    self.viewer = None;
-                    ctx.error(e);
-                }
-            },
-            "project" => {
-                if let Ok(Value::String(id)) = result {
-                    self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
-                    self.load(ctx);
+            Task::Viewed(result) => self.on_viewed(result, ctx),
+            Task::Project(Some(id)) => {
+                self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
+                self.load(ctx);
+            }
+            Task::Project(None) => {}
+            Task::ConfirmDelete(name, yes) => {
+                if yes {
+                    let project = self.project_id();
+                    ctx.call(move |c| async move { c.skill_delete(&name, project.as_deref()).await }, Task::Changed);
                 }
             }
-            k if k.starts_with("delete:") => {
-                if matches!(result, Ok(Value::Bool(true))) {
-                    let name = &k["delete:".len()..];
-                    ctx.send("changed", Method::DELETE, format!("/harness/skills/{}{}", enc(name), self.query()), Value::Null);
-                }
-            }
-            // ---- a new skill ----
-            "new-name" => {
-                let Ok(Value::String(name)) = result else { return };
-                self.draft.name = name.trim().to_string();
-                if !self.draft.name.is_empty() {
-                    ctx.prompt("new-desc", "Description: what it does and when the agent should use it", "");
-                }
-            }
-            "new-desc" => {
-                let Ok(Value::String(d)) = result else { return };
-                self.draft.description = d.trim().to_string();
-                ctx.prompt_multiline("new-body", "Instructions (markdown; Alt+Enter for a new line, Enter saves)", "");
-            }
-            "new-body" => {
-                let Ok(Value::String(body)) = result else { return };
-                self.draft.body = body;
-                let items = self.agent_items();
-                let chosen = items.iter().filter(|(k, _)| !k.starts_with('!')).map(|(k, _)| k.clone()).collect();
-                self.pick_agents = MultiPick::new("new-agents", format!("Write {} for", self.draft.name), items, chosen);
-                self.pick_agents.open(ctx, 0);
-            }
-            "new-agents" => {
-                if self.pick_agents.answer(&result, ctx) != Some(true) {
-                    return;
-                }
-                let d = std::mem::take(&mut self.draft);
-                ctx.info(format!("writing {}…", d.name));
-                let input = SkillCreateInput {
-                    name: d.name,
-                    description: d.description,
-                    body: d.body,
-                    agents: self.pick_agents.chosen.clone(),
-                    replace: None,
-                };
-                let body = serde_json::to_value(input).unwrap_or_default();
-                self.post("created", format!("/harness/skills{}", self.query()), body, ctx);
-            }
-            // ---- import from git ----
-            "imp-url" => {
-                let Ok(Value::String(url)) = result else { return };
-                let url = url.trim().to_string();
-                if url.is_empty() {
-                    return;
-                }
-                ctx.info(format!("cloning {url}…"));
-                ctx.send("imp-preview", Method::POST, "/harness/skills/import/preview", json!({ "url": url }));
-            }
-            "imp-preview" => {
-                let Some(v) = ctx.parse::<SkillImportPreview>(result) else { return };
-                let items: Vec<(String, String)> = v
-                    .skills
-                    .iter()
-                    .map(|sk| {
-                        let desc: String = sk.description.chars().take(70).collect();
-                        (sk.name.clone(), format!("{} — {desc}", sk.name))
-                    })
-                    .collect();
-                ctx.info(format!("{} skills in {}", items.len(), v.url));
-                self.pick_skills = MultiPick::new("imp-skills", "Skills to import", items, vec![]);
-                self.preview = Some(v);
-                self.pick_skills.open(ctx, 1);
-            }
-            "imp-skills" => {
-                if self.pick_skills.answer(&result, ctx) != Some(true) {
-                    return;
-                }
-                if self.pick_skills.chosen.is_empty() {
-                    return ctx.error("no skill chosen");
-                }
-                let items = self.agent_items();
-                let chosen = items.iter().filter(|(k, _)| !k.starts_with('!')).map(|(k, _)| k.clone()).collect();
-                self.pick_agents = MultiPick::new("imp-agents", "Import for", items, chosen);
-                self.pick_agents.open(ctx, 0);
-            }
-            "imp-agents" => {
-                if self.pick_agents.answer(&result, ctx) != Some(true) {
-                    return;
-                }
-                let Some(preview) = &self.preview else { return };
-                let input = SkillImportInput {
-                    id: preview.id.clone(),
-                    skills: self.pick_skills.chosen.clone(),
-                    agents: self.pick_agents.chosen.clone(),
-                    replace: None,
-                };
-                let body = serde_json::to_value(input).unwrap_or_default();
-                ctx.info("importing…");
-                self.post("imported", format!("/harness/skills/import{}", self.query()), body, ctx);
-            }
-            _ => {}
+            Task::New(step, Some(answer)) => self.on_new(step, answer, ctx),
+            Task::Import(step, Some(answer)) => self.on_import(step, answer, ctx),
+            // a cancelled prompt of the new skill or the import
+            Task::New(_, None) | Task::Import(_, None) => {}
+            Task::Previewed(result) => self.on_previewed(result, ctx),
         }
     }
 

@@ -450,7 +450,7 @@ impl Screen for GitAccess {
             "x" => {
                 if let Some(c) = self.selected() {
                     let host = s(&c["host"], "").to_string();
-                    ctx.confirm(&format!("delete:{host}"), "Delete the login", format!("Delete the login for {host}?"), true);
+                    ctx.confirm(format!("delete:{host}"), "Delete the login", format!("Delete the login for {host}?"), true);
                 }
             }
             "t" => {
@@ -944,7 +944,7 @@ impl Screen for Connection {
                     if url == ctx.client.base() {
                         ctx.error("This is the hub you are on: switch to another one first");
                     } else {
-                        ctx.confirm(&format!("forget:{url}"), "Forget the hub", format!("Forget {url} and its saved sign-in?"), true);
+                        ctx.confirm(format!("forget:{url}"), "Forget the hub", format!("Forget {url} and its saved sign-in?"), true);
                     }
                 }
             }

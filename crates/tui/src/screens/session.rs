@@ -14,7 +14,7 @@ use ratatui::widgets::Paragraph;
 use serde_json::{Value, json};
 
 use super::feed::{Detail, event_lines};
-use crate::core::{Action, Ctx, Handled, Route, Screen};
+use crate::core::{Action, Ctx, Handled, Msg, Reply, Route, Screen};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::{Theme, block, code, markdown, tail_range, wrap};
 
@@ -52,6 +52,37 @@ pub struct SessionView {
     /// renders events that changed. Valid for `feed_key`.
     feed_cache: HashMap<String, Vec<Line<'static>>>,
     feed_key: Option<(Detail, u16, Theme)>,
+}
+
+/// What comes back to the session view, by job.
+enum Task {
+    Suggestion(anyhow::Result<Value>),
+    /// A path typed to attach.
+    AttachPath(Option<String>),
+    Attached(anyhow::Result<Value>),
+    Models(anyhow::Result<hubness_core::AgentModelsResponse>),
+    Model(Option<String>),
+    Mode(Option<String>),
+    Rename(Option<String>),
+    /// An option picked for the question being asked (`__other` — type one).
+    Answer(Option<String>),
+    AnswerText(Option<String>),
+    /// The project name to move the chat into.
+    Convert(Option<String>),
+    Converted(anyhow::Result<Value>),
+    ConfirmDelete(bool),
+    Deleted(anyhow::Result<Value>),
+    /// The side pane's file or diff.
+    Pane {
+        diff: bool,
+        result: anyhow::Result<Value>,
+    },
+    /// A request whose answer only matters when it fails; `Some(text)` is shown when it works.
+    Done(Option<&'static str>, anyhow::Result<Value>),
+}
+
+fn done(what: Option<&'static str>) -> impl FnOnce(anyhow::Result<Value>) -> Task + Send + 'static {
+    move |r| Task::Done(what, r)
 }
 
 impl SessionView {
@@ -100,7 +131,7 @@ impl SessionView {
             return;
         }
         let files: Vec<Value> = self.attachments.iter().map(|a| json!({ "id": a["id"], "name": a["name"], "mime": a["mime"] })).collect();
-        ctx.send("sent", Method::POST, self.path("/messages"), json!({ "text": text, "attachments": files }));
+        ctx.request(Method::POST, self.path("/messages"), json!({ "text": text, "attachments": files }), done(None));
         self.composer.clear();
         self.attachments.clear();
         self.scroll = 0;
@@ -120,7 +151,7 @@ impl SessionView {
         }
         let body =
             if allow { json!({ "decision": "allow" }) } else { json!({ "decision": "deny", "reason": "The user denied this action" }) };
-        ctx.send("decided", Method::POST, self.path(&format!("/approvals/{rid}")), body);
+        ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), body, done(None));
     }
 
     fn ask_next(&mut self, ctx: &mut Ctx) {
@@ -137,13 +168,45 @@ impl SessionView {
                 })
                 .collect();
             items.push(("__other".into(), "Other (type an answer)…".into()));
-            ctx.pick("answer", q["question"].as_str().unwrap_or("Question"), items);
+            ctx.pick(Reply::text(Task::Answer), q["question"].as_str().unwrap_or("Question"), items);
         } else {
             let body = json!({ "decision": "allow", "answers": answers });
             let rid = rid.clone();
             self.asking = None;
-            ctx.send("decided", Method::POST, self.path(&format!("/approvals/{rid}")), body);
+            ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), body, done(None));
         }
+    }
+
+    /// The option picked for the question being asked: the next question, or type one.
+    fn on_answer(&mut self, answer: Option<String>, ctx: &mut Ctx) {
+        match answer.as_deref() {
+            None => self.asking = None,
+            Some("__other") => {
+                let q = self
+                    .asking
+                    .as_ref()
+                    .and_then(|(_, qs, a)| qs.get(a.len()))
+                    .and_then(|q| q["question"].as_str())
+                    .unwrap_or("Answer")
+                    .to_string();
+                ctx.prompt(Reply::text(Task::AnswerText), q, "");
+            }
+            Some(_) => self.answered(answer, ctx),
+        }
+    }
+
+    /// An answer to the question being asked (`None` — cancelled: stop asking).
+    fn answered(&mut self, answer: Option<String>, ctx: &mut Ctx) {
+        let Some(answer) = answer else {
+            self.asking = None;
+            return;
+        };
+        if let Some((_, qs, answers)) = &mut self.asking
+            && let Some(q) = qs.get(answers.len()).and_then(|q| q["question"].as_str())
+        {
+            answers.insert(q.to_string(), json!(answer));
+        }
+        self.ask_next(ctx);
     }
 
     fn load_pane(&mut self, ctx: &mut Ctx) {
@@ -151,8 +214,8 @@ impl SessionView {
         let target = self.pane["target"].as_str().unwrap_or_default().to_string();
         let q = enc(&target);
         match self.pane["kind"].as_str() {
-            Some("file") => ctx.get("pane:file", self.path(&format!("/file?path={q}"))),
-            Some("diff") => ctx.get("pane:diff", self.path(&format!("/diff?path={q}"))),
+            Some("file") => ctx.fetch(self.path(&format!("/file?path={q}")), |result| Task::Pane { diff: false, result }),
+            Some("diff") => ctx.fetch(self.path(&format!("/diff?path={q}")), |result| Task::Pane { diff: true, result }),
             _ => {}
         }
     }
@@ -165,9 +228,9 @@ impl SessionView {
         };
         let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         let mime = mime_of(&name).to_string();
-        let (c, id) = (ctx.client.clone(), self.id.clone());
+        let id = self.id.clone();
         ctx.info(format!("uploading {name}…"));
-        ctx.task("attached", async move { c.upload(&id, &name, &mime, bytes).await });
+        ctx.call(move |c| async move { c.upload(&id, &name, &mime, bytes).await }, Task::Attached);
     }
 
     fn header(&self) -> Line<'static> {
@@ -225,7 +288,7 @@ impl Screen for SessionView {
             ctx.stream("live", self.path("/stream"));
             self.loaded = true;
         }
-        ctx.get("suggestion", self.path("/project-suggestion"));
+        ctx.fetch(self.path("/project-suggestion"), Task::Suggestion);
     }
 
     fn captures_text(&self) -> bool {
@@ -272,13 +335,15 @@ impl Screen for SessionView {
         match key {
             "y" => self.decide(true, ctx),
             "n" => self.decide(false, ctx),
-            "s" => ctx.send("stopped", Method::POST, self.path("/stop"), Value::Null),
+            "s" => ctx.request(Method::POST, self.path("/stop"), Value::Null, done(None)),
             "i" => self.focus = Focus::Composer,
-            "f" => ctx.prompt("attach", "Attach a local file (path)", ""),
-            "m" => ctx.get("models", format!("/agents/{kind}/models")),
-            "o" => ctx.pick("mode", "Permission mode", MODES.iter().map(|(id, l)| (id.to_string(), l.to_string())).collect()),
+            "f" => ctx.prompt(Reply::text(Task::AttachPath), "Attach a local file (path)", ""),
+            "m" => ctx.call(move |c| async move { c.agent_models(&kind).await }, Task::Models),
+            "o" => {
+                ctx.pick(Reply::text(Task::Mode), "Permission mode", MODES.iter().map(|(id, l)| (id.to_string(), l.to_string())).collect())
+            }
             "d" => self.detail = if self.detail == Detail::Full { Detail::Compact } else { Detail::Full },
-            "r" => ctx.prompt("rename", "Rename the session", self.session["title"].as_str().unwrap_or_default()),
+            "r" => ctx.prompt(Reply::text(Task::Rename), "Rename the session", self.session["title"].as_str().unwrap_or_default()),
             "p" => {
                 self.show_pane = !self.show_pane;
                 if self.show_pane {
@@ -290,10 +355,17 @@ impl Screen for SessionView {
                     ctx.open_url(u.to_string());
                 }
             }
-            "a" if self.session["archivedAt"].is_null() => ctx.send("archived", Method::POST, self.path("/archive"), Value::Null),
-            "a" => ctx.send("restored", Method::POST, self.path("/restore"), Value::Null),
-            "P" => ctx.prompt("convert", "Project name", self.suggestion["name"].as_str().unwrap_or_default()),
-            "x" => ctx.confirm("delete", "Delete the session", "Delete this session for good? The conversation can’t be restored.", true),
+            "a" if self.session["archivedAt"].is_null() => {
+                ctx.request(Method::POST, self.path("/archive"), Value::Null, done(Some("archived")))
+            }
+            "a" => ctx.request(Method::POST, self.path("/restore"), Value::Null, done(Some("restored"))),
+            "P" => ctx.prompt(Reply::text(Task::Convert), "Project name", self.suggestion["name"].as_str().unwrap_or_default()),
+            "x" => ctx.confirm(
+                Reply::yes(Task::ConfirmDelete),
+                "Delete the session",
+                "Delete this session for good? The conversation can’t be restored.",
+                true,
+            ),
             _ => {}
         }
     }
@@ -312,7 +384,7 @@ impl Screen for SessionView {
                         return Handled::Yes;
                     }
                     KeyCode::Char('s') => {
-                        ctx.send("stopped", Method::POST, self.path("/stop"), Value::Null);
+                        ctx.request(Method::POST, self.path("/stop"), Value::Null, done(None));
                         return Handled::Yes;
                     }
                     _ => {}
@@ -385,100 +457,75 @@ impl Screen for SessionView {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        let Some(v) = ctx.ok(result) else { return };
-        match key {
-            "suggestion" => self.suggestion = v,
-            "attached" => {
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        let Ok(task) = msg.take::<Task>() else { return };
+        let patch = |ctx: &mut Ctx, body: Value| ctx.request(Method::PATCH, self.path(""), body, done(None));
+        match task {
+            Task::Suggestion(result) => {
+                if let Some(v) = ctx.ok(result) {
+                    self.suggestion = v;
+                }
+            }
+            Task::AttachPath(path) => {
+                if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+                    self.attach(&p, ctx);
+                }
+            }
+            Task::Attached(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 ctx.info(format!("attached {}", v["name"].as_str().unwrap_or_default()));
                 self.attachments.push(v);
                 self.focus = Focus::Composer;
             }
-            "attach" => {
-                if let Some(p) = v.as_str().filter(|p| !p.trim().is_empty()) {
-                    self.attach(p, ctx);
+            Task::Models(result) => {
+                if let Some(m) = ctx.ok(result) {
+                    ctx.pick(Reply::text(Task::Model), "Model", super::composer::model_items(&m, true));
                 }
             }
-            "models" => {
-                if let Some(m) = ctx.parse(Ok(v)) {
-                    ctx.pick("model", "Model", super::composer::model_items(&m, true));
+            Task::Model(Some(m)) => patch(ctx, json!({ "agent": { "model": m } })),
+            Task::Mode(Some(m)) => patch(ctx, json!({ "agent": { "permissionMode": m } })),
+            Task::Rename(Some(t)) if !t.trim().is_empty() => patch(ctx, json!({ "title": t })),
+            Task::Model(None) | Task::Mode(None) | Task::Rename(_) => {}
+            Task::Answer(answer) => self.on_answer(answer, ctx),
+            Task::AnswerText(text) => self.answered(text, ctx),
+            Task::Convert(name) => {
+                if let Some(name) = name {
+                    ctx.request(Method::POST, self.path("/convert"), json!({ "name": name }), Task::Converted);
                 }
             }
-            "model" => {
-                if let Some(m) = v.as_str() {
-                    ctx.send("patched", Method::PATCH, self.path(""), json!({ "agent": { "model": m } }));
-                }
-            }
-            "mode" => {
-                if let Some(m) = v.as_str() {
-                    ctx.send("patched", Method::PATCH, self.path(""), json!({ "agent": { "permissionMode": m } }));
-                }
-            }
-            "rename" => {
-                if let Some(t) = v.as_str().filter(|t| !t.trim().is_empty()) {
-                    ctx.send("patched", Method::PATCH, self.path(""), json!({ "title": t }));
-                }
-            }
-            "answer" => match v.as_str() {
-                None => self.asking = None,
-                Some("__other") => {
-                    let q = self
-                        .asking
-                        .as_ref()
-                        .and_then(|(_, qs, a)| qs.get(a.len()))
-                        .and_then(|q| q["question"].as_str())
-                        .unwrap_or("Answer")
-                        .to_string();
-                    ctx.prompt("answer_text", q, "");
-                }
-                Some(label) => {
-                    if let Some((_, qs, answers)) = &mut self.asking
-                        && let Some(q) = qs.get(answers.len()).and_then(|q| q["question"].as_str())
-                    {
-                        answers.insert(q.to_string(), json!(label));
-                    }
-                    self.ask_next(ctx);
-                }
-            },
-            "answer_text" => match v.as_str() {
-                None => self.asking = None,
-                Some(text) => {
-                    if let Some((_, qs, answers)) = &mut self.asking
-                        && let Some(q) = qs.get(answers.len()).and_then(|q| q["question"].as_str())
-                    {
-                        answers.insert(q.to_string(), json!(text));
-                    }
-                    self.ask_next(ctx);
-                }
-            },
-            "convert" => {
-                if let Some(name) = v.as_str() {
-                    ctx.send("converted", Method::POST, self.path("/convert"), json!({ "name": name }));
-                }
-            }
-            "converted" => {
+            Task::Converted(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 let project = v["project"]["id"].as_str().unwrap_or_default().to_string();
                 ctx.info(format!("moved to {}", v["project"]["path"].as_str().unwrap_or_default()));
                 ctx.go(Route::ProjectSession { project, session: self.id.clone() });
             }
-            "delete" => {
-                if v == Value::Bool(true) {
-                    ctx.send("deleted", Method::DELETE, self.path(""), Value::Null);
+            Task::ConfirmDelete(yes) => {
+                if yes {
+                    ctx.request(Method::DELETE, self.path(""), Value::Null, Task::Deleted);
                 }
             }
-            "deleted" => ctx.go(Route::Home),
-            "pane:file" => {
-                let path = v["path"].as_str().unwrap_or_default();
-                self.pane_body = Some(if v["binary"] == true {
+            Task::Deleted(result) => {
+                if ctx.ok(result).is_some() {
+                    ctx.go(Route::Home);
+                }
+            }
+            Task::Pane { diff, result } => {
+                let Some(v) = ctx.ok(result) else { return };
+                self.pane_body = Some(if diff {
+                    code::diff(v["diff"].as_str().unwrap_or_default())
+                } else if v["binary"] == true {
                     vec![Line::raw("(binary file)")]
                 } else {
-                    code::highlight(v["content"].as_str().unwrap_or_default(), path)
+                    code::highlight(v["content"].as_str().unwrap_or_default(), v["path"].as_str().unwrap_or_default())
                 });
             }
-            "pane:diff" => self.pane_body = Some(code::diff(v["diff"].as_str().unwrap_or_default())),
-            "archived" => ctx.info("archived"),
-            "restored" => ctx.info("restored"),
-            _ => {}
+            Task::Done(what, result) => {
+                if ctx.ok(result).is_some()
+                    && let Some(what) = what
+                {
+                    ctx.info(what);
+                }
+            }
         }
     }
 

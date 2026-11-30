@@ -13,7 +13,7 @@ use ratatui::widgets::{ListState, Paragraph};
 use serde_json::Value;
 
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Reply, Screen};
 use crate::ui::{Theme, block, wrap};
 
 // ---------- a screen of sections ----------
@@ -47,6 +47,9 @@ impl Screen for Sections {
     }
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
         self.tabs.on_task(key, result, ctx);
+    }
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        self.tabs.on_msg(msg, ctx);
     }
     fn on_stream(&mut self, key: &str, msg: Value, ctx: &mut Ctx) {
         self.tabs.on_stream(key, msg, ctx);
@@ -173,7 +176,8 @@ pub fn list_motion(state: &mut ListState, k: &KeyEvent, n: usize) -> bool {
 /// shown but can't be ticked (their label says why).
 #[derive(Default, Clone)]
 pub struct MultiPick {
-    pub key: String,
+    /// Where each answer goes ([`Reply::text`]); hand it to [`MultiPick::answer`].
+    pub key: Reply,
     pub title: String,
     pub items: Vec<(String, String)>,
     pub chosen: Vec<String>,
@@ -182,8 +186,8 @@ pub struct MultiPick {
 const DONE: &str = "\u{1f}done";
 
 impl MultiPick {
-    pub fn new(key: &str, title: impl Into<String>, items: Vec<(String, String)>, chosen: Vec<String>) -> Self {
-        Self { key: key.into(), title: title.into(), items, chosen }
+    pub fn new(key: Reply, title: impl Into<String>, items: Vec<(String, String)>, chosen: Vec<String>) -> Self {
+        Self { key, title: title.into(), items, chosen }
     }
 
     /// Show the picker with the cursor on row `selected`.
@@ -205,18 +209,18 @@ impl MultiPick {
 
     /// The picker's answer: `Some(true)` — finished, `Some(false)` — ticked and opened again,
     /// `None` — cancelled.
-    pub fn answer(&mut self, result: &anyhow::Result<Value>, ctx: &mut Ctx) -> Option<bool> {
-        let Ok(Value::String(id)) = result else { return None };
+    pub fn answer(&mut self, id: Option<String>, ctx: &mut Ctx) -> Option<bool> {
+        let id = id?;
         if id == DONE {
             return Some(true);
         }
-        let row = self.items.iter().position(|(i, _)| i == id).map(|i| i + 1).unwrap_or(0);
+        let row = self.items.iter().position(|(i, _)| *i == id).map(|i| i + 1).unwrap_or(0);
         if !id.starts_with('!') {
-            match self.chosen.iter().position(|c| c == id) {
+            match self.chosen.iter().position(|c| *c == id) {
                 Some(i) => {
                     self.chosen.remove(i);
                 }
-                None => self.chosen.push(id.clone()),
+                None => self.chosen.push(id),
             }
         }
         self.open(ctx, row);
@@ -407,9 +411,14 @@ pub fn copy(ctx: &mut Ctx, text: &str) {
 
 /// The `{ok, output}` answer of a system / harness operation, shown in the status line.
 pub fn report(ctx: &mut Ctx, what: &str, v: &Value) {
-    let out = v["output"].as_str().unwrap_or_default().trim();
+    report_output(ctx, what, v["ok"] != false, v["output"].as_str().unwrap_or_default());
+}
+
+/// [`report`] of a typed `{ok, output}`.
+pub fn report_output(ctx: &mut Ctx, what: &str, ok: bool, output: &str) {
+    let out = output.trim();
     let first = out.lines().last().unwrap_or_default();
-    if v["ok"] == false {
+    if !ok {
         ctx.error(format!("{what}: {}", if first.is_empty() { "failed" } else { first }));
     } else {
         ctx.info(format!("{what}: {}", if first.is_empty() { "OK" } else { first }));
