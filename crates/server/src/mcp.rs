@@ -142,29 +142,7 @@ async fn browser(hub_url: &str, session_id: &str, args: &Value, action: &str) ->
         let msg = r.get("error").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("hub responded {status}"));
         return text(&msg, true);
     }
-    let get = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
-    let mut lines: Vec<String> = vec![];
-    if !get("text").is_empty() {
-        lines.push(get("text").into());
-    }
-    if !get("url").is_empty() {
-        let title = if get("title").is_empty() { String::new() } else { format!("{} — ", get("title")) };
-        lines.push(format!("Page: {title}{}", get("url")));
-    }
-    match r.get("logs").and_then(Value::as_array).filter(|l| !l.is_empty()) {
-        Some(logs) => {
-            lines.push(String::new());
-            lines.push("Console / errors:".into());
-            for l in logs {
-                let src = if l.get("source").and_then(Value::as_str) == Some("user") { "user " } else { "" };
-                let level = l.get("level").and_then(Value::as_str).unwrap_or("");
-                lines.push(format!("[{src}{level}] {}", l.get("text").and_then(Value::as_str).unwrap_or("")));
-            }
-        }
-        None if action != "close" => lines.push("No console errors.".into()),
-        None => {}
-    }
-    let mut content = vec![json!({ "type": "text", "text": lines.join("\n") })];
+    let mut content = vec![json!({ "type": "text", "text": crate::untrusted::preview_tool_text(action, &r) })];
     if let Some(shot) = r.get("screenshot").and_then(Value::as_str) {
         content.push(json!({ "type": "image", "data": shot, "mimeType": "image/png" }));
     }
