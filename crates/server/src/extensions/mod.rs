@@ -277,15 +277,30 @@ async fn rules_get(
 ) -> ApiResult<axum::Json<RulesFileContent>> {
     let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
-    let path = listed_rules(agent, dir.as_deref(), q.path.as_deref())?;
+    Ok(axum::Json(read_rules(agent, dir.as_deref(), q.path.as_deref())?))
+}
+
+/// A rules file the listing names (never an arbitrary path), with its content.
+fn read_rules(agent: &dyn agents::Agent, dir: Option<&Path>, path: Option<&str>) -> ApiResult<RulesFileContent> {
+    let path = listed_rules(agent, dir, path)?;
     if !path.exists() {
-        return Ok(axum::Json(RulesFileContent { path: p(&path), exists: false, content: String::new() }));
+        return Ok(RulesFileContent { path: p(&path), exists: false, content: String::new() });
     }
     if std::fs::metadata(&path)?.len() > MAX_RULES {
         return Err(HttpError::new(413, "The file is too large to edit here"));
     }
     let content = std::fs::read_to_string(&path).map_err(|_| HttpError::new(422, "The file is not UTF-8 text"))?;
-    Ok(axum::Json(RulesFileContent { path: p(&path), exists: true, content }))
+    Ok(RulesFileContent { path: p(&path), exists: true, content })
+}
+
+/// Write a rules file the listing names.
+fn save_rules(agent: &dyn agents::Agent, dir: Option<&Path>, path: Option<&str>, content: &str) -> ApiResult<RulesFileContent> {
+    let path = listed_rules(agent, dir, path)?;
+    if content.len() as u64 > MAX_RULES {
+        return Err(HttpError::new(413, "content: at most 1 MB"));
+    }
+    write_config(&path, content, false)?;
+    Ok(RulesFileContent { path: p(&path), exists: true, content: content.to_string() })
 }
 
 /// A skill, subagent or command file the listing names, read-only (markdown files only: an
@@ -329,12 +344,55 @@ async fn rules_put(
 ) -> ApiResult<axum::Json<RulesFileContent>> {
     let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
-    let path = listed_rules(agent, dir.as_deref(), q.path.as_deref())?;
-    if b.content.len() as u64 > MAX_RULES {
-        return Err(HttpError::new(413, "content: at most 1 MB"));
+    Ok(axum::Json(save_rules(agent, dir.as_deref(), q.path.as_deref(), &b.content)?))
+}
+
+// ---------- for the hub tools (hub_tools.rs): the agents' own (user) skills and rules ----------
+
+pub(crate) fn hub_skills() -> SkillsResponse {
+    skills::skills_matrix(None)
+}
+
+pub(crate) fn hub_skill_content(name: &str) -> ApiResult<SkillContent> {
+    skills::skill_content(name, None, None)
+}
+
+fn body_of<T: serde::de::DeserializeOwned>(v: Value) -> ApiResult<T> {
+    serde_json::from_value(v).map_err(|e| HttpError::bad_request(e.to_string()))
+}
+
+pub(crate) fn hub_skill_create(data_dir: &Path, name: &str, description: &str, body: &str, agents: &[String]) -> ApiResult<()> {
+    let b = body_of(serde_json::json!({ "name": name, "description": description, "body": body, "agents": agents }))?;
+    skills::skill_create(data_dir, b, None).map(|_| ())
+}
+
+pub(crate) async fn hub_skill_import_preview(data_dir: &Path, url: &str) -> ApiResult<SkillImportPreview> {
+    skills::skill_import_preview(data_dir, url).await
+}
+
+pub(crate) fn hub_skill_import(data_dir: &Path, id: &str, names: &[String], agents: &[String]) -> ApiResult<()> {
+    let b = body_of(serde_json::json!({ "id": id, "skills": names, "agents": agents }))?;
+    skills::skill_import(data_dir, b, None).map(|_| ())
+}
+
+pub(crate) fn hub_skill_connect(data_dir: &Path, name: &str, kind: &str, remove: bool) -> ApiResult<()> {
+    if remove {
+        skills::skill_disconnect(data_dir, name, kind, None).map(|_| ())
+    } else {
+        skills::skill_connect(name, kind, None).map(|_| ())
     }
-    write_config(&path, &b.content, false)?;
-    Ok(axum::Json(RulesFileContent { path: p(&path), exists: true, content: b.content }))
+}
+
+pub(crate) fn hub_rules(kind: &str) -> ApiResult<Vec<hubness_core::RulesFileInfo>> {
+    Ok(extensions_of(agents::get(kind)?, None).rules)
+}
+
+pub(crate) fn hub_read_rules(kind: &str, path: &str) -> ApiResult<RulesFileContent> {
+    read_rules(agents::get(kind)?, None, Some(path))
+}
+
+pub(crate) fn hub_save_rules(kind: &str, path: &str, content: &str) -> ApiResult<()> {
+    save_rules(agents::get(kind)?, None, Some(path), content).map(|_| ())
 }
 
 #[cfg(test)]

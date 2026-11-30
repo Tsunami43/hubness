@@ -1027,6 +1027,18 @@ test('hub MCP server: open_pane and close_pane reach the session (rust: `hubness
     'hub_mcp_unbind',
     'hub_mcp_set',
     'hub_mcp_remove',
+    'hub_agents',
+    'hub_settings_update',
+    'hub_skills',
+    'hub_skill_create',
+    'hub_skill_import',
+    'hub_skill_connect',
+    'hub_rules',
+    'hub_rules_write',
+    'hub_project_create',
+    'hub_project_clone',
+    'hub_group_create',
+    'hub_group_members',
   ]);
   const bad = await rpc(3, 'tools/call', { name: 'open_pane', arguments: { kind: 'video', target: 'x' } });
   assert.equal(bad.result.isError, true);
@@ -1979,6 +1991,18 @@ test('hub tools: the agent reads the hub, and every change waits for the person 
       'hub_mcp_unbind',
       'hub_mcp_set',
       'hub_mcp_remove',
+      'hub_agents',
+      'hub_settings_update',
+      'hub_skills',
+      'hub_skill_create',
+      'hub_skill_import',
+      'hub_skill_connect',
+      'hub_rules',
+      'hub_rules_write',
+      'hub_project_create',
+      'hub_project_clone',
+      'hub_group_create',
+      'hub_group_members',
     ]);
     assert.equal((await call('GET', '/sessions/missing/hub/tools')).status, 404);
     assert.equal((await call('POST', `/sessions/${s.id}/hub`, { args: {} })).status, 400, 'tool is required');
@@ -2212,6 +2236,67 @@ test('hub tools for MCP: from the catalog with the values asked on the card, att
   } finally {
     await call('DELETE', `/sessions/${s.id}`);
     for (const x of (await call('GET', '/mcp-servers')).json) await call('DELETE', `/mcp-servers/${x.id}`);
+  }
+});
+
+test('hub tools for the rest of the hub: settings, skills, rules, projects and groups — each change on the person’s word', async () => {
+  const s = (await call('POST', '/sessions', { agent: { kind: 'claude-code' } })).json;
+  const hub = async (tool: string, args: object = {}) => (await call('POST', `/sessions/${s.id}/hub`, { tool, args })).json;
+  const allow = async (r: any, body: object = { decision: 'allow' }) => {
+    assert.ok(r.pending, JSON.stringify(r));
+    assert.equal((await call('POST', `/sessions/${s.id}/approvals/${encodeURIComponent(r.pending)}`, body)).status, 200);
+    return (await call('GET', `/sessions/${s.id}/hub/${encodeURIComponent(r.pending)}`)).json;
+  };
+  const lastCard = async () => (await feed(s.id)).filter((e: any) => e.kind === 'approval' && e.hub).at(-1);
+  const before = (await call('GET', '/settings')).json;
+  try {
+    // the agents and the hub's settings
+    const agents = (await hub('hub_agents')).text;
+    assert.match(agents, /^# Agents\n- opencode \(/);
+    assert.match(agents, /# Hub settings\n- new sessions start in: /);
+    const set = await hub('hub_settings_update', { sessionInstructions: 'Answer briefly.' });
+    assert.deepEqual((await lastCard()).hub.lines, ['instructions for every session: Answer briefly.']);
+    assert.match((await allow(set)).text, /^The hub's settings are changed/);
+    assert.equal((await call('GET', '/settings')).json.sessionInstructions, 'Answer briefly.');
+    assert.equal((await hub('hub_settings_update', { defaultPermission: 'yolo' })).isError, true);
+    assert.equal((await hub('hub_settings_update', {})).isError, true);
+
+    // skills: written for the agents, listed, read back, taken away from one
+    const create = await hub('hub_skill_create', { name: 'tool-skill', description: 'Use it to test', body: '# Steps\nDo it.', agents: ['claude-code'] });
+    assert.deepEqual((await lastCard()).hub.lines, ['Use it to test', 'for: claude-code', '2 lines of instructions']);
+    assert.match((await allow(create)).text, /^Wrote the skill tool-skill for claude-code/);
+    assert.match((await hub('hub_skills')).text, /- tool-skill — Use it to test — claude-code/);
+    assert.match((await hub('hub_skills', { skill: 'tool-skill' })).text, /# Steps\nDo it\./);
+    const off = await hub('hub_skill_connect', { skill: 'tool-skill', agent: 'claude-code', remove: true });
+    assert.equal((await lastCard()).hub.title, 'Take the skill tool-skill away from claude-code');
+    assert.equal((await allow(off)).text, 'claude-code no longer has tool-skill.');
+    assert.equal((await hub('hub_skill_connect', { skill: 'x', agent: 'nope' })).isError, true);
+
+    // an agent's rules files: listed, read, rewritten
+    const rules = (await hub('hub_rules', { agent: 'claude-code' })).text;
+    assert.match(rules, /^# Rules files of claude-code\n- \//);
+    const path = rules.split('\n')[1]!.slice(2).split(' — ')[0]!;
+    const write = await hub('hub_rules_write', { agent: 'claude-code', path, content: 'Be careful.\n' });
+    assert.equal((await lastCard()).hub.lines[0], path);
+    assert.match((await allow(write)).text, /^Wrote /);
+    assert.equal((await hub('hub_rules', { agent: 'claude-code', path })).text, 'Be careful.\n');
+    assert.equal((await hub('hub_rules_write', { agent: 'claude-code', path: '/etc/passwd', content: 'x' })).isError, true, 'only a listed rules file');
+
+    // projects and groups
+    assert.match((await allow(await hub('hub_project_create', { name: 'tool-made' }))).text, /^Created the project tool-made \(/);
+    assert.ok((await call('GET', '/projects')).json.some((p: any) => p.name === 'tool-made'));
+    const group = await hub('hub_group_create', { name: 'Tool group', description: 'One product', projects: ['tool-made'] });
+    assert.deepEqual((await lastCard()).hub.lines, ['One product', 'projects: tool-made']);
+    assert.equal((await allow(group)).text, 'Created the group Tool group.');
+    assert.match((await allow(await hub('hub_group_members', { group: 'Tool group', remove: ['tool-made'] }))).text, /^The group Tool group has no projects now/);
+    assert.match((await hub('hub_group_members', { group: 'nope', add: ['x'] })).text, /^No group nope/);
+    const clone = await hub('hub_project_clone', { url: 'https://example.invalid/team/tool-clone.git' });
+    assert.equal((await lastCard()).hub.title, 'Clone a repository as a new project');
+    assert.match((await allow(clone)).text, /^Cloning \(Clone tool-clone\)/);
+  } finally {
+    await call('PUT', '/settings', { sessionInstructions: before.sessionInstructions });
+    await call('DELETE', `/sessions/${s.id}`);
+    for (const g of (await call('GET', '/groups')).json) if (g.name === 'Tool group') await call('DELETE', `/groups/${g.id}`);
   }
 });
 

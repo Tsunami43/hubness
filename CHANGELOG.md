@@ -48,6 +48,11 @@ All notable changes to this project are documented here. The format follows
   too. Agents add them as well (`hub_mcp_catalog`, `hub_mcp_add`, `hub_mcp_bind`,
   `hub_mcp_set`…): the values a server needs are typed by the person on the approval card
   (or passed from the chat), and never reach the feed.
+- The rest of the hub for agents, on the same approval cards: the agents and the hub's
+  settings (`hub_agents`, `hub_settings_update`), skills across the agents (`hub_skills`,
+  `hub_skill_create`, `hub_skill_import` from a repository, `hub_skill_connect`), an agent's
+  own rules files (`hub_rules`, `hub_rules_write`), and projects and groups
+  (`hub_project_create`, `hub_project_clone`, `hub_group_create`, `hub_group_members`).
 
 ### Changed
 

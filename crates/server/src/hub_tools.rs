@@ -25,6 +25,9 @@ use crate::{AppState, catalog, runtime};
 
 type Args = Map<String, Value>;
 
+/// The rest of the hub: agents and settings, skills, rules, projects and groups.
+mod admin;
+
 // ---------- the list ----------
 
 fn str_prop(description: &str) -> Value {
@@ -50,8 +53,18 @@ fn props(pairs: Vec<(&str, Value)>, with_target: bool) -> Value {
     Value::Object(m)
 }
 
-/// The tools, as `tools/list` gives them (the same text as `hub-tools-spec.ts`).
+/// Every tool, as `tools/list` gives them: these, then the rest of the hub (`admin`).
 pub fn tools() -> Value {
+    let mut list = match base_tools() {
+        Value::Array(l) => l,
+        _ => vec![],
+    };
+    list.extend(admin::tools());
+    Value::Array(list)
+}
+
+/// The tools of this module (the same text as `hub-tools-spec.ts`).
+fn base_tools() -> Value {
     let connection = || str_prop("The connection: its name or id.");
     json!([
         {
@@ -1331,7 +1344,10 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
             });
             Ok(ask(state, session_id, info, run).await)
         }
-        other => Ok(HubToolResult::error(format!("Unknown hub tool {other}"))),
+        other => Ok(match admin::dispatch(state, session_id, other, a).await? {
+            Some(r) => r,
+            None => HubToolResult::error(format!("Unknown hub tool {other}")),
+        }),
     }
 }
 
@@ -1352,7 +1368,14 @@ mod tests {
     #[test]
     fn the_list_names_every_tool_once() {
         let names = tool_names("hub");
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 29);
         assert_eq!(names[0], "mcp__hub__hub_context");
+        assert_eq!(names.last().map(String::as_str), Some("mcp__hub__hub_group_members"));
+        let unique: HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        for t in tools().as_array().into_iter().flatten() {
+            assert!(t["description"].as_str().is_some_and(|d| d.len() > 30), "{}", t["name"]);
+            assert_eq!(t["inputSchema"]["type"], "object");
+        }
     }
 }

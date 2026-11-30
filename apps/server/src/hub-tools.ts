@@ -25,11 +25,14 @@ import { isActive, sessionFeed } from './runtime.ts';
 import { listSecrets } from './secrets.ts';
 import { createSsh, listSsh, setSshBindings, sshBindings, testSsh } from './ssh.ts';
 import { catalogLookup, mcpCatalog } from './mcp-catalog.ts';
+import { ADMIN_TOOLS, adminDispatch } from './hub-tools-admin.ts';
 import { bindMcpServer, createMcpServer, deleteMcpServer, findMcpServer, listMcpServers, mcpBindings, unbindMcpServer, updateMcpServer } from './project-mcp.ts';
 
 type Args = Record<string, unknown>;
 
-export { HUB_TOOLS } from './hub-tools-spec.ts';
+import { HUB_TOOLS as BASE_TOOLS } from './hub-tools-spec.ts';
+/** Every hub tool, as `tools/list` gives them. */
+export const hubTools = () => [...BASE_TOOLS, ...ADMIN_TOOLS];
 
 // ---------- finding things by name or id ----------
 
@@ -477,7 +480,9 @@ async function dispatch(sessionId: string, tool: string, a: Args): Promise<HubTo
         return `Removed ${x.name}.`;
       });
     }
-    default:
-      return { text: `Unknown hub tool ${tool}`, isError: true };
+    default: {
+      const r = await adminDispatch(tool, a, (info, run) => ask(sessionId, info, run));
+      return r ?? { text: `Unknown hub tool ${tool}`, isError: true };
+    }
   }
 }

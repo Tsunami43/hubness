@@ -88,7 +88,7 @@ v4): it is a development server, and its sandbox does not keep an agent away fro
 | Agents | Claude Code (stream-json, approvals, limits) | done |
 | Agents | Codex, OpenCode and Grok over ACP (load/resume, models, modes, client-side policy, provider retries) | done |
 | MCP | `hubness mcp`: the hub MCP server (`open_pane`, `close_pane`) attached to every agent session | done |
-| Hub tools | `hub_*` tools of `hubness mcp` (`hub_tools.rs`): `GET /sessions/:id/hub/tools`, `POST /sessions/:id/hub`, `GET /sessions/:id/hub/:requestId`; a change asks in the feed (approval with `hub`), `remember` allows its kind for the session | done |
+| Hub tools | `hub_*` tools of `hubness mcp` (`hub_tools.rs`, the agents / settings / skills / rules / projects / groups part in `hub_tools/admin.rs`): `GET /sessions/:id/hub/tools`, `POST /sessions/:id/hub`, `GET /sessions/:id/hub/:requestId`; a change asks in the feed (approval with `hub`), `remember` allows its kind for the session | done |
 | Context | system prompt: hub instructions, project, group, manifest | done |
 | Secrets | `/projects/:id/secrets` (same AES-256-GCM format and keys), passing them to agents | done |
 | Files | tree, read/write (conflict-safe), create/rename/delete, file list, browse, search (ripgrep + fallback), `/watch` SSE (inotify) | done |
