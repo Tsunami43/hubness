@@ -157,7 +157,7 @@ impl Screen for ReposTab {
             "x" => {
                 if let Some(p) = self.selected() {
                     ctx.confirm(
-                        &format!("remove:{}", p["id"].as_str().unwrap_or_default()),
+                        format!("remove:{}", p["id"].as_str().unwrap_or_default()),
                         "Remove from the group",
                         format!("Remove {} from the group? The project and its files stay.", p["name"].as_str().unwrap_or_default()),
                         false,

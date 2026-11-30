@@ -654,13 +654,13 @@ impl Screen for FilesTab {
             }
             "r" => {
                 if let Some(r) = self.selected().cloned() {
-                    ctx.prompt(&format!("rename:{}", r.entry.path), format!("Rename / move {}", r.entry.path), r.entry.path.clone());
+                    ctx.prompt(format!("rename:{}", r.entry.path), format!("Rename / move {}", r.entry.path), r.entry.path.clone());
                 }
             }
             "x" => {
                 if let Some(r) = self.selected().cloned() {
                     let what = if r.entry.dir { "folder and everything in it" } else { "file" };
-                    ctx.confirm(&format!("delete:{}", r.entry.path), "Delete", format!("Delete the {what} {}?", r.entry.path), true);
+                    ctx.confirm(format!("delete:{}", r.entry.path), "Delete", format!("Delete the {what} {}?", r.entry.path), true);
                 }
             }
             "R" => {

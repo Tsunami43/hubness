@@ -244,7 +244,7 @@ impl Screen for Connections {
             ("x", Some(c)) => {
                 let name = c["name"].as_str().unwrap_or_default();
                 ctx.confirm(
-                    &format!("delete:{}", c["id"].as_str().unwrap_or_default()),
+                    format!("delete:{}", c["id"].as_str().unwrap_or_default()),
                     "Delete the SSH connection",
                     format!("Delete {name}? Its key is gone for good and projects lose the connection."),
                     true,
@@ -528,7 +528,7 @@ impl Screen for Bindings {
                     let id = b["connection"]["id"].as_str().unwrap_or_default().to_string();
                     let note = b["note"].as_str().unwrap_or_default().to_string();
                     ctx.prompt(
-                        &format!("note:{id}"),
+                        format!("note:{id}"),
                         format!("What {} is for here (agents read it)", b["connection"]["name"].as_str().unwrap_or_default()),
                         note,
                     );

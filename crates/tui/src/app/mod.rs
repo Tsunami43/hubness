@@ -11,7 +11,7 @@ use ratatui::layout::{Position, Rect};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::core::{Action, AppEvent, Ctx, Handled, Hit, Modal, Request, Route, Screen, ScreenId, Shared, next_screen_id};
+use crate::core::{Action, AppEvent, Ctx, Handled, Hit, Modal, Reply, Request, Route, Screen, ScreenId, Shared, next_screen_id};
 use crate::keymap::{self, Cmd, Lookup};
 use crate::login::{LoginEvent, LoginForm};
 use crate::screens;
@@ -196,7 +196,7 @@ impl App {
         items.push(("add".into(), "Add a hub…".into()));
         self.modal = Some((
             APP,
-            Modal::Pick { title: "Switch hub".into(), items, filter: String::new(), selected: 0, key: "hubs".into() },
+            Modal::Pick { title: "Switch hub".into(), items, filter: String::new(), selected: 0, key: Reply::from("hubs") },
             TextInput::default(),
         ));
     }
@@ -451,6 +451,10 @@ impl App {
             AppEvent::Task { screen: APP, key, result } => self.on_shared(&key, result),
             AppEvent::Task { screen, key, result } => {
                 self.with_screen_id(screen, |s, ctx| s.on_task(&key, result, ctx));
+            }
+            AppEvent::Msg { screen: APP, .. } => {}
+            AppEvent::Msg { screen, msg } => {
+                self.with_screen_id(screen, |s, ctx| s.on_msg(msg, ctx));
             }
             AppEvent::Stream { screen: APP, msg, .. } => self.on_global(&msg),
             AppEvent::Stream { screen, key, msg } => {
@@ -883,7 +887,7 @@ impl App {
         }
         self.modal = Some((
             APP,
-            Modal::Pick { title: "Go to".into(), items, filter: String::new(), selected: 0, key: "jump".into() },
+            Modal::Pick { title: "Go to".into(), items, filter: String::new(), selected: 0, key: Reply::from("jump") },
             TextInput::default(),
         ));
     }
@@ -923,7 +927,7 @@ impl App {
         }
         self.modal = Some((
             APP,
-            Modal::Pick { title: ":".into(), items, filter: String::new(), selected: 0, key: "palette".into() },
+            Modal::Pick { title: ":".into(), items, filter: String::new(), selected: 0, key: Reply::from("palette") },
             TextInput::default(),
         ));
     }
@@ -965,17 +969,17 @@ impl App {
 
     fn modal_key(&mut self, k: KeyEvent) {
         let Some((owner, modal, mut input)) = self.modal.take() else { return };
-        let mut answer: Option<(String, Value)> = None;
+        let mut answer: Option<(Reply, Value)> = None;
         let mut keep = None;
         // a live filter's text so far, sent to its screen while the prompt stays open
-        let mut live: Option<(String, String)> = None;
+        let mut live: Option<(Reply, String)> = None;
         match modal {
             Modal::Input { title, value, key, secret, multiline } => match input.on_key(k) {
                 InputEvent::Submit => answer = Some((key, Value::String(input.value()))),
                 // a live filter goes back to what it was
-                InputEvent::Cancel if is_live_filter(&key) => answer = Some((key, Value::String(value))),
+                InputEvent::Cancel if key.is_live() => answer = Some((key, Value::String(value))),
                 InputEvent::Cancel => answer = Some((key, Value::Null)),
-                InputEvent::Changed if is_live_filter(&key) => {
+                InputEvent::Changed if key.is_live() => {
                     live = Some((key.clone(), input.value()));
                     keep = Some(Modal::Input { title, value, key, secret, multiline });
                 }
@@ -1039,7 +1043,7 @@ impl App {
             self.modal = Some((owner, m, input));
         }
         if let Some((key, text)) = live {
-            self.with_screen_id(owner, |s, ctx| s.on_task(&key, Ok(Value::String(text)), ctx));
+            self.answer(owner, &key, Value::String(text));
         }
         if let Some((key, value)) = answer {
             if owner == APP {
@@ -1061,9 +1065,17 @@ impl App {
                     self.switch_hub(url);
                 }
             } else {
-                self.with_screen_id(owner, |s, ctx| s.on_task(&key, Ok(value), ctx));
+                self.answer(owner, &key, value);
             }
         }
+    }
+
+    /// A modal's answer to the screen that opened it: a typed message or a keyed task result.
+    fn answer(&mut self, owner: ScreenId, key: &Reply, value: Value) {
+        match key.msg(value.clone()) {
+            Some(msg) => self.with_screen_id(owner, |s, ctx| s.on_msg(msg, ctx)),
+            None => self.with_screen_id(owner, |s, ctx| s.on_task(key.key().unwrap_or_default(), Ok(value), ctx)),
+        };
     }
 
     /// Where a session lives: its project, group, or the chats.
@@ -1085,9 +1097,9 @@ fn filtered<'a>(items: &'a [(String, String)], filter: &str) -> Vec<(&'a (String
 /// A prompt that filters a list: the screen gets the text on every key (`/` filters as
 /// you type), and Esc restores the filter it had. Keys are `filter` or `<what>-filter`,
 /// behind the prefixes of tabs (`tab2:filter`).
+#[cfg(test)]
 fn is_live_filter(key: &str) -> bool {
-    let own = key.rsplit(':').next().unwrap_or(key);
-    own == "filter" || own.ends_with("-filter")
+    Reply::from(key).is_live()
 }
 
 pub fn session_label(s: &Value, shared: &Shared) -> String {

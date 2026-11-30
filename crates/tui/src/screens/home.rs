@@ -163,7 +163,7 @@ impl Screen for Home {
             "x" => {
                 if let Some(s) = self.list.selected().and_then(|i| self.sessions(ctx).get(i).map(|s| (*s).clone())) {
                     ctx.confirm(
-                        &format!("delete:{}", s["id"].as_str().unwrap_or_default()),
+                        format!("delete:{}", s["id"].as_str().unwrap_or_default()),
                         "Delete the session",
                         format!("Delete “{}” for good?", s["title"].as_str().unwrap_or_default()),
                         true,

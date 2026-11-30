@@ -199,7 +199,7 @@ impl Projects {
         let name = p["name"].as_str().unwrap_or_default();
         if p["missing"] == true {
             ctx.confirm(
-                &format!("remove:{id}"),
+                format!("remove:{id}"),
                 "Remove the project",
                 format!("Remove “{name}” from the hub? Its folder is already gone."),
                 true,
@@ -208,7 +208,7 @@ impl Projects {
         }
         let path = p["path"].as_str().unwrap_or_default();
         ctx.pick(
-            &format!("remove-how:{id}"),
+            format!("remove-how:{id}"),
             format!("Remove “{name}”"),
             vec![
                 ("keep".into(), "Remove from the hub — the folder stays on disk".into()),
@@ -1031,7 +1031,7 @@ impl Projects {
                 Some("files") => {
                     let path = self.projects.iter().find(|p| p["id"] == arg).and_then(|p| p["path"].as_str()).unwrap_or_default();
                     let name = basename(path).to_string();
-                    ctx.prompt(&format!("remove-confirm:{arg}"), format!("Type “{name}” to delete {path} for good"), "");
+                    ctx.prompt(format!("remove-confirm:{arg}"), format!("Type “{name}” to delete {path} for good"), "");
                 }
                 _ => {}
             },

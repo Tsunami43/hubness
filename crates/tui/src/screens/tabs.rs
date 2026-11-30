@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde_json::Value;
 
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Screen};
 use crate::ui::Theme;
 
 pub struct Tab {
@@ -86,6 +86,19 @@ impl Tabs {
                 None
             }
             None => Some(result),
+        }
+    }
+
+    /// Route a typed message to the tab that started its job; `Some` when it is the
+    /// container's own.
+    pub fn on_msg(&mut self, mut msg: Msg, ctx: &mut Ctx) -> Option<Msg> {
+        match Self::route(&msg.route) {
+            Some((i, rest)) => {
+                msg.route = rest;
+                self.call(i, ctx, |s, c| s.on_msg(msg, c));
+                None
+            }
+            None => Some(msg),
         }
     }
 
@@ -311,5 +324,47 @@ mod tests {
         t.on_key(alt(KeyCode::Tab), &mut ctx);
         assert_eq!(t.active, 1);
         assert_eq!(keys.borrow().len(), 2);
+    }
+
+    /// A tab that records the typed messages it gets (its own type: `u32`).
+    struct Inbox {
+        id: usize,
+        got: std::rc::Rc<std::cell::RefCell<Vec<(usize, u32)>>>,
+    }
+
+    impl Screen for Inbox {
+        fn title(&self) -> String {
+            "inbox".into()
+        }
+        fn draw(&mut self, _f: &mut Frame, _area: Rect, _ctx: &Ctx) {}
+        fn on_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+            Handled::No
+        }
+        fn on_msg(&mut self, msg: Msg, _ctx: &mut Ctx) {
+            assert_eq!(msg.route, "", "the tab sees its messages without the prefix");
+            if let Ok(n) = msg.take::<u32>() {
+                self.got.borrow_mut().push((self.id, n));
+            }
+        }
+    }
+
+    #[test]
+    fn typed_messages_find_their_tab() {
+        let mut ctx = test_ctx();
+        let got = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let list = (0..3).map(|id| Tab::new(format!("t{id}"), "t", Box::new(Inbox { id, got: got.clone() }) as Box<dyn Screen>)).collect();
+        let mut t = Tabs::new(list);
+        assert!(t.on_msg(Msg::new("tab2:", 7u32), &mut ctx).is_none());
+        assert!(t.on_msg(Msg::new(Tabs::prefix(0), 8u32), &mut ctx).is_none());
+        // a message without a tab prefix is the container's own
+        let own = t.on_msg(Msg::new("", 9u32), &mut ctx).expect("the container's");
+        assert_eq!(own.take::<u32>().ok(), Some(9));
+        assert_eq!(*got.borrow(), [(2, 7), (0, 8)]);
+        // a modal answer comes back the same way: the reply remembers the tab that asked
+        t.call(1, &mut ctx, |_, c| c.confirm(crate::core::Reply::yes(|yes| if yes { 1u32 } else { 0 }), "t", "m", false));
+        let Some(crate::core::Request::Modal(crate::core::Modal::Confirm { key, .. })) = ctx.requests.pop() else { panic!("a confirm") };
+        let answer = key.msg(Value::Bool(true)).expect("a typed reply");
+        assert!(t.on_msg(answer, &mut ctx).is_none());
+        assert_eq!(got.borrow().last(), Some(&(1, 1)));
     }
 }

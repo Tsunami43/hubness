@@ -6,18 +6,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::clipboard::InternalClipboard;
 use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, LineNumbers, Lines, SyntaxHighlighter};
-use hubness_client::Method;
 use hubness_core::{ExtensionScope, HarnessExtensions, RulesFileContent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
-use serde_json::{Value, json};
 
 use super::kit::{Nav, click_items, click_select, clicked_row, s};
-use super::session::enc;
-use crate::core::{Action, Ctx, Handled, decode};
+use crate::core::{Action, Ctx, Handled, Reply};
 use crate::ui::{Theme, block};
 
 /// The sections after the overview, with their keys in the extensions response.
@@ -96,6 +93,17 @@ fn items_of(ext: &HarnessExtensions, section: usize) -> Vec<Item> {
     }
 }
 
+/// What comes back to the view: its loads and saves, and the answers of its prompts.
+pub enum ExtTask {
+    Loaded(anyhow::Result<HarnessExtensions>),
+    /// The picked project (`<id>\u{1f}<name>`, `""` for none); `None` when cancelled.
+    Project(Option<String>),
+    RulesOpened(anyhow::Result<RulesFileContent>),
+    RulesSaved(anyhow::Result<RulesFileContent>),
+    EditorCommand(Option<String>),
+    Discard(bool),
+}
+
 pub struct ExtView {
     kind: String,
     data: Option<HarnessExtensions>,
@@ -111,13 +119,15 @@ impl ExtView {
         Self { kind: kind.to_string(), data: None, error: None, nav: Nav::default(), project: None, editor: None, loaded: false }
     }
 
-    fn project_query(&self, first: bool) -> String {
-        self.project.as_ref().map(|(id, _)| format!("{}project={}", if first { '?' } else { '&' }, enc(id))).unwrap_or_default()
+    /// The kind and the picked project, for a call in the background.
+    fn scope(&self) -> (String, Option<String>) {
+        (self.kind.clone(), self.project.as_ref().map(|(id, _)| id.clone()))
     }
 
     pub fn load(&mut self, ctx: &Ctx) {
         self.loaded = true;
-        ctx.get("ext", format!("/harness/{}/extensions{}", self.kind, self.project_query(true)));
+        let (kind, project) = self.scope();
+        ctx.call(move |c| async move { c.extensions(&kind, project.as_deref()).await }, ExtTask::Loaded);
     }
 
     pub fn editing(&self) -> bool {
@@ -136,17 +146,14 @@ impl ExtView {
 
     fn open_rules(&self, ctx: &mut Ctx) {
         let Some(r) = self.nav.selected().and_then(|i| self.items(1).get(i).cloned()) else { return };
-        ctx.get("rules-open", format!("/harness/{}/rules?path={}{}", self.kind, enc(&r.path), self.project_query(false)));
+        let (kind, project) = self.scope();
+        ctx.call(move |c| async move { c.rules(&kind, &r.path, project.as_deref()).await }, ExtTask::RulesOpened);
     }
 
     fn save(&self, ctx: &mut Ctx) {
         let Some(ed) = &self.editor else { return };
-        ctx.send(
-            "rules-saved",
-            Method::PUT,
-            format!("/harness/{}/rules?path={}{}", self.kind, enc(&ed.path), self.project_query(false)),
-            json!({ "content": ed.text() }),
-        );
+        let ((kind, project), path, content) = (self.scope(), ed.path.clone(), ed.text());
+        ctx.call(move |c| async move { c.save_rules(&kind, &path, &content, project.as_deref()).await }, ExtTask::RulesSaved);
     }
 
     fn details(&self, section: usize, ctx: &mut Ctx) {
@@ -201,7 +208,7 @@ impl ExtView {
                         .filter(|p| p["kind"] == "normal")
                         .map(|p| (format!("{}\u{1f}{}", s(&p["id"], ""), s(&p["name"], "")), s(&p["name"], "").to_string())),
                 );
-                ctx.pick("ext-project", "Show a project's extensions too", items);
+                ctx.pick(Reply::text(ExtTask::Project), "Show a project's extensions too", items);
             }
             _ => return false,
         }
@@ -249,10 +256,10 @@ impl ExtView {
         let normal = self.editor.as_ref().is_some_and(|e| e.state.mode == EditorMode::Normal);
         match k.code {
             KeyCode::Char('s') if ctrl => self.save(ctx),
-            KeyCode::Char(':') if normal => ctx.prompt("ext-editor-cmd", ":", ""),
+            KeyCode::Char(':') if normal => ctx.prompt(Reply::text(ExtTask::EditorCommand), ":", ""),
             KeyCode::Esc if normal => {
                 if self.editor.as_ref().is_some_and(RulesEditor::dirty) {
-                    ctx.confirm("ext-discard", "Unsaved changes", "Discard the unsaved changes of this file?", true);
+                    ctx.confirm(Reply::yes(ExtTask::Discard), "Unsaved changes", "Discard the unsaved changes of this file?", true);
                 } else {
                     self.editor = None;
                 }
@@ -291,51 +298,39 @@ impl ExtView {
         ])
     }
 
-    /// A task of this view; `true` when it was one.
-    pub fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) -> bool {
-        match key {
-            "ext" => match decode::<HarnessExtensions>(result) {
-                Ok(v) => {
-                    self.data = Some(v);
-                    self.error = None;
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            "ext-project" => {
-                if let Ok(Value::String(id)) = result {
-                    self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
-                    self.nav.reset();
-                    self.load(ctx);
-                }
+    pub fn on_msg(&mut self, task: ExtTask, ctx: &mut Ctx) {
+        match task {
+            ExtTask::Loaded(Ok(v)) => {
+                self.data = Some(v);
+                self.error = None;
             }
-            "rules-open" => {
-                if let Some(v) = ctx.parse::<RulesFileContent>(result) {
-                    self.editor = Some(RulesEditor::new(&v.path, &v.content));
-                    ctx.info("i / a / o type · Esc stops typing · :w or Ctrl+S saves · :q closes");
-                }
+            ExtTask::Loaded(Err(e)) => self.error = Some(e.to_string()),
+            ExtTask::Project(Some(id)) => {
+                self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
+                self.nav.reset();
+                self.load(ctx);
             }
-            "rules-saved" => {
-                if ctx.ok(result).is_some() {
-                    if let Some(ed) = &mut self.editor {
-                        ed.original = ed.text();
-                    }
-                    ctx.info("saved");
-                    self.load(ctx);
-                }
+            ExtTask::Project(None) => {}
+            ExtTask::RulesOpened(Ok(v)) => {
+                self.editor = Some(RulesEditor::new(&v.path, &v.content));
+                ctx.info("i / a / o type · Esc stops typing · :w or Ctrl+S saves · :q closes");
             }
-            "ext-editor-cmd" => {
-                if let Ok(Value::String(cmd)) = result {
-                    self.editor_command(&cmd, ctx);
+            ExtTask::RulesSaved(Ok(_)) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.original = ed.text();
                 }
+                ctx.info("saved");
+                self.load(ctx);
             }
-            "ext-discard" => {
-                if matches!(result, Ok(Value::Bool(true))) {
+            ExtTask::RulesOpened(Err(e)) | ExtTask::RulesSaved(Err(e)) => ctx.error(e),
+            ExtTask::EditorCommand(Some(cmd)) => self.editor_command(&cmd, ctx),
+            ExtTask::EditorCommand(None) => {}
+            ExtTask::Discard(yes) => {
+                if yes {
                     self.editor = None;
                 }
             }
-            _ => return false,
         }
-        true
     }
 
     /// A click on a row of the list; `true` when it was one.

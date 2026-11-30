@@ -13,7 +13,7 @@ pub mod settings;
 pub mod shell;
 
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Screen};
+use crate::core::{Action, Ctx, Handled, Msg, Screen};
 use crate::ui::Theme;
 
 pub struct GroupScreen {
@@ -73,6 +73,10 @@ impl Screen for GroupScreen {
         {
             self.group = v;
         }
+    }
+
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        self.tabs.on_msg(msg, ctx);
     }
 
     fn on_stream(&mut self, key: &str, msg: Value, ctx: &mut Ctx) {

@@ -77,7 +77,7 @@ impl App {
         let (mode, color) = if self.modal.is_some() {
             if matches!(self.modal, Some((_, Modal::Pick { ref key, .. }, _)) if key == "palette") {
                 ("COMMAND", t.warn)
-            } else if matches!(self.modal, Some((_, Modal::Input { ref key, .. }, _)) if is_live_filter(key)) {
+            } else if matches!(self.modal, Some((_, Modal::Input { ref key, .. }, _)) if key.is_live()) {
                 ("FILTER", t.ok)
             } else {
                 ("PROMPT", t.magenta)
@@ -299,7 +299,7 @@ impl App {
 fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
     let t = Theme::get();
     match modal {
-        Modal::Input { title, key, .. } if is_live_filter(key) => {
+        Modal::Input { title, key, .. } if key.is_live() => {
             // a live filter sits at the bottom, like Vim's `/`, so the list stays in view
             let h = 3.min(area.height);
             let r = Rect { x: area.x, y: area.y + area.height - h, width: area.width, height: h };

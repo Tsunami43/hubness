@@ -23,7 +23,7 @@ pub mod shell;
 pub mod termpane;
 
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Screen};
+use crate::core::{Action, Ctx, Handled, Msg, Screen};
 use crate::ui::Theme;
 
 pub struct ProjectScreen {
@@ -138,6 +138,11 @@ impl Screen for ProjectScreen {
         {
             self.project = v;
         }
+        self.follow_opener(ctx);
+    }
+
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        self.tabs.on_msg(msg, ctx);
         self.follow_opener(ctx);
     }
 
