@@ -3,9 +3,9 @@
 //
 //   node crates/server/build/languages.mjs     (after pnpm install)
 //
-// The lookup tables are resolved here exactly like languages.ts builds them at startup
-// (extension rank, PREFER overrides, file names), so the Rust side only does lookups.
-// Keep PREFER in sync with apps/server/src/languages.ts.
+// The lookup tables (extension rank, PREFER overrides, file names) are imported from
+// languages.ts itself, so both servers resolve languages from one source and the Rust side
+// only does lookups.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -15,48 +15,7 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const require = createRequire(join(repo, 'apps/server/package.json'));
 const entry = require.resolve('linguist-languages');
 const pkg = JSON.parse(readFileSync(join(dirname(entry), 'package.json'), 'utf8'));
-const linguist = await import(pathToFileURL(entry).href);
-
-const LANGS = Object.values(linguist).filter((l) => l && typeof l === 'object' && 'type' in l);
-const PREFER = {
-  '.ts': 'TypeScript',
-  '.h': 'C',
-  '.m': 'Objective-C',
-  '.pl': 'Perl',
-  '.pm': 'Perl',
-  '.r': 'R',
-  '.cs': 'C#',
-  '.fs': 'F#',
-  '.rs': 'Rust',
-  '.sql': 'SQL',
-  '.md': 'Markdown',
-  '.v': 'Verilog',
-  '.inc': 'PHP',
-  '.cls': 'Apex',
-  '.l': 'Lex',
-  '.mod': 'Modula-2',
-  '.toc': 'TeX',
-  '.html': 'HTML',
-  '.json': 'JSON',
-  '.yml': 'YAML',
-  '.yaml': 'YAML',
-};
-
-const byExt = new Map();
-const byName = new Map();
-const rank = (l) => (l.type === 'programming' ? 0 : l.type === 'markup' ? 1 : 2);
-for (const l of LANGS) {
-  for (const e of l.extensions ?? []) {
-    const key = e.toLowerCase();
-    const cur = byExt.get(key);
-    if (!cur || rank(l) < rank(cur)) byExt.set(key, l);
-  }
-  for (const f of l.filenames ?? []) byName.set(f, l);
-}
-for (const [ext, name] of Object.entries(PREFER)) {
-  const l = LANGS.find((x) => x.name === name);
-  if (l) byExt.set(ext, l);
-}
+const { byExt, byName } = await import(pathToFileURL(join(repo, 'apps/server/src/languages.ts')).href);
 
 // only programming and markup languages are counted; the others still stop the lookup
 const counted = (l) => l.type === 'programming' || l.type === 'markup';
