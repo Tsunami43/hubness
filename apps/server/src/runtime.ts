@@ -202,7 +202,7 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
       setSessionStatus(sessionId, st);
     },
     setAgentSessionId(id) {
-      if (session!.agentSessionId === id) return;
+      if (turn.retired || session!.agentSessionId === id) return;
       session = sessions.update(sessionId, { agentSessionId: id })!;
     },
     history: () => events.list(sessionId),
