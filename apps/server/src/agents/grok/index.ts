@@ -1,14 +1,14 @@
 import { shq } from '../../terminal.ts';
-import { action, cachedLatest, configIn, notFound, parseVersion, runCli, versionInfo } from '../kit.ts';
+import { action, cachedLatest, configIn, HARNESS_NONE, notFound, parseVersion, runCli, versionInfo } from '../kit.ts';
 import type { AgentModule } from '../types.ts';
 import { grokExtensions, grokHome, grokMcp } from './extensions.ts';
-import { GROK_BIN, grokAdapter, grokLoggedIn, grokModels, grokVersion } from './adapter.ts';
+import { GROK_BIN, GROK_LABEL, grokAdapter, grokLoggedIn, grokModels, grokVersion } from './adapter.ts';
 
 const KIND = 'grok';
 
 export const grokModule: AgentModule = {
   kind: KIND,
-  label: 'Grok CLI',
+  label: GROK_LABEL,
   adapter: grokAdapter,
   modelStyle: 'search',
   async status() {
@@ -35,8 +35,7 @@ export const grokModule: AgentModule = {
       : null;
     const bin = shq(GROK_BIN);
     return {
-      kind: KIND,
-      label: 'Grok CLI',
+      ...HARNESS_NONE,
       protocol: 'acp',
       pinned: false,
       version: versionInfo(installed, latest, installed ? 'grok installer' : '—', installed ? `${bin} update` : null),
@@ -46,12 +45,7 @@ export const grokModule: AgentModule = {
       accounts: installed ? [{ id: 'grok', label: 'grok.com', detail: loggedIn ? 'session' : null, loggedIn, active: true }] : [],
       auth: { loggedIn, method: loggedIn ? 'grok.com account' : null },
       accountMode: 'single',
-      limits: null,
-      limitsAsOf: null,
       models: grokModels().map((id) => ({ id, label: id })),
-      defaultModel: null,
-      defaultModelEdit: null,
-      usage: null,
     };
   },
   statePaths: () => [grokHome()],

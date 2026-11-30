@@ -3,6 +3,7 @@ import { Eye, GitBranch, Plus, Trash2 } from 'lucide-react';
 import type { AgentKind, SkillAgentInfo, SkillContent, SkillImportPreview, SkillRow, SkillsResponse } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { useAction, useApi } from '../../lib/query';
+import { fmtSize } from '../../lib/format';
 import { AgentIcon } from '../../components/AgentIcon';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { confirmDialog } from '../../components/Confirm';
@@ -226,7 +227,7 @@ function SkillViewer({ target, project, onClose }: { target: { name: string; age
               {shown.files.map((f) => (
                 <li key={f.path} className="flex gap-3">
                   <span className="min-w-0 flex-1 truncate">{f.path}</span>
-                  <span>{f.size < 1024 ? `${f.size} B` : `${(f.size / 1024).toFixed(1)} KB`}</span>
+                  <span>{fmtSize(f.size)}</span>
                 </li>
               ))}
             </ul>

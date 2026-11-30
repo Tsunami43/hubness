@@ -4,6 +4,7 @@ import type { ModelOption } from '@hubness/shared';
 import { childEnv } from '../../config.ts';
 import { kv } from '../../db/index.ts';
 import { CLAUDE_BIN } from './accounts.ts';
+import type { Json } from '../kit.ts';
 
 /**
  * Claude Code models as the CLI itself lists them (the /model picker): the `initialize`
@@ -18,8 +19,6 @@ const FALLBACK: ModelOption[] = [
   { id: 'sonnet', label: 'Sonnet' },
   { id: 'haiku', label: 'Haiku' },
 ];
-
-type Json = Record<string, any>;
 
 function readModels(): Promise<ModelOption[] | null> {
   return new Promise((resolve) => {

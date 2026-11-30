@@ -512,9 +512,6 @@ export async function closeSessionBrowser(hubSession: string) {
   await chrome?.cdp.send('Target.closeTarget', { targetId: p.targetId }).catch(() => {});
 }
 
-/** How many pages the agents have open (tests). */
-export const openPages = () => pages.size;
-
 export function shutdownBrowser() {
   pages.clear();
   chrome?.proc.kill();

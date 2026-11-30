@@ -6,6 +6,7 @@ import { recordClaudeLimits } from './harness.ts';
 import { CLAUDE_BIN, claudeProfile, profileEnv } from './accounts.ts';
 import { stopNotice, type AgentAdapter, type RunContext, type RunHandle, type StopReason } from '../types.ts';
 import { isModelImage } from '../../attachments.ts';
+import { truncateOutput, type Json } from '../kit.ts';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -17,10 +18,6 @@ import { runtimeBase } from '../../ssh.ts';
  * control_request/can_use_tool on stdout and control_response on stdin
  * (`--permission-prompt-tool stdio`). Resume — `--resume <session_id>`.
  */
-
-const OUTPUT_LIMIT = 20_000;
-
-type Json = Record<string, any>;
 
 function buildArgs(ctx: RunContext, mcpFile: string | null): string[] {
   const a = ctx.session.agent;
@@ -66,7 +63,7 @@ function stringifyToolOutput(content: unknown): string {
       .map((c: Json) => (c?.type === 'text' ? c.text : c?.type === 'image' ? '[image]' : JSON.stringify(c)))
       .join('\n');
   else s = JSON.stringify(content ?? '');
-  return s.length > OUTPUT_LIMIT ? s.slice(0, OUTPUT_LIMIT) + '\n… (truncated)' : s;
+  return truncateOutput(s);
 }
 
 export const claudeAdapter: AgentAdapter = {

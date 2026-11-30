@@ -31,7 +31,7 @@ export function harnessOne(kind: string, refresh = false): Promise<{ info: Harne
     agentsCache = null;
   }
   const data = agent.harness(refresh).then(
-    (info) => ({ info, checkedAt: new Date().toISOString() }),
+    (info) => ({ info: { kind: agent.kind, label: agent.label, ...info }, checkedAt: new Date().toISOString() }),
     (e) => {
       cache.delete(kind);
       throw e;

@@ -12,6 +12,14 @@ import { shq } from '../terminal.ts';
 
 export type Json = Record<string, any>;
 
+const OUTPUT_LIMIT = 20_000;
+
+/** A tool's output for the event feed, cut to OUTPUT_LIMIT characters. */
+export const truncateOutput = (s: string) => (s.length > OUTPUT_LIMIT ? s.slice(0, OUTPUT_LIMIT) + '\n… (truncated)' : s);
+
+/** Harness fields an agent without account, limits, default model or usage data leaves empty. */
+export const HARNESS_NONE = { auth: null, limits: null, limitsAsOf: null, defaultModel: null, defaultModelEdit: null, usage: null } as const;
+
 /** Run a CLI with stdin closed (otherwise some CLIs wait for input and print nothing). null — failed or timed out. */
 export function runCli(cmd: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<string | null> {
   return new Promise((resolve) => {

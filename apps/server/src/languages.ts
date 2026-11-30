@@ -2,67 +2,18 @@ import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import * as linguist from 'linguist-languages';
+import type { RepoLanguage } from '@hubness/shared';
 import { SAFE_GIT_ARGS } from './git.ts';
+import { byExt, byName, type Lang } from './languages-table.ts';
 
 /**
  * Repository languages — like the language bar on GitHub (GitHub Linguist data:
  * extensions, file names, colors). We count bytes of git-tracked files;
  * like Linguist, we count only programming and markup languages,
- * skipping vendor/build/documentation. Ambiguous extensions are resolved by a
- * preference table (Linguist resolves them with content heuristics).
+ * skipping vendor/build/documentation. The lookup tables are in languages-table.ts.
  */
 
-export interface RepoLanguage {
-  name: string;
-  color: string | null;
-  percent: number;
-}
-
 const run = promisify(execFile);
-
-type Lang = { name: string; type: string; color?: string; extensions?: string[]; filenames?: string[] };
-const LANGS = Object.values(linguist as unknown as Record<string, Lang>).filter((l) => l && typeof l === 'object' && 'type' in l);
-
-const PREFER: Record<string, string> = {
-  '.ts': 'TypeScript',
-  '.h': 'C',
-  '.m': 'Objective-C',
-  '.pl': 'Perl',
-  '.pm': 'Perl',
-  '.r': 'R',
-  '.cs': 'C#',
-  '.fs': 'F#',
-  '.rs': 'Rust',
-  '.sql': 'SQL',
-  '.md': 'Markdown',
-  '.v': 'Verilog',
-  '.inc': 'PHP',
-  '.cls': 'Apex',
-  '.l': 'Lex',
-  '.mod': 'Modula-2',
-  '.toc': 'TeX',
-  '.html': 'HTML',
-  '.json': 'JSON',
-  '.yml': 'YAML',
-  '.yaml': 'YAML',
-};
-
-const byExt = new Map<string, Lang>();
-const byName = new Map<string, Lang>();
-const rank = (l: Lang) => (l.type === 'programming' ? 0 : l.type === 'markup' ? 1 : 2);
-for (const l of LANGS) {
-  for (const e of l.extensions ?? []) {
-    const key = e.toLowerCase();
-    const cur = byExt.get(key);
-    if (!cur || rank(l) < rank(cur)) byExt.set(key, l);
-  }
-  for (const f of l.filenames ?? []) byName.set(f, l);
-}
-for (const [ext, name] of Object.entries(PREFER)) {
-  const l = LANGS.find((x) => x.name === name);
-  if (l) byExt.set(ext, l);
-}
 
 // like Linguist's vendor.yml/documentation.yml (abridged)
 const SKIP = /(^|\/)(node_modules|vendor|third[_-]party|dist|build|out|target|\.yarn|bower_components|Pods|docs?|documentation)\/|\.min\.(js|css)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|go\.sum|composer\.lock|Gemfile\.lock|poetry\.lock)$/i;

@@ -60,6 +60,7 @@ import type {
   UnitInfo,
   VoiceSettings,
   VoiceSettingsInput,
+  PasswordChange,
 } from '@hubness/shared';
 
 import { t } from '../i18n';
@@ -296,5 +297,5 @@ export const api = {
     return (data as { text: string }).text;
   },
   /** The account's new password; ends its other sessions. */
-  changePassword: (body: { currentPassword: string; password: string }) => req<{ ok: true }>('PUT', '/auth/password', body),
+  changePassword: (body: PasswordChange) => req<{ ok: true }>('PUT', '/auth/password', body),
 };

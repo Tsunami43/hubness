@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, CircleAlert, CircleCheck, Download, Hammer, Square, Trash2 } from 'lucide-react';
-import type { JobInfo, JobStreamMsg, VoiceProvider, VoiceSettings, VoiceSettingsInput } from '@hubness/shared';
+import type { JobInfo, VoiceProvider, VoiceSettings, VoiceSettingsInput } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { fmtSize } from '../../lib/format';
 import { useVoiceSettings } from '../../lib/voice';
-import { liveStream } from '../../lib/stream';
+import { plainTail, useJobFollow } from '../../lib/jobFollow';
 import { Button, ErrorLine, Field, IconButton, Layer, Spinner } from '../../components/ui';
 import { Select } from '../../components/Select';
 import { sheetTermSize } from '../../components/Terminal';
@@ -215,19 +215,6 @@ function LocalSection({
   );
 }
 
-// eslint-disable-next-line no-control-regex
-const ANSI = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g;
-
-/** The last lines of a job's output as plain text (progress lines rewritten with \r keep their last state). */
-function tailLines(out: string, n: number) {
-  return out
-    .replace(ANSI, '')
-    .split('\n')
-    .map((l) => l.split('\r').filter(Boolean).pop() ?? '')
-    .filter((l) => l.trim())
-    .slice(-n);
-}
-
 const clock = (secs: number) => `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
 
 /** A step of setting up local voice input, each one a terminal job on the server. */
@@ -262,8 +249,9 @@ function Ring({ percent }: { percent: number | null }) {
 function SetupOverlay({ steps, onFinish }: { steps: Step[]; onFinish: () => void }) {
   const [index, setIndex] = useState(0);
   const [job, setJob] = useState<JobInfo | null>(null);
-  const out = useRef('');
-  const [lines, setLines] = useState<string[]>([]);
+  const { output, exit } = useJobFollow(job?.id ?? null);
+  // none while the step's job starts: the previous job's output is cleared only after that render
+  const lines = job ? plainTail(output, 14) : [];
   const [failed, setFailed] = useState<string | null>(null);
   const [secs, setSecs] = useState(0);
   const step = steps[index]!;
@@ -271,8 +259,6 @@ function SetupOverlay({ steps, onFinish }: { steps: Step[]; onFinish: () => void
   // start the current step's job
   useEffect(() => {
     let live = true;
-    out.current = '';
-    setLines([]);
     setJob(null);
     const size = sheetTermSize(24);
     (step.kind === 'download' ? api.voiceDownload(step.id, size) : api.voiceInstall(size)).then(
@@ -292,33 +278,14 @@ function SetupOverlay({ steps, onFinish }: { steps: Step[]; onFinish: () => void
 
   // follow it; on success choose the downloaded model and go on
   useEffect(() => {
-    if (!job) return;
-    let done = false;
-    const finish = (code: number | null) => {
-      if (done) return;
-      done = true;
-      stop();
-      if (code !== 0) return setFailed('');
-      void (async () => {
-        if (step.kind === 'download') await api.saveVoice({ localModel: step.id }).catch(() => {});
-        if (index + 1 < steps.length) setIndex(index + 1);
-        else onFinish();
-      })();
-    };
-    const stop = liveStream(`/api/jobs/${job.id}/stream`, (data) => {
-      const m = JSON.parse(data) as JobStreamMsg;
-      if (m.type === 'output') out.current += m.data;
-      else if (m.type === 'snapshot') out.current = m.output;
-      setLines(tailLines(out.current, 14));
-      if (m.type === 'exit') finish(m.code);
-      // the exit can fall between two connections: a (re)connect then finds the job already exited
-      else if (m.type === 'snapshot' && m.job.status === 'exited') finish(m.job.exitCode);
-    });
-    return () => {
-      done = true;
-      stop();
-    };
-  }, [job?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (exit === undefined) return;
+    if (exit !== 0) return setFailed('');
+    void (async () => {
+      if (step.kind === 'download') await api.saveVoice({ localModel: step.id }).catch(() => {});
+      if (index + 1 < steps.length) setIndex(index + 1);
+      else onFinish();
+    })();
+  }, [exit]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const title = step.kind === 'download' ? t('voice.downloading', { name: step.label }) : t('voice.building');
   const percent = step.kind === 'download' ? percentOf(lines.at(-1)) : null;
