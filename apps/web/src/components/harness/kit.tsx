@@ -310,8 +310,7 @@ export function FileViewer({
   );
 }
 
-/** The error text of a failed request. */
-export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export { errText } from '../../lib/action';
 
 /** An HTTP status in an API error, when the client puts it there (409 → replace?). */
 export const isConflict = (e: unknown) => e instanceof Error && 'status' in e && (e as { status?: number }).status === 409;

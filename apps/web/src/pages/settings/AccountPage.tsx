@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { LogOut, UserRound } from 'lucide-react';
 import { api } from '../../lib/api';
+import { useAction } from '../../lib/query';
 import { t } from '../../i18n';
 import { useAuth } from '../../components/AuthGate';
 import { Button, ErrorLine, Field, inputCls } from '../../components/ui';
@@ -32,27 +33,20 @@ function ChangePassword({ username }: { username: string }) {
   const [current, setCurrent] = useState('');
   const [password, setPassword] = useState('');
   const [repeat, setRepeat] = useState('');
-  const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const { run: change, busy, error, setError } = useAction(async () => {
+    setDone(false);
+    await api.changePassword({ currentPassword: current, password });
+    setCurrent('');
+    setPassword('');
+    setRepeat('');
+    setDone(true);
+  });
 
-  const submit = async (e: FormEvent) => {
+  const submit = (e: FormEvent) => {
     e.preventDefault();
     if (password !== repeat) return setError(t('auth.mismatch'));
-    setBusy(true);
-    setError(null);
-    setDone(false);
-    try {
-      await api.changePassword({ currentPassword: current, password });
-      setCurrent('');
-      setPassword('');
-      setRepeat('');
-      setDone(true);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    void change();
   };
 
   return (

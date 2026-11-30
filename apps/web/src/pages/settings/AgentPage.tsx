@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, TriangleAlert } from 'lucide-react';
 import type { PermissionMode } from '@hubness/shared';
 import { api } from '../../lib/api';
+import { useAction } from '../../lib/query';
 import { PERMISSION_MODES, permissionHint, permissionLabel } from '../../lib/format';
 import { publish, useHubSettings } from '../../lib/hubSettings';
 import { Button, ErrorLine, inputCls, Spinner } from '../../components/ui';
@@ -97,23 +98,13 @@ function InstructionsField({
   placeholder: string;
 }) {
   const [text, setText] = useState(initial);
-  const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const dirty = text.trim() !== initial.trim();
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      publish(await api.saveSettings({ [field]: text }));
-      setSaved(true);
-      setTimeout(() => setSaved(false), 1500);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: save, busy, error } = useAction(async () => {
+    publish(await api.saveSettings({ [field]: text }));
+    setSaved(true);
+    setTimeout(() => setSaved(false), 1500);
+  });
   return (
     <section>
       <h2 className="mb-1 font-semibold">{title}</h2>

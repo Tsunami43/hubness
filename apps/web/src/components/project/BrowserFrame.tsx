@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { PreviewLog, Session } from '@hubness/shared';
 import { api } from '../../lib/api';
+import { useAction } from '../../lib/query';
 import { setAskDraft } from '../../lib/askDraft';
 import { qrSvgPath } from '../../lib/qr';
 import { emptyLogs, isError, markSeen, mergeLogs, unseenErrors, type LogState } from '../../lib/previewLogs';
@@ -436,8 +437,6 @@ function SendToAgent({ projectId, initial, onClose, onNewChat }: { projectId: st
   const [sessions, setSessions] = useState<Session[] | null>(null);
   // null until the user picks (or the sessions arrive): then the newest session
   const [picked, setPicked] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     let stale = false;
@@ -458,19 +457,12 @@ function SendToAgent({ projectId, initial, onClose, onNewChat }: { projectId: st
   }, [projectId]);
   const target = picked ?? sessions?.[0]?.id ?? 'new';
 
-  const submit = async () => {
-    if (target === 'new') return onNewChat(text);
-    setBusy(true);
-    setError(null);
-    try {
-      await api.send(target, text);
-      onClose();
-      navigate(`/projects/${projectId}/s/${target}`);
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
-  };
+  const { run: send, busy, error } = useAction(async (sessionId: string) => {
+    await api.send(sessionId, text);
+    onClose();
+    navigate(`/projects/${projectId}/s/${sessionId}`);
+  });
+  const submit = () => (target === 'new' ? onNewChat(text) : send(target));
 
   return (
     <Sheet

@@ -2,11 +2,11 @@ import { useState } from 'react';
 import { Pencil, Plus } from 'lucide-react';
 import type { AgentKind, ExtensionScope, HarnessExtensions, RulesFileInfo } from '@hubness/shared';
 import { api } from '../../lib/api';
-import { useApi } from '../../lib/query';
+import { useAction, useApi } from '../../lib/query';
 import { useAgents } from '../../lib/agents';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { Button, ErrorLine, Sheet, Spinner } from '../../components/ui';
-import { AgentHeads, EmptyRow, ExtPage, FileViewer, errText, matches, useProjectParam } from '../../components/harness/kit';
+import { AgentHeads, EmptyRow, ExtPage, FileViewer, matches, useProjectParam } from '../../components/harness/kit';
 import { t } from '../../i18n';
 import type { MessageKey } from '../../i18n/en';
 
@@ -171,8 +171,6 @@ function RulesEditor({ target, project, onClose, onSaved }: { target: { agent: A
     staleTime: 0,
   });
   const [text, setText] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const loaded = data && data.path === target?.file.path ? data : undefined;
   const value = text ?? loaded?.content ?? '';
   const close = () => {
@@ -180,20 +178,12 @@ function RulesEditor({ target, project, onClose, onSaved }: { target: { agent: A
     setSaveError(null);
     onClose();
   };
-  const save = async () => {
-    if (!target) return;
-    setSaveError(null);
-    setBusy(true);
-    try {
-      await api.saveRulesFile(target.agent, target.file.path, value, project);
-      await onSaved();
-      close();
-    } catch (e) {
-      setSaveError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: saveFile, busy, error: saveError, setError: setSaveError } = useAction(async (to: NonNullable<typeof target>) => {
+    await api.saveRulesFile(to.agent, to.file.path, value, project);
+    await onSaved();
+    close();
+  });
+  const save = () => (target ? saveFile(target) : undefined);
   return (
     <Sheet
       open={target !== null}

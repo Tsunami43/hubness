@@ -3,7 +3,7 @@ import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-r
 import { AppWindow, Boxes, ExternalLink, GitBranch, GitPullRequest, KeyRound, MessagesSquare, Play, Plus, Server, Settings2, SquareTerminal, Trash2, X } from 'lucide-react';
 import type { ProjectDetail, RunState } from '@hubness/shared';
 import { api } from '../lib/api';
-import { useApi } from '../lib/query';
+import { useAction, useApi } from '../lib/query';
 import { RepoWorkspace, useDesktop, useGitByRepo, type Tool } from '../components/RepoWorkspace';
 import { MobileWorkspace, SimpleViewButton } from '../components/MobileWorkspace';
 import { useLocalStorage } from '../lib/hooks';
@@ -165,8 +165,6 @@ function ProjectSettings({ project, onSaved }: { project: ProjectDetail; onSaved
   const [instructions, setInstructions] = useState(project.instructions);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const nav = useNavigate();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   useEffect(() => {
     setName(project.name);
@@ -177,20 +175,12 @@ function ProjectSettings({ project, onSaved }: { project: ProjectDetail; onSaved
   }, [project]);
   const dirty = name !== project.name || description !== project.description || instructions !== project.instructions;
 
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await api.updateProject(project.id, { name, description, instructions });
-      onSaved();
-      setSaved(true);
-      setTimeout(() => setSaved(false), 1500);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: save, busy, error, setError } = useAction(async () => {
+    await api.updateProject(project.id, { name, description, instructions });
+    onSaved();
+    setSaved(true);
+    setTimeout(() => setSaved(false), 1500);
+  });
 
   const r = project.repo;
   return (
@@ -380,24 +370,14 @@ export function ProjectSessionPage() {
 function ProjectGroups({ project, onChanged }: { project: ProjectDetail; onChanged: () => void }) {
   const { data: all, reload } = useApi(['groups'], () => api.groups());
   const [name, setName] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const member = new Set(project.groups.map((g) => g.id));
   const others = (all ?? []).filter((g) => !member.has(g.id));
 
-  const change = async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await fn();
-      await reload();
-      onChanged();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: change, busy, error } = useAction(async (fn: () => Promise<unknown>) => {
+    await fn();
+    await reload();
+    onChanged();
+  });
   const setMembers = (groupId: string, add: boolean) => {
     const g = (all ?? []).find((x) => x.id === groupId);
     if (!g) return;

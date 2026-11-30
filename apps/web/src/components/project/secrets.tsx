@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { KeyRound, Trash2 } from 'lucide-react';
 import type { SecretInfo } from '@hubness/shared';
 import { api } from '../../lib/api';
+import { useAction } from '../../lib/query';
 import { t } from '../../i18n';
 import { Button, ErrorLine, IconButton, inputCls, Spinner } from '../ui';
 
@@ -10,28 +11,17 @@ export function SecretsPanel({ projectId }: { projectId: string }) {
   const [data, setData] = useState<{ secrets: SecretInfo[]; unreadable: string[]; keySource: 'env' | 'file' } | null>(null);
   const [name, setName] = useState('');
   const [value, setValue] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run: add, busy, error, setError } = useAction(async () => {
+    await api.setSecret(projectId, name.trim(), value);
+    setName('');
+    setValue('');
+    await load();
+  });
   const load = useCallback(() => api.secrets(projectId).then(setData, (e) => setError((e as Error).message)), [projectId]);
   useEffect(() => {
     setError(null);
     void load();
   }, [load]);
-
-  const add = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await api.setSecret(projectId, name.trim(), value);
-      setName('');
-      setValue('');
-      await load();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto p-3">

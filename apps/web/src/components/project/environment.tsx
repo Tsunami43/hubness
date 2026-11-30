@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Box, ShieldCheck, Trash2, Terminal as TerminalIcon } from 'lucide-react';
 import type { EnvironmentStatus } from '@hubness/shared';
 import { api } from '../../lib/api';
+import { useAction } from '../../lib/query';
 import { t } from '../../i18n';
 import { Button, ErrorLine, Field, inputCls, Spinner, Switch } from '../ui';
 
@@ -9,8 +10,11 @@ import { Button, ErrorLine, Field, inputCls, Spinner, Switch } from '../ui';
 export function EnvironmentSection({ projectId }: { projectId: string }) {
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
   const [image, setImage] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run: save, busy, error, setError } = useAction(async (patch: Parameters<typeof api.setEnvironment>[1]) => {
+    const e = await api.setEnvironment(projectId, patch);
+    setEnv(e);
+    setImage(e.runtime.image);
+  });
   useEffect(() => {
     setError(null);
     api.environment(projectId).then((e) => {
@@ -18,20 +22,6 @@ export function EnvironmentSection({ projectId }: { projectId: string }) {
       setImage(e.runtime.image);
     }, (e) => setError((e as Error).message));
   }, [projectId]);
-
-  const save = async (patch: Parameters<typeof api.setEnvironment>[1]) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const e = await api.setEnvironment(projectId, patch);
-      setEnv(e);
-      setImage(e.runtime.image);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const rt = env?.runtime;
   return (

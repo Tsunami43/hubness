@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router';
 import { Check, Download, FolderGit2, GitFork, Plus, Search } from 'lucide-react';
 import type { JobInfo } from '@hubness/shared';
 import { api } from '../lib/api';
+import { useAction } from '../lib/query';
 import { t } from '../i18n';
 import { FolderPicker } from './FolderPicker';
 import { sheetTermSize, TerminalSheet } from './Terminal';
@@ -35,8 +36,6 @@ export function NewProject({
   const [url, setUrl] = useState('');
   const [name, setName] = useState('');
   const [picked, setPicked] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [job, setJob] = useState<JobInfo | null>(null);
   const derived = url.trim().replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/, '') ?? '';
   const folder = (name.trim() || (mode === 'clone' ? derived : '')) || '…';
@@ -55,25 +54,17 @@ export function NewProject({
     if (projectId && !group) nav(`/projects/${projectId}`);
   };
 
-  const submit = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      if (mode === 'empty') {
-        const p = await api.newRepo({ name, groupId: group?.id });
-        done(p.id);
-      } else if (mode === 'import') {
-        const list = await api.importProjects({ paths: picked, groupId: group?.id });
-        done(list.length === 1 ? list[0]!.id : undefined);
-      } else {
-        setJob(await api.cloneRepo({ url: url.trim(), name: name.trim() || undefined, groupId: group?.id, ...sheetTermSize(20) }));
-      }
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
+  const { run: submit, busy, error, setError } = useAction(async () => {
+    if (mode === 'empty') {
+      const p = await api.newRepo({ name, groupId: group?.id });
+      done(p.id);
+    } else if (mode === 'import') {
+      const list = await api.importProjects({ paths: picked, groupId: group?.id });
+      done(list.length === 1 ? list[0]!.id : undefined);
+    } else {
+      setJob(await api.cloneRepo({ url: url.trim(), name: name.trim() || undefined, groupId: group?.id, ...sheetTermSize(20) }));
     }
-  };
+  });
 
   const can = mode === 'clone' ? Boolean(url.trim()) : mode === 'empty' ? Boolean(name.trim()) : picked.length > 0;
   const label = mode === 'clone' ? t('projects.clone') : mode === 'empty' ? t('projects.create') : t('projects.import', { n: picked.length });
