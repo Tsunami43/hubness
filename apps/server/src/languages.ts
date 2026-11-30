@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import * as linguist from 'linguist-languages';
+import type { RepoLanguage } from '@hubness/shared';
 import { SAFE_GIT_ARGS } from './git.ts';
 
 /**
@@ -13,15 +14,9 @@ import { SAFE_GIT_ARGS } from './git.ts';
  * preference table (Linguist resolves them with content heuristics).
  */
 
-export interface RepoLanguage {
-  name: string;
-  color: string | null;
-  percent: number;
-}
-
 const run = promisify(execFile);
 
-type Lang = { name: string; type: string; color?: string; extensions?: string[]; filenames?: string[] };
+export type Lang = { name: string; type: string; color?: string; extensions?: string[]; filenames?: string[] };
 const LANGS = Object.values(linguist as unknown as Record<string, Lang>).filter((l) => l && typeof l === 'object' && 'type' in l);
 
 const PREFER: Record<string, string> = {
@@ -48,8 +43,12 @@ const PREFER: Record<string, string> = {
   '.yaml': 'YAML',
 };
 
-const byExt = new Map<string, Lang>();
-const byName = new Map<string, Lang>();
+/**
+ * Lookup tables: lower-case extension → language, exact file name → language. Also the source
+ * of the Rust server's table (crates/server/build/languages.mjs imports them).
+ */
+export const byExt = new Map<string, Lang>();
+export const byName = new Map<string, Lang>();
 const rank = (l: Lang) => (l.type === 'programming' ? 0 : l.type === 'markup' ? 1 : 2);
 for (const l of LANGS) {
   for (const e of l.extensions ?? []) {

@@ -10,8 +10,6 @@ import { useLocalStorage } from '../../lib/hooks';
 import { isRunning } from './runs';
 import { previewIdle, startable } from '../../lib/previewState';
 
-export const previewUrl = (port: number, path = '/') => `${window.location.protocol}//${window.location.hostname}:${port}${path}`;
-
 /**
  * Preview tab (like Webview in Replit). What to show is a choice: running
  * commands with a port and any ports entered manually (the app is running in

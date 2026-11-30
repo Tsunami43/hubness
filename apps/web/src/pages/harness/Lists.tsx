@@ -3,6 +3,7 @@ import { Pencil, Plus } from 'lucide-react';
 import type { AgentKind, ExtensionScope, HarnessExtensions, RulesFileInfo } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { useAction, useApi } from '../../lib/query';
+import { fmtSize } from '../../lib/format';
 import { useAgents } from '../../lib/agents';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { Button, ErrorLine, Sheet, Spinner } from '../../components/ui';
@@ -155,8 +156,6 @@ export function HarnessList({ kind }: { kind: ListKind }) {
     </ExtPage>
   );
 }
-
-const fmtSize = (n: number) => (n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`);
 
 function ViewFile({ target, project, onClose }: { target: { agent: AgentKind; path: string; title: string } | null; project?: string; onClose: () => void }) {
   const { data, loading, error } = useApi(['harness-ext-file', target?.agent, target?.path, project], () => api.extensionFile(target!.agent, target!.path, project), { enabled: target !== null });

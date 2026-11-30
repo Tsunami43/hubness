@@ -102,9 +102,6 @@ export type HubEvent = EventBase &
       }
   );
 
-export type HubEventKind = HubEvent['kind'];
-
-/** Session SSE stream messages. */
 /** What the agent showed next to the chat (the open_pane MCP tool). */
 export interface Pane {
   kind: 'url' | 'file' | 'diff';
@@ -114,6 +111,7 @@ export interface Pane {
   at: string;
 }
 
+/** Session SSE stream messages. */
 export type SessionStreamMsg =
   | { type: 'snapshot'; session: Session; events: HubEvent[]; pane?: Pane | null }
   | { type: 'pane'; pane: Pane | null }

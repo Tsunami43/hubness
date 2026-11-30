@@ -276,7 +276,6 @@ export const getThemeId = () => themeId;
 export const getStyleId = () => styleId;
 /** The palettes of the current style. */
 export const currentThemes = () => styleOf(styleId).themes;
-export const getMode = () => mode;
 export const isDark = () => (mode === 'system' ? media.matches : mode === 'dark');
 
 export function applyTheme() {

@@ -74,9 +74,11 @@ export function codexAcpCommand(): string[] {
   return ACP_OVERRIDE ?? ['codex-acp'];
 }
 
+export const CODEX_LABEL = 'Codex';
+
 export const codexAdapter = createAcpAdapter({
   kind: 'codex',
-  label: 'Codex',
+  label: CODEX_LABEL,
   mcpViaParam: true,
   command: () => {
     const [cmd, ...args] = codexAcpCommand();

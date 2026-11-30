@@ -5,6 +5,7 @@ import type { AgentKind, ApprovalDecision, HubEvent, PermissionMode } from '@hub
 import { kv } from '../db/index.ts';
 import { stopNotice, type AgentAdapter, type McpServerSpec, type RunContext, type RunHandle, type StopReason } from './types.ts';
 import { isModelImage } from '../attachments.ts';
+import { truncateOutput, type Json } from './kit.ts';
 import { readFileSync } from 'node:fs';
 
 /**
@@ -16,9 +17,6 @@ import { readFileSync } from 'node:fs';
  * Everything that differs between agents (launch command, how to pass MCP, how to enable
  * no-prompt mode) is described in AcpSpec; the client itself is agent-agnostic.
  */
-
-type Json = Record<string, any>;
-const OUTPUT_LIMIT = 20_000;
 
 export interface AcpSpec {
   kind: AgentKind;
@@ -139,7 +137,7 @@ function contentText(content: unknown): string {
     })
     .filter(Boolean)
     .join('\n');
-  return s.length > OUTPUT_LIMIT ? s.slice(0, OUTPUT_LIMIT) + '\n… (truncated)' : s;
+  return truncateOutput(s);
 }
 
 const WRITE_KINDS = ['edit', 'delete', 'move'];

@@ -1,7 +1,7 @@
-import { action, cachedLatest, configIn, npmLatest, versionInfo } from '../kit.ts';
+import { action, cachedLatest, configIn, HARNESS_NONE, npmLatest, versionInfo } from '../kit.ts';
 import type { AgentModule } from '../types.ts';
 import { codexExtensions, codexHome, codexMcp } from './extensions.ts';
-import { CODEX_ACP_PKG, codexAcpCommand, codexAdapter, codexAuth, codexInstallCommand, codexInstalled, codexModels, npmGlobalWritable } from './adapter.ts';
+import { CODEX_ACP_PKG, CODEX_LABEL, codexAcpCommand, codexAdapter, codexAuth, codexInstallCommand, codexInstalled, codexModels, npmGlobalWritable } from './adapter.ts';
 
 const KIND = 'codex';
 
@@ -14,7 +14,7 @@ function ready() {
 
 export const codexModule: AgentModule = {
   kind: KIND,
-  label: 'Codex',
+  label: CODEX_LABEL,
   adapter: codexAdapter,
   modelStyle: 'search',
   async status() {
@@ -37,8 +37,7 @@ export const codexModule: AgentModule = {
     const update = latest ? codexInstallCommand(latest) : null;
     const method = installed ? codexAuth() : null;
     return {
-      kind: KIND,
-      label: 'Codex',
+      ...HARNESS_NONE,
       protocol: 'acp',
       pinned: true,
       version: custom
@@ -54,12 +53,7 @@ export const codexModule: AgentModule = {
       accounts: installed ? [{ id: 'codex', label: 'OpenAI', detail: method, loggedIn: Boolean(method), active: true }] : [],
       auth: { loggedIn: Boolean(method), method },
       accountMode: 'single',
-      limits: null,
-      limitsAsOf: null,
       models: codexModels().map((id) => ({ id, label: id })),
-      defaultModel: null,
-      defaultModelEdit: null,
-      usage: null,
     };
   },
   statePaths: () => [codexHome()],

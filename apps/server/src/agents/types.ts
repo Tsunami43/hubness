@@ -47,7 +47,6 @@ export interface RunContext {
 /** Why a turn was stopped: by the user (Stop) or by hub exit/restart. */
 export type StopReason = 'user' | 'shutdown';
 
-/** Feed message about the stop. */
 /** Feed notice for a run cut off by a hub restart (also added on startup to sessions left running). */
 export const INTERRUPTED_NOTICE = 'Interrupted: hubness restarted. Send a message to continue.';
 
@@ -63,6 +62,9 @@ export interface RunHandle {
 export interface AgentAdapter {
   start(ctx: RunContext): RunHandle;
 }
+
+/** Harness page data of one agent; the core adds the module's kind and label. */
+export type AgentHarness = Omit<HarnessInfo, 'kind' | 'label'>;
 
 /** Cheap availability check of an agent for pickers (the core caches it). */
 export interface AgentStatus {
@@ -87,7 +89,7 @@ export interface AgentModule {
   /** Models for the session agent picker. */
   models(): Promise<AgentModelsResponse>;
   /** Harness page data; refresh — also re-read caches the CLI keeps (models, latest version). */
-  harness(refresh: boolean): Promise<HarnessInfo>;
+  harness(refresh: boolean): Promise<AgentHarness>;
   /** Set the agent's own default model (null — its built-in default). Present when harness().defaultModelEdit is set. */
   setDefaultModel?(model: string | null): void;
   /** Operation on a provider credential (accountMode: providers). Returns the CLI output. */
