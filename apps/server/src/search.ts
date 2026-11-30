@@ -129,7 +129,8 @@ function globRe(g: string): RegExp {
   return new RegExp(g.includes('/') ? `^${re}$` : `(^|/)${re}(/|$)`);
 }
 
-async function searchNode(cwd: string, q: string, opts: SearchOptions): Promise<SearchResult> {
+/** The search without ripgrep (exported for tests). */
+export async function searchNode(cwd: string, q: string, opts: SearchOptions): Promise<SearchResult> {
   const source = opts.regex ? q : escapeRe(q);
   const re = new RegExp(opts.word ? `\\b(?:${source})\\b` : source, opts.caseSensitive ? 'g' : 'gi');
   const inc = globs(opts.include).map(globRe);
@@ -144,7 +145,9 @@ async function searchNode(cwd: string, q: string, opts: SearchOptions): Promise<
     let content: Buffer;
     try {
       const abs = join(cwd, path);
-      if (statSync(abs).size > 2 * 1024 * 1024) continue;
+      const st = statSync(abs);
+      // a FIFO (a folder walk outside git lists one) would block the read and the event loop
+      if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
       content = readFileSync(abs);
     } catch {
       continue;
