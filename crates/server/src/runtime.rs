@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -122,8 +122,7 @@ pub struct Turn {
     pub mcp_servers: Vec<crate::mcp::McpServer>,
     seq: Mutex<i64>,
     cache: Mutex<HashMap<String, HubEvent>>,
-    log: Mutex<Option<File>>,
-    log_path: std::path::PathBuf,
+    log: TurnLog,
     /// The agent has answered (a `result`); it may still come back on its own (a background
     /// task finished), which makes it running again.
     answered: AtomicBool,
@@ -249,13 +248,7 @@ impl Turn {
 
     /// Raw agent output, appended to the run's log file. A failed write never breaks the turn.
     pub fn raw(&self, line: &str) {
-        let mut log = self.log.lock().expect("turn lock");
-        if log.is_none() {
-            *log = OpenOptions::new().create(true).append(true).open(&self.log_path).ok();
-        }
-        if let Some(f) = log.as_mut() {
-            let _ = writeln!(f, "{line}");
-        }
+        self.log.raw(line);
     }
 
     /// Full session history (for agents without their own memory).
@@ -347,124 +340,16 @@ fn off_the_async_threads<T>(f: impl FnOnce() -> T) -> T {
 
 /// Start a turn: record the user message, launch the agent, return the updated session.
 pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments: Vec<hubness_core::Attachment>) -> ApiResult<Session> {
-    let rt = &state.runtime;
-    // what the turn is made of, gathered under the database lock; the SSH setup (processes,
-    // waiting) happens after it is released
-    let (session, parts, (ssh_plan, ssh_untested), starting) = {
-        let db = state.db()?;
-        let cfg = state.config();
-        let mut session = repo::get(&db, session_id)?.ok_or_else(|| HttpError::not_found("Session not found"))?;
-        let Some(starting) = rt.reserve(session_id) else {
-            return Err(HttpError::new(409, "The agent is still working — wait for it or stop it"));
-        };
-        if text.trim().is_empty() && attachments.is_empty() {
-            return Err(HttpError::bad_request("Empty message"));
-        }
-        // the previous turn's process still waits for its background tasks: the new turn replaces it
-        rt.retire(session_id);
-        let project = match &session.project_id {
-            Some(id) => projects::get(&db, id)?,
-            None => None,
-        };
-        let group = match &session.group_id {
-            Some(id) => groups::get(&db, id)?,
-            None => None,
-        };
-        let env = match &project {
-            Some(p) if environments::saved_runtime(&db, &p.id)?.share_secrets_with_agents == Some(true) => {
-                crate::secrets::env(&db, &cfg.data_dir, &p.id)?
-            }
-            _ => vec![],
-        };
-        if session.title.is_empty() || DEFAULT_TITLES.contains(&session.title.as_str()) {
-            let source = if text.trim().is_empty() {
-                attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
-            } else {
-                text.to_string()
-            };
-            let t = source.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title = if t.encode_utf16().count() > 60 { format!("{}…", truncate(&t, 57)) } else { t };
-            session = repo::update(&db, session_id, repo::Patch { title: Some(title), agent: None })?.expect("session exists");
-        }
-        if let Some(p) = &project {
-            db.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (db::now(), &p.id))?;
-        }
-        if let Some(g) = &group {
-            db.execute("UPDATE project_groups SET updated_at = ? WHERE id = ?", (db::now(), &g.id))?;
-        }
-        let cwd = session_cwd(&db, cfg, &session)?;
-        // after a chat is moved into a project, the agent gets a conversation summary (once)
-        let handoff: Option<String> = db.query_row("SELECT handoff FROM sessions WHERE id = ?", [session_id], |r| r.get(0))?;
-        if handoff.is_some() {
-            db.execute("UPDATE sessions SET handoff = NULL WHERE id = ?", [session_id])?;
-        }
-        let members = match &group {
-            Some(g) => catalog::group_projects(&db, g)?,
-            None => vec![],
-        };
-        let scope_ctx = match (&project, &group) {
-            (Some(p), _) => context::project_context(p),
-            (None, Some(g)) => Some(context::group_context(g, &members)),
-            _ => None,
-        };
-        // SSH connections of the project (a group: its own and its repositories'), for this turn
-        let owners: Vec<crate::ssh::Owner> = match (&project, &group) {
-            (Some(p), _) => vec![crate::ssh::Owner::Project(&p.id)],
-            (None, Some(g)) => {
-                std::iter::once(crate::ssh::Owner::Group(&g.id)).chain(members.iter().map(|p| crate::ssh::Owner::Project(&p.id))).collect()
-            }
-            _ => vec![],
-        };
-        // a broken setup (an unreadable key) costs the turn its SSH, not the turn
-        let ssh_plan = crate::ssh::plan(&db, cfg, &owners, session_id).map_err(|e| e.message);
-        // bound but not tested yet: not for the agent — the person is told
-        let ssh_untested = crate::ssh::untested(&db, &owners).unwrap_or_default();
-        let hub_instructions = catalog::settings(&db, cfg)?.session_instructions;
-        let wrap = match (&project, &group) {
-            (Some(p), _) if environments::project_sandbox(&db, p)? => {
-                Wrap { bwrap: Some(environments::bwrap_args(&db, cfg, std::slice::from_ref(&p.path), &p.path)?) }
-            }
-            (None, Some(_)) if environments::sandbox_available() => {
-                let repos: Vec<String> = members.iter().map(|p| p.path.clone()).collect();
-                Wrap { bwrap: Some(environments::bwrap_args(&db, cfg, &repos, &cwd)?) }
-            }
-            _ => Wrap::default(),
-        };
-        let prompt = match handoff {
-            Some(h) => format!("{h}\n{text}"),
-            None => text.to_string(),
-        } + &crate::attachments::note(&attachments);
-        let parts = (prompt, cwd, members, scope_ctx, hub_instructions, wrap, env, repo::next_seq(&db, session_id)?);
-        (session, parts, (ssh_plan, ssh_untested), starting)
-    };
-    let (prompt, cwd, members, scope_ctx, hub_instructions, wrap, mut env, seq) = parts;
+    let (parts, starting) = gather_turn(state, session_id, text, &attachments)?;
+    let TurnParts { session, prompt, cwd, scope, mut env, ssh_plan, ssh_untested, hub_instructions, seq } = parts;
 
-    let (ssh, ssh_problem) = match ssh_plan {
-        Ok(None) => (None, None),
-        Ok(Some(plan)) => match off_the_async_threads(|| crate::ssh::start(plan)) {
-            Ok(s) if s.failed.is_empty() => (Some(s), None),
-            Ok(s) => {
-                let problem = format!("SSH: the key of {} could not be loaded — not available in this turn.", s.failed.join(", "));
-                (Some(s), Some(problem))
-            }
-            Err(e) => (None, Some(format!("SSH connections are not available in this turn: {e}"))),
-        },
-        Err(e) => (None, Some(format!("SSH connections are not available in this turn: {e}"))),
-    };
-    let scope_ctx = match (&ssh, scope_ctx) {
+    let ssh = turn_ssh(ssh_plan, &ssh_untested);
+    let scope_ctx = match (&ssh.session, scope.context) {
         (Some(s), Some(c)) => Some(format!("{c}\n\n{}", s.context)),
         (Some(s), None) => Some(s.context.clone()),
         (None, c) => c,
     };
-    // the sandbox hides the hub's folders: show it the session's ssh folder, read-only
-    let wrap = match (wrap, &ssh) {
-        (Wrap { bwrap: Some(mut args) }, Some(s)) => {
-            args.extend(["--ro-bind".to_string(), s.mount.clone(), s.mount.clone()]);
-            Wrap { bwrap: Some(args) }
-        }
-        (w, _) => w,
-    };
-    if let Some(s) = &ssh {
+    if let Some(s) = &ssh.session {
         env.extend(s.env.iter().cloned());
     }
     let turn = Arc::new(Turn {
@@ -475,15 +360,14 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
         attachments: attachments.clone(),
         cwd,
         // a group session sees exactly the member repositories (real paths, not symlinks)
-        extra_dirs: members.iter().map(|p| p.path.clone()).collect(),
+        extra_dirs: scope.members.iter().map(|p| p.path.clone()).collect(),
         system_prompt: context::session_system_prompt(&hub_instructions, scope_ctx),
-        wrap,
+        wrap: ssh_wrap(scope.wrap, ssh.session.as_ref()),
         env,
         mcp_servers: state.self_url.get().and_then(|url| crate::mcp::hub_mcp(url, session_id)).into_iter().collect(),
         seq: Mutex::new(seq),
         cache: Mutex::default(),
-        log: Mutex::default(),
-        log_path: Path::new(&state.config().logs_dir).join(format!("{session_id}.jsonl")),
+        log: open_turn_log(state.config(), session_id),
         answered: AtomicBool::new(false),
         retired: AtomicBool::new(false),
     });
@@ -495,21 +379,253 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
     turn.put(&format!("u:{}", now_ms()), user, true);
     let paths: Vec<&str> = attachments.iter().map(|a| a.path.as_str()).collect();
     turn.raw(&json!({ "hub": "user", "ts": db::now(), "text": text, "attachments": paths }).to_string());
-    if let Some(problem) = ssh_problem {
-        turn.put(&format!("ssh:{}", now_ms()), json!({ "kind": "notice", "level": "error", "text": problem }), true);
-    }
-    if !ssh_untested.is_empty() {
-        let text = crate::ssh::untested_notice(&ssh_untested);
-        turn.put(&format!("ssh-untested:{}", now_ms()), json!({ "kind": "notice", "level": "info", "text": text }), true);
+    for (tag, level, notice) in &ssh.notices {
+        turn.put(&format!("{tag}:{}", now_ms()), json!({ "kind": "notice", "level": level, "text": notice }), true);
     }
     set_status(state, session_id, SessionStatus::Running);
 
-    match agents::start(&session.agent.kind, turn.clone()) {
+    launch(state, session_id, &session.agent.kind, turn, ssh.session, starting);
+    let db = state.db()?;
+    Ok(repo::get(&db, session_id)?.expect("session exists"))
+}
+
+/// What a turn is made of, gathered under the database lock (the SSH setup — processes,
+/// waiting — happens after it is released).
+struct TurnParts {
+    session: Session,
+    prompt: String,
+    cwd: String,
+    scope: TurnScope,
+    /// Project secrets, if the project shares them with agents.
+    env: Vec<(String, String)>,
+    /// A broken setup (an unreadable key) costs the turn its SSH, not the turn.
+    ssh_plan: Result<Option<crate::ssh::Plan>, String>,
+    /// Bound but not tested yet: not for the agent — the person is told.
+    ssh_untested: Vec<String>,
+    hub_instructions: String,
+    seq: i64,
+}
+
+fn gather_turn(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    attachments: &[hubness_core::Attachment],
+) -> ApiResult<(TurnParts, Starting)> {
+    let db = state.db()?;
+    let cfg = state.config();
+    let (session, starting) = accept_message(&db, &state.runtime, session_id, text, attachments)?;
+    let session = titled(&db, session, text, attachments)?;
+    if let Some(id) = &session.project_id {
+        db.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (db::now(), id))?;
+    }
+    if let Some(id) = &session.group_id {
+        db.execute("UPDATE project_groups SET updated_at = ? WHERE id = ?", (db::now(), id))?;
+    }
+    let cwd = session_cwd(&db, cfg, &session)?;
+    let scope = turn_scope(&db, cfg, &session, &cwd)?;
+    let env = match &scope.project {
+        Some(p) if environments::saved_runtime(&db, &p.id)?.share_secrets_with_agents == Some(true) => {
+            crate::secrets::env(&db, &cfg.data_dir, &p.id)?
+        }
+        _ => vec![],
+    };
+    // after a chat is moved into a project, the agent gets a conversation summary (once)
+    let handoff: Option<String> = db.query_row("SELECT handoff FROM sessions WHERE id = ?", [session_id], |r| r.get(0))?;
+    if handoff.is_some() {
+        db.execute("UPDATE sessions SET handoff = NULL WHERE id = ?", [session_id])?;
+    }
+    let owners = scope.owners();
+    let ssh_plan = crate::ssh::plan(&db, cfg, &owners, session_id).map_err(|e| e.message);
+    let ssh_untested = crate::ssh::untested(&db, &owners).unwrap_or_default();
+    let prompt = match handoff {
+        Some(h) => format!("{h}\n{text}"),
+        None => text.to_string(),
+    } + &crate::attachments::note(attachments);
+    let parts = TurnParts {
+        session,
+        prompt,
+        cwd,
+        env,
+        ssh_plan,
+        ssh_untested,
+        hub_instructions: catalog::settings(&db, cfg)?.session_instructions,
+        seq: repo::next_seq(&db, session_id)?,
+        scope,
+    };
+    Ok((parts, starting))
+}
+
+/// The session exists, is not busy (it is reserved for the new turn) and the message is not
+/// empty; a lingering previous turn is retired.
+fn accept_message(
+    db: &Connection,
+    rt: &Runtime,
+    session_id: &str,
+    text: &str,
+    attachments: &[hubness_core::Attachment],
+) -> ApiResult<(Session, Starting)> {
+    let session = repo::get(db, session_id)?.ok_or_else(|| HttpError::not_found("Session not found"))?;
+    let Some(starting) = rt.reserve(session_id) else {
+        return Err(HttpError::new(409, "The agent is still working — wait for it or stop it"));
+    };
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Err(HttpError::bad_request("Empty message"));
+    }
+    // the previous turn's process still waits for its background tasks: the new turn replaces it
+    rt.retire(session_id);
+    Ok((session, starting))
+}
+
+/// A session with a default title is named after its first message.
+fn titled(db: &Connection, session: Session, text: &str, attachments: &[hubness_core::Attachment]) -> ApiResult<Session> {
+    if !session.title.is_empty() && !DEFAULT_TITLES.contains(&session.title.as_str()) {
+        return Ok(session);
+    }
+    let source =
+        if text.trim().is_empty() { attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ") } else { text.to_string() };
+    let t = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if t.encode_utf16().count() > 60 { format!("{}…", truncate(&t, 57)) } else { t };
+    Ok(repo::update(db, &session.id, repo::Patch { title: Some(title), agent: None })?.expect("session exists"))
+}
+
+/// What the session belongs to: its project or group, and what follows from it for the agent.
+struct TurnScope {
+    project: Option<hubness_core::Project>,
+    group: Option<hubness_core::ProjectGroup>,
+    /// The group's repositories (empty for a project or a chat).
+    members: Vec<hubness_core::Project>,
+    /// The project manifest / group context for the system prompt.
+    context: Option<String>,
+    /// The sandbox launcher, if the scope runs sandboxed.
+    wrap: Wrap,
+}
+
+impl TurnScope {
+    /// Whose SSH connections the turn gets (a group: its own and its repositories').
+    fn owners(&self) -> Vec<crate::ssh::Owner<'_>> {
+        match (&self.project, &self.group) {
+            (Some(p), _) => vec![crate::ssh::Owner::Project(&p.id)],
+            (None, Some(g)) => std::iter::once(crate::ssh::Owner::Group(&g.id))
+                .chain(self.members.iter().map(|p| crate::ssh::Owner::Project(&p.id)))
+                .collect(),
+            _ => vec![],
+        }
+    }
+}
+
+fn turn_scope(db: &Connection, cfg: &crate::Config, session: &Session, cwd: &str) -> ApiResult<TurnScope> {
+    let project = match &session.project_id {
+        Some(id) => projects::get(db, id)?,
+        None => None,
+    };
+    let group = match &session.group_id {
+        Some(id) => groups::get(db, id)?,
+        None => None,
+    };
+    let members = match &group {
+        Some(g) => catalog::group_projects(db, g)?,
+        None => vec![],
+    };
+    let context = match (&project, &group) {
+        (Some(p), _) => context::project_context(p),
+        (None, Some(g)) => Some(context::group_context(g, &members)),
+        _ => None,
+    };
+    let wrap = match (&project, &group) {
+        (Some(p), _) if environments::project_sandbox(db, p)? => {
+            Wrap { bwrap: Some(environments::bwrap_args(db, cfg, std::slice::from_ref(&p.path), &p.path)?) }
+        }
+        (None, Some(_)) if environments::sandbox_available() => {
+            let repos: Vec<String> = members.iter().map(|p| p.path.clone()).collect();
+            Wrap { bwrap: Some(environments::bwrap_args(db, cfg, &repos, cwd)?) }
+        }
+        _ => Wrap::default(),
+    };
+    Ok(TurnScope { project, group, members, context, wrap })
+}
+
+/// The turn's SSH: its session (ssh-agent, config, wrappers; gone when dropped) and the
+/// notices for the feed.
+struct TurnSsh {
+    session: Option<crate::ssh::SessionSsh>,
+    /// (uid prefix, level, text) of each notice.
+    notices: Vec<(&'static str, &'static str, String)>,
+}
+
+/// Start the planned SSH of one turn. A broken setup costs the turn its SSH, not the turn.
+fn turn_ssh(plan: Result<Option<crate::ssh::Plan>, String>, untested: &[String]) -> TurnSsh {
+    let (session, problem) = match plan {
+        Ok(None) => (None, None),
+        Ok(Some(plan)) => match off_the_async_threads(|| crate::ssh::start(plan)) {
+            Ok(s) if s.failed.is_empty() => (Some(s), None),
+            Ok(s) => {
+                let problem = format!("SSH: the key of {} could not be loaded — not available in this turn.", s.failed.join(", "));
+                (Some(s), Some(problem))
+            }
+            Err(e) => (None, Some(format!("SSH connections are not available in this turn: {e}"))),
+        },
+        Err(e) => (None, Some(format!("SSH connections are not available in this turn: {e}"))),
+    };
+    let mut notices = vec![];
+    if let Some(problem) = problem {
+        notices.push(("ssh", "error", problem));
+    }
+    if !untested.is_empty() {
+        notices.push(("ssh-untested", "info", crate::ssh::untested_notice(untested)));
+    }
+    TurnSsh { session, notices }
+}
+
+/// The sandbox hides the hub's folders: show it the session's ssh folder, read-only.
+fn ssh_wrap(wrap: Wrap, ssh: Option<&crate::ssh::SessionSsh>) -> Wrap {
+    match (wrap, ssh) {
+        (Wrap { bwrap: Some(mut args) }, Some(s)) => {
+            args.extend(["--ro-bind".to_string(), s.mount.clone(), s.mount.clone()]);
+            Wrap { bwrap: Some(args) }
+        }
+        (w, _) => w,
+    }
+}
+
+/// The raw agent output of a turn, appended to the session's log file. A failed write never
+/// breaks the turn.
+struct TurnLog {
+    path: PathBuf,
+    file: Mutex<Option<File>>,
+}
+
+fn open_turn_log(cfg: &crate::Config, session_id: &str) -> TurnLog {
+    TurnLog { path: Path::new(&cfg.logs_dir).join(format!("{session_id}.jsonl")), file: Mutex::default() }
+}
+
+impl TurnLog {
+    fn raw(&self, line: &str) {
+        let mut file = self.file.lock().expect("turn lock");
+        if file.is_none() {
+            *file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        }
+        if let Some(f) = file.as_mut() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// The turn is over: close the file (a straggler line opens it again).
+    fn close(&self) {
+        *self.file.lock().expect("turn lock") = None;
+    }
+}
+
+/// Start the session's agent for the turn. The turn's SSH lives until the process is gone; the
+/// reservation of the session ends once the turn runs (or could not start).
+fn launch(state: &AppState, session_id: &str, kind: &str, turn: Arc<Turn>, ssh: Option<crate::ssh::SessionSsh>, starting: Starting) {
+    match agents::start(kind, turn.clone()) {
         Err(message) => {
             turn.put(&format!("err:{}", now_ms()), json!({ "kind": "notice", "level": "error", "text": message }), true);
             set_status(state, session_id, SessionStatus::Error);
         }
         Ok((handle, done)) => {
+            let rt = &state.runtime;
             rt.active.lock().expect("runtime lock").insert(session_id.to_string(), Active { handle, turn: turn.clone() });
             // the turn runs: the reservation has done its job
             drop(starting);
@@ -519,7 +635,7 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
                 let _ = done.await;
                 // the process is gone: its ssh-agent and config go away
                 drop(ssh);
-                *turn.log.lock().expect("turn lock") = None;
+                turn.log.close();
                 // a retired process leaves the session to the turn that replaced it
                 {
                     let mut active = state.runtime.active.lock().expect("runtime lock");
@@ -532,6 +648,4 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
             });
         }
     }
-    let db = state.db()?;
-    Ok(repo::get(&db, session_id)?.expect("session exists"))
 }

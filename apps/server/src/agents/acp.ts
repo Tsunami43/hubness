@@ -5,7 +5,7 @@ import type { AgentKind, ApprovalDecision, HubEvent, PermissionMode } from '@hub
 import { kv } from '../db/index.ts';
 import { stopNotice, type AgentAdapter, type McpServerSpec, type RunContext, type RunHandle, type StopReason } from './types.ts';
 import { isModelImage } from '../attachments.ts';
-import { truncateOutput, type Json } from './kit.ts';
+import { exitNotice, truncateOutput, type Json } from './kit.ts';
 import { readFileSync } from 'node:fs';
 
 /**
@@ -549,12 +549,7 @@ class AcpRun {
   private onClose(code: number | null, resolve: () => void) {
     // settled: the hub stopped the process (after an error or a response); this is not an agent crash
     if (!this.finished && !this.stopped && !this.settled) {
-      const tail = this.stderr.join('').trim().split('\n').slice(-15).join('\n');
-      this.ctx.put(`err:exit:${this.runTag}`, {
-        kind: 'notice',
-        level: 'error',
-        text: `${this.spec.label} exited with code ${code}${tail ? `:\n${tail}` : ''}`,
-      });
+      this.ctx.put(`err:exit:${this.runTag}`, { kind: 'notice', level: 'error', text: exitNotice(this.spec.label, code, this.stderr.join('')) });
     }
     this.exited = true;
     // calls the agent will never answer: fail them so run() ends the turn (and says Stopped)

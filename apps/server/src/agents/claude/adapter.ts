@@ -7,7 +7,7 @@ import { recordClaudeLimits } from './harness.ts';
 import { CLAUDE_BIN, claudeProfile, profileEnv } from './accounts.ts';
 import { stopNotice, type AgentAdapter, type RunContext, type RunHandle, type StopReason } from '../types.ts';
 import { isModelImage } from '../../attachments.ts';
-import { truncateOutput, type Json } from '../kit.ts';
+import { exitNotice, truncateOutput, type Json } from '../kit.ts';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -357,12 +357,7 @@ class ClaudeRun {
     if (this.stopped) {
       this.ctx.put(`stop:${Date.now()}`, { kind: 'notice', level: 'info', text: stopNotice(this.stopReason) });
     } else if (!this.gotResult) {
-      const tail = this.stderr.join('').trim().split('\n').slice(-15).join('\n');
-      this.ctx.put(`err:exit:${Date.now()}`, {
-        kind: 'notice',
-        level: 'error',
-        text: `Claude Code exited with code ${code}${tail ? `:\n${tail}` : ''}`,
-      });
+      this.ctx.put(`err:exit:${Date.now()}`, { kind: 'notice', level: 'error', text: exitNotice('Claude Code', code, this.stderr.join('')) });
     }
   }
 

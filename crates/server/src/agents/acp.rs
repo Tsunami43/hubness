@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{ApprovalDecision, Decision, RunHandle, Started, StopReason, kill_group, stop_notice};
+use super::{ApprovalDecision, Decision, RunHandle, Started, StderrTail, StopReason, exit_notice, kill_group, read_stderr, stop_notice};
 use crate::config::child_env;
 use crate::runtime::Turn;
 use crate::sessions::truncate;
@@ -372,63 +372,7 @@ impl Client {
                 }
                 st.thought_block.as_mut().expect("just set").text.push_str(u["content"]["text"].as_str().unwrap_or_default());
             }
-            "tool_call" | "tool_call_update" => {
-                self.flush_text(&mut st);
-                self.flush_thought(&mut st);
-                let id = u["toolCallId"].as_str().map(String::from).unwrap_or_else(|| u["toolCallId"].to_string());
-                let uid = format!("tool:{id}");
-                let prev = self.turn.get(&uid).filter(|p| p["kind"] == "tool");
-                let has_input = u["rawInput"].as_object().is_some_and(|o| !o.is_empty());
-                let title = u.get("title").filter(|t| !t.is_null()).and_then(Value::as_str);
-                let mut norm = if has_input {
-                    let t = title.map(String::from).unwrap_or_else(|| {
-                        prev.as_ref().map(|p| p["name"].as_str().unwrap_or_default().to_lowercase()).unwrap_or_default()
-                    });
-                    normalize_tool(&t, &u["rawInput"])
-                } else {
-                    st.tool_input
-                        .get(&id)
-                        .cloned()
-                        .or_else(|| diff_tool(&u["content"]))
-                        .unwrap_or_else(|| normalize_tool(title.unwrap_or_default(), &json!({})))
-                };
-                // input has no path/edit text but there is a diff: take the edit from it
-                let diff = diff_tool(&u["content"]);
-                if let Some(d) = &diff
-                    && (norm.0 == "Edit" || norm.0 == "Write")
-                    && !truthy(norm.1.get("new_string"))
-                    && norm.1.get("content").is_none()
-                {
-                    norm = d.clone();
-                }
-                let known = has_input || st.tool_input.contains_key(&id) || diff.is_some();
-                if known {
-                    st.tool_input.insert(id.clone(), norm.clone());
-                }
-                let prev_status = prev.as_ref().map(|p| p["status"].clone());
-                let status = match u["status"].as_str() {
-                    Some("completed") => json!("ok"),
-                    Some("failed") => json!("error"),
-                    _ => prev_status.clone().unwrap_or_else(|| json!("running")),
-                };
-                let text = content_text(&u["content"]);
-                let output = if !text.is_empty() { Some(json!(text)) } else { prev.as_ref().and_then(|p| p.get("output").cloned()) };
-                let keep_prev = prev.is_some() && !known;
-                let (name, input) = match (&prev, keep_prev) {
-                    (Some(p), true) => (p["name"].clone(), p.get("input").cloned()),
-                    _ => (json!(norm.0), Some(norm.1)),
-                };
-                let status = if prev_status.as_ref().is_some_and(|s| s == "denied") { json!("denied") } else { status };
-                let body = obj(vec![
-                    ("kind", Some(json!("tool"))),
-                    ("toolId", Some(u["toolCallId"].clone())),
-                    ("name", Some(name)),
-                    ("input", input),
-                    ("status", Some(status)),
-                    ("output", output),
-                ]);
-                self.turn.put(&uid, body, true);
-            }
+            "tool_call" | "tool_call_update" => self.on_tool_call(&mut st, u),
             "session_info_update" => {
                 if let Some((retry, error)) = self.spec.describe_info.and_then(|f| f(u)) {
                     st.last_provider_error = Some(error);
@@ -451,6 +395,64 @@ impl Client {
         }
     }
 
+    fn on_tool_call(&self, st: &mut State, u: &Value) {
+        self.flush_text(st);
+        self.flush_thought(st);
+        let id = u["toolCallId"].as_str().map(String::from).unwrap_or_else(|| u["toolCallId"].to_string());
+        let uid = format!("tool:{id}");
+        let prev = self.turn.get(&uid).filter(|p| p["kind"] == "tool");
+        let has_input = u["rawInput"].as_object().is_some_and(|o| !o.is_empty());
+        let title = u.get("title").filter(|t| !t.is_null()).and_then(Value::as_str);
+        let mut norm = if has_input {
+            let t = title
+                .map(String::from)
+                .unwrap_or_else(|| prev.as_ref().map(|p| p["name"].as_str().unwrap_or_default().to_lowercase()).unwrap_or_default());
+            normalize_tool(&t, &u["rawInput"])
+        } else {
+            st.tool_input
+                .get(&id)
+                .cloned()
+                .or_else(|| diff_tool(&u["content"]))
+                .unwrap_or_else(|| normalize_tool(title.unwrap_or_default(), &json!({})))
+        };
+        // input has no path/edit text but there is a diff: take the edit from it
+        let diff = diff_tool(&u["content"]);
+        if let Some(d) = &diff
+            && (norm.0 == "Edit" || norm.0 == "Write")
+            && !truthy(norm.1.get("new_string"))
+            && norm.1.get("content").is_none()
+        {
+            norm = d.clone();
+        }
+        let known = has_input || st.tool_input.contains_key(&id) || diff.is_some();
+        if known {
+            st.tool_input.insert(id.clone(), norm.clone());
+        }
+        let prev_status = prev.as_ref().map(|p| p["status"].clone());
+        let status = match u["status"].as_str() {
+            Some("completed") => json!("ok"),
+            Some("failed") => json!("error"),
+            _ => prev_status.clone().unwrap_or_else(|| json!("running")),
+        };
+        let text = content_text(&u["content"]);
+        let output = if !text.is_empty() { Some(json!(text)) } else { prev.as_ref().and_then(|p| p.get("output").cloned()) };
+        let keep_prev = prev.is_some() && !known;
+        let (name, input) = match (&prev, keep_prev) {
+            (Some(p), true) => (p["name"].clone(), p.get("input").cloned()),
+            _ => (json!(norm.0), Some(norm.1)),
+        };
+        let status = if prev_status.as_ref().is_some_and(|s| s == "denied") { json!("denied") } else { status };
+        let body = obj(vec![
+            ("kind", Some(json!("tool"))),
+            ("toolId", Some(u["toolCallId"].clone())),
+            ("name", Some(name)),
+            ("input", input),
+            ("status", Some(status)),
+            ("output", output),
+        ]);
+        self.turn.put(&uid, body, true);
+    }
+
     fn answer(&self, id: i64, params: &Value, decision: Decision) {
         let want: &[&str] = if decision == Decision::Allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
         let options = params["options"].as_array().cloned().unwrap_or_default();
@@ -467,18 +469,13 @@ impl Client {
         }
     }
 
-    fn on_permission(&self, id: i64, params: Value) {
-        let tc = &params["toolCall"];
-        let mut st = self.state.lock().expect("acp state");
-        if st.replaying {
-            drop(st);
-            return self.answer(id, &params, Decision::Deny);
-        }
-        let tc_id = tc["toolCallId"].as_str().unwrap_or_default().to_string();
-        let norm = if tc["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
+    /// The tool a permission request is about, in our names.
+    fn permission_tool(st: &State, tc: &Value) -> (String, Value) {
+        let tc_id = tc["toolCallId"].as_str().unwrap_or_default();
+        if tc["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
             let title = st
                 .tool_input
-                .get(&tc_id)
+                .get(tc_id)
                 .map(|t| t.0.to_lowercase())
                 .or_else(|| tc["title"].as_str().map(String::from))
                 .or_else(|| tc["kind"].as_str().map(String::from))
@@ -486,11 +483,21 @@ impl Client {
             normalize_tool(&title, &tc["rawInput"])
         } else {
             st.tool_input
-                .get(&tc_id)
+                .get(tc_id)
                 .cloned()
                 .or_else(|| diff_tool(&tc["content"]))
                 .unwrap_or_else(|| (tc["title"].as_str().unwrap_or("tool").to_string(), json!({})))
-        };
+        }
+    }
+
+    fn on_permission(&self, id: i64, params: Value) {
+        let tc = &params["toolCall"];
+        let mut st = self.state.lock().expect("acp state");
+        if st.replaying {
+            drop(st);
+            return self.answer(id, &params, Decision::Deny);
+        }
+        let norm = Self::permission_tool(&st, tc);
         // hub tools (pane) don't change anything: like Claude Code, no prompt
         if norm.0.starts_with("mcp__hub__") {
             drop(st);
@@ -550,6 +557,7 @@ impl Client {
         }
     }
 
+    /// initialize → session → model and mode → prompt → result.
     async fn run(&self) -> Result<(), Value> {
         let init = self
             .call("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } }))
@@ -563,65 +571,11 @@ impl Client {
                     .to_string(),
             );
         }
+        // extra folders (group repositories) only for agents that declare them; the rest see
+        // them via symlinks in cwd (group workspace)
         let extra_dirs = caps["sessionCapabilities"]["additionalDirectories"].as_bool().unwrap_or(false)
             || truthy(caps["sessionCapabilities"].get("additionalDirectories"));
-        let meta = self.spec.session_meta.map(|f| f(self.mode));
-        let session_params = |sid: Option<&str>| {
-            let mut p = Map::new();
-            if let Some(s) = sid {
-                p.insert("sessionId".into(), json!(s));
-            }
-            p.insert("cwd".into(), json!(self.turn.cwd));
-            let servers: Vec<Value> = if self.spec.mcp_via_param {
-                self.turn
-                    .mcp_servers
-                    .iter()
-                    .map(|m| {
-                        let env: Vec<Value> = m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
-                        json!({ "name": m.name, "command": m.command, "args": m.args, "env": env })
-                    })
-                    .collect()
-            } else {
-                vec![]
-            };
-            p.insert("mcpServers".into(), json!(servers));
-            if extra_dirs && !self.turn.extra_dirs.is_empty() {
-                p.insert("additionalDirectories".into(), json!(self.turn.extra_dirs));
-            }
-            if let Some(m) = &meta {
-                p.insert("_meta".into(), m.clone());
-            }
-            Value::Object(p)
-        };
-        let existing = self.state.lock().expect("acp state").session_id.clone();
-        let mut is_new = existing.is_none();
-        let mut preface = String::new();
-        let r: Value;
-        if let Some(sid) = existing.as_deref().filter(|_| truthy(caps.get("loadSession"))) {
-            self.state.lock().expect("acp state").replaying = true;
-            let loaded = self.call("session/load", session_params(Some(sid))).await;
-            self.state.lock().expect("acp state").replaying = false;
-            r = loaded?;
-        } else {
-            if existing.is_some() {
-                // the agent can't load sessions: continue in a new one with a recap of
-                // everything before the message being sent now (the last user event)
-                let hist = self.turn.history();
-                let cut = hist.iter().rposition(|e| e["kind"] == "user");
-                let prev = transcript(match cut {
-                    Some(c) => &hist[..c],
-                    None => &hist[..],
-                });
-                if !prev.is_empty() {
-                    preface = format!("Earlier conversation in this session (for context):\n\n{prev}\n\n---\n\n");
-                }
-                is_new = true;
-            }
-            r = self.call("session/new", session_params(None)).await?;
-            let sid = r["sessionId"].as_str().map(String::from).unwrap_or_else(|| r["sessionId"].to_string());
-            self.state.lock().expect("acp state").session_id = Some(sid.clone());
-            self.turn.set_agent_session_id(&sid);
-        }
+        let (r, preface, is_new) = self.open_session(truthy(caps.get("loadSession")), extra_dirs).await?;
         let r = if r.is_null() { json!({}) } else { r };
         let sid = self.state.lock().expect("acp state").session_id.clone().unwrap_or_default();
         remember_models(&self.turn, self.spec.kind, &r);
@@ -631,20 +585,7 @@ impl Client {
                 st.model = current_model(&r);
             }
         }
-        if let Some(value) = self.turn.session().agent.model
-            && self.call("session/set_config_option", json!({ "sessionId": sid, "configId": "model", "value": value })).await.is_err()
-        {
-            self.call("session/set_model", json!({ "sessionId": sid, "modelId": value })).await?;
-        }
-        if let Some((_, mode_id)) = self.spec.mode_ids.iter().find(|(m, _)| *m == self.mode)
-            && r["modes"]["availableModes"].as_array().is_some_and(|ms| ms.iter().any(|m| m["id"] == *mode_id))
-        {
-            let _ = self.call("session/set_mode", json!({ "sessionId": sid, "modeId": mode_id })).await;
-        }
-        if self.spec.mode_config_option {
-            let value = if self.mode == PermissionMode::Plan { "plan" } else { "build" };
-            let _ = self.call("session/set_config_option", json!({ "sessionId": sid, "configId": "mode", "value": value })).await;
-        }
+        self.configure_session(&sid, &r).await?;
         // system context (manifest) goes into the first message of a new session
         let head = match (&self.turn.system_prompt, is_new) {
             (Some(p), true) => format!("{p}\n\n---\n\n"),
@@ -654,11 +595,7 @@ impl Client {
         let text = format!("{head}{preface}{}", self.turn.prompt);
         let mut prompt = vec![json!({ "type": "text", "text": text })];
         if images_supported {
-            for a in self.turn.attachments.iter().filter(|a| crate::attachments::is_model_image(a)) {
-                if let Ok(b) = std::fs::read(&a.path) {
-                    prompt.push(json!({ "type": "image", "mimeType": a.mime, "data": super::claude::base64_encode(&b) }));
-                }
-            }
+            prompt.extend(self.images());
         }
         let res = self.call("session/prompt", json!({ "sessionId": sid, "prompt": prompt })).await?;
         let mut st = self.state.lock().expect("acp state");
@@ -676,6 +613,152 @@ impl Client {
         drop(st);
         self.turn.put(&format!("res:{}", self.run_tag), body, true);
         Ok(())
+    }
+
+    /// Parameters of session/new and session/load.
+    fn session_params(&self, sid: Option<&str>, extra_dirs: bool) -> Value {
+        let mut p = Map::new();
+        if let Some(s) = sid {
+            p.insert("sessionId".into(), json!(s));
+        }
+        p.insert("cwd".into(), json!(self.turn.cwd));
+        let servers: Vec<Value> = if self.spec.mcp_via_param {
+            self.turn
+                .mcp_servers
+                .iter()
+                .map(|m| {
+                    let env: Vec<Value> = m.env.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
+                    json!({ "name": m.name, "command": m.command, "args": m.args, "env": env })
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        p.insert("mcpServers".into(), json!(servers));
+        if extra_dirs && !self.turn.extra_dirs.is_empty() {
+            p.insert("additionalDirectories".into(), json!(self.turn.extra_dirs));
+        }
+        if let Some(m) = self.spec.session_meta.map(|f| f(self.mode)) {
+            p.insert("_meta".into(), m);
+        }
+        Value::Object(p)
+    }
+
+    /// Resume the agent's session (session/load, its replay hidden) or start one (session/new):
+    /// (its response, a preface for the prompt, whether the session is new). An agent that can't
+    /// load sessions continues in a new one, with a recap in the preface.
+    async fn open_session(&self, can_load: bool, extra_dirs: bool) -> Result<(Value, String, bool), Value> {
+        let existing = self.state.lock().expect("acp state").session_id.clone();
+        if let Some(sid) = existing.as_deref().filter(|_| can_load) {
+            self.state.lock().expect("acp state").replaying = true;
+            let loaded = self.call("session/load", self.session_params(Some(sid), extra_dirs)).await;
+            self.state.lock().expect("acp state").replaying = false;
+            return Ok((loaded?, String::new(), false));
+        }
+        let mut preface = String::new();
+        if existing.is_some() {
+            // everything before the message being sent now (the last user event)
+            let hist = self.turn.history();
+            let cut = hist.iter().rposition(|e| e["kind"] == "user");
+            let prev = transcript(match cut {
+                Some(c) => &hist[..c],
+                None => &hist[..],
+            });
+            if !prev.is_empty() {
+                preface = format!("Earlier conversation in this session (for context):\n\n{prev}\n\n---\n\n");
+            }
+        }
+        let r = self.call("session/new", self.session_params(None, extra_dirs)).await?;
+        let sid = r["sessionId"].as_str().map(String::from).unwrap_or_else(|| r["sessionId"].to_string());
+        self.state.lock().expect("acp state").session_id = Some(sid.clone());
+        self.turn.set_agent_session_id(&sid);
+        Ok((r, preface, true))
+    }
+
+    /// The session's model and mode, then the agent's own setup.
+    async fn configure_session(&self, sid: &str, r: &Value) -> Result<(), Value> {
+        if let Some(value) = self.turn.session().agent.model
+            && self.call("session/set_config_option", json!({ "sessionId": sid, "configId": "model", "value": value })).await.is_err()
+        {
+            self.call("session/set_model", json!({ "sessionId": sid, "modelId": value })).await?;
+        }
+        if let Some((_, mode_id)) = self.spec.mode_ids.iter().find(|(m, _)| *m == self.mode)
+            && r["modes"]["availableModes"].as_array().is_some_and(|ms| ms.iter().any(|m| m["id"] == *mode_id))
+        {
+            let _ = self.call("session/set_mode", json!({ "sessionId": sid, "modeId": mode_id })).await;
+        }
+        if self.spec.mode_config_option {
+            let value = if self.mode == PermissionMode::Plan { "plan" } else { "build" };
+            let _ = self.call("session/set_config_option", json!({ "sessionId": sid, "configId": "mode", "value": value })).await;
+        }
+        Ok(())
+    }
+
+    /// Attached images as ACP prompt content (an unreadable file is left out).
+    fn images(&self) -> Vec<Value> {
+        self.turn
+            .attachments
+            .iter()
+            .filter(|a| crate::attachments::is_model_image(a))
+            .filter_map(|a| std::fs::read(&a.path).ok().map(|b| (a, b)))
+            .map(|(a, b)| json!({ "type": "image", "mimeType": a.mime, "data": super::claude::base64_encode(&b) }))
+            .collect()
+    }
+
+    /// run() has returned: its error (unless the turn was stopped) and Stopped go to the feed,
+    /// and the turn ends.
+    fn on_run_end(&self, result: Result<(), Value>) {
+        if let Err(err) = result {
+            self.on_run_error(err);
+        }
+        let (stopped, reason) = {
+            let st = self.state.lock().expect("acp state");
+            (st.stopped, st.stop_reason)
+        };
+        if stopped {
+            self.put_stopped(reason);
+        }
+        self.end();
+    }
+
+    fn on_run_error(&self, err: Value) {
+        let mut st = self.state.lock().expect("acp state");
+        self.flush_text(&mut st);
+        if st.stopped {
+            return;
+        }
+        let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
+        let text = match &st.last_provider_error {
+            Some(p) => format!("{msg}\n{p}"),
+            None => msg,
+        };
+        drop(st);
+        self.turn.put(&format!("err:{}", self.run_tag), json!({ "kind": "notice", "level": "error", "text": text }), true);
+    }
+
+    /// The process has closed before run() returned: run() waits on calls the agent will never
+    /// answer, so its turn ends here (text, Stopped, or the crash).
+    fn on_close(&self, code: Option<i32>, tail: &StderrTail) {
+        let (finished, stopped, settled, reason) = {
+            let mut st = self.state.lock().expect("acp state");
+            self.flush_text(&mut st);
+            (st.finished, st.stopped, st.settled, st.stop_reason)
+        };
+        if stopped {
+            self.put_stopped(reason);
+        }
+        // settled: the hub stopped the process; not an agent crash
+        if !finished && !stopped && !settled {
+            let text = exit_notice(self.spec.label, code, tail);
+            self.turn.put(&format!("err:exit:{}", self.run_tag), json!({ "kind": "notice", "level": "error", "text": text }), true);
+        }
+        self.end();
+    }
+
+    /// The Stopped notice — one per run (its uid carries the run tag).
+    fn put_stopped(&self, reason: Option<StopReason>) {
+        let text = stop_notice(reason.unwrap_or(StopReason::User));
+        self.turn.put(&format!("stop:{}", self.run_tag), json!({ "kind": "notice", "level": "info", "text": text }), true);
     }
 
     /// End of the turn: expire pending requests, stop the agent.
@@ -748,39 +831,16 @@ impl RunHandle for Handle {
 pub fn start(spec: &'static Spec, turn: Arc<Turn>) -> Result<Started, String> {
     let session = turn.session();
     let mode = session.agent.permission_mode.unwrap_or(PermissionMode::Ask);
-    let (base_cmd, base_args, base_env) = (spec.command)(&turn, mode);
-    let (cmd, args) = turn.wrap.apply(&base_cmd, base_args);
-    let mut child = tokio::process::Command::new(&cmd)
-        .args(&args)
-        .current_dir(&turn.cwd)
-        .env_clear()
-        .envs(child_env())
-        .envs(turn.env.iter().cloned())
-        .envs(base_env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("Failed to start {} ({cmd}): {e}", spec.label))?;
+    let mut child = spawn_agent(spec, &turn, mode)?;
     let pid = child.id();
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(line) = out_rx.recv().await {
-            if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = stdin.flush().await;
-        }
-    });
     let client = Arc::new(Client {
         spec,
         turn: turn.clone(),
         state: Mutex::new(State { session_id: session.agent_session_id.clone(), model: session.agent.model.clone(), ..Default::default() }),
-        out: out_tx,
+        out: stdin_writer(stdin),
         calls: Arc::default(),
         next_id: AtomicI64::new(0),
         run_tag: base36(jiff::Timestamp::now().as_millisecond() as u64),
@@ -796,21 +856,7 @@ pub fn start(spec: &'static Spec, turn: Arc<Turn>) -> Result<Started, String> {
             }
         })
     };
-    let tail = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
-    let err_reader = {
-        let (t, tail) = (turn.clone(), tail.clone());
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                t.raw(&format!("[stderr] {}", line.trim_end()));
-                let mut q = tail.lock().expect("stderr tail");
-                q.push_back(line);
-                if q.len() > 50 {
-                    q.pop_front();
-                }
-            }
-        })
-    };
+    let (err_reader, tail) = read_stderr(turn, stderr);
     let done = {
         let c = client.clone();
         tokio::spawn(async move {
@@ -820,48 +866,46 @@ pub fn start(spec: &'static Spec, turn: Arc<Turn>) -> Result<Started, String> {
                 child.wait().await.ok()
             };
             tokio::select! {
-                result = c.run() => {
-                    if let Err(err) = result {
-                        let mut st = c.state.lock().expect("acp state");
-                        c.flush_text(&mut st);
-                        if !st.stopped {
-                            let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
-                            let text = match &st.last_provider_error { Some(p) => format!("{msg}\n{p}"), None => msg };
-                            drop(st);
-                            c.turn.put(&format!("err:{}", c.run_tag), json!({ "kind": "notice", "level": "error", "text": text }), true);
-                        }
-                    }
-                    let (stopped, reason) = { let st = c.state.lock().expect("acp state"); (st.stopped, st.stop_reason) };
-                    if stopped {
-                        c.turn.put(&format!("stop:{}", c.run_tag), json!({ "kind": "notice", "level": "info", "text": stop_notice(reason.unwrap_or(StopReason::User)) }), true);
-                    }
-                    c.end();
-                }
-                status = closed => {
-                    // run() waits on calls the agent will never answer: end its turn here (text, Stopped)
-                    let (finished, stopped, settled, reason) = {
-                        let mut st = c.state.lock().expect("acp state");
-                        c.flush_text(&mut st);
-                        (st.finished, st.stopped, st.settled, st.stop_reason)
-                    };
-                    if stopped {
-                        c.turn.put(&format!("stop:{}", c.run_tag), json!({ "kind": "notice", "level": "info", "text": stop_notice(reason.unwrap_or(StopReason::User)) }), true);
-                    }
-                    // settled: the hub stopped the process; not an agent crash
-                    if !finished && !stopped && !settled {
-                        let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "null".into());
-                        let joined = tail.lock().expect("stderr tail").iter().cloned().collect::<Vec<_>>().join("\n");
-                        let all: Vec<&str> = joined.trim().split('\n').collect();
-                        let t = all[all.len().saturating_sub(15)..].join("\n");
-                        let text = if t.is_empty() { format!("{} exited with code {code}", c.spec.label) } else { format!("{} exited with code {code}:\n{t}", c.spec.label) };
-                        c.turn.put(&format!("err:exit:{}", c.run_tag), json!({ "kind": "notice", "level": "error", "text": text }), true);
-                    }
-                    c.end();
-                }
+                result = c.run() => c.on_run_end(result),
+                status = closed => c.on_close(status.and_then(|s| s.code()), &tail),
             }
         })
     };
     Ok((Arc::new(Handle(client)), done))
+}
+
+/// Launch the agent's ACP server (in the sandbox, if any) in its own process group.
+fn spawn_agent(spec: &Spec, turn: &Turn, mode: PermissionMode) -> Result<tokio::process::Child, String> {
+    let (base_cmd, base_args, base_env) = (spec.command)(turn, mode);
+    let (cmd, args) = turn.wrap.apply(&base_cmd, base_args);
+    tokio::process::Command::new(&cmd)
+        .args(&args)
+        .current_dir(&turn.cwd)
+        .env_clear()
+        .envs(child_env())
+        .envs(turn.env.iter().cloned())
+        .envs(base_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Failed to start {} ({cmd}): {e}", spec.label))
+}
+
+/// The agent's stdin: lines sent to the channel are written in order, until a write fails (an
+/// agent that exited; its exit is reported elsewhere).
+fn stdin_writer(mut stdin: tokio::process::ChildStdin) -> mpsc::UnboundedSender<String> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdin.flush().await;
+        }
+    });
+    tx
 }
 
 // ---------- agent specs ----------
