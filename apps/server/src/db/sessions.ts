@@ -134,7 +134,8 @@ export const events = {
 
 /**
  * After a server restart no agent is running. Sessions cut off mid-run go back to idle and get
- * a notice in the feed (the agent's own exit notice is often lost: the hub exits before the child does).
+ * a notice in the feed (the agent's own exit notice is often lost: the hub exits before the child does);
+ * their unanswered permission requests expire.
  */
 export function recoverInterruptedSessions() {
   const interrupted = db
@@ -144,6 +145,8 @@ export function recoverInterruptedSessions() {
   db.exec(`UPDATE sessions SET status = 'idle' WHERE status IN ('running', 'waiting')`);
   for (const id of interrupted) {
     const all = events.list(id);
+    // nobody is left to answer a permission request of the dead agent
+    for (const e of all) if (e.kind === 'approval' && e.status === 'pending') events.put(id, { ...e, status: 'expired' });
     const last = all[all.length - 1];
     if (last?.kind === 'notice' && last.text === INTERRUPTED_NOTICE) continue;
     events.put(id, { kind: 'notice', level: 'info', text: INTERRUPTED_NOTICE, uid: `restart:${Date.now()}`, seq: events.nextSeq(id), ts: now() } as HubEvent);

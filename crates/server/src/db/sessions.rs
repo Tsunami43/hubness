@@ -162,7 +162,7 @@ pub fn put_event(db: &Connection, session_id: &str, ev: &HubEvent) -> rusqlite::
 }
 
 /// After a restart no agent is running: sessions cut off mid-run go back to idle and get a
-/// notice in the feed (once).
+/// notice in the feed (once); their unanswered permission requests expire.
 pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<()> {
     let ids: Vec<String> = {
         let mut st = db.prepare("SELECT id FROM sessions WHERE status IN ('running', 'waiting')")?;
@@ -170,7 +170,13 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<()> {
     };
     db.execute("UPDATE sessions SET status = 'idle' WHERE status IN ('running', 'waiting')", [])?;
     for id in ids {
-        let last = events(db, &id)?.pop();
+        let mut all = events(db, &id)?;
+        // nobody is left to answer a permission request of the dead agent
+        for e in all.iter_mut().filter(|e| e["kind"] == "approval" && e["status"] == "pending") {
+            e["status"] = "expired".into();
+            put_event(db, &id, e)?;
+        }
+        let last = all.pop();
         let already = last.as_ref().is_some_and(|e| e["kind"] == "notice" && e["text"] == INTERRUPTED_NOTICE);
         if already {
             continue;
@@ -208,5 +214,23 @@ mod tests {
         assert_eq!(evs.len(), 1, "the notice is not repeated");
         assert_eq!(evs[0]["text"], INTERRUPTED_NOTICE);
         assert_eq!(evs[0]["seq"], 1);
+    }
+
+    #[test]
+    fn interrupted_sessions_expire_pending_approvals() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let agent = AgentConfig { kind: "codex".into(), model: None, permission_mode: None, account: None };
+        let s = create(&db, New { id: None, project_id: None, group_id: None, workspace_id: None, title: "t", agent: &agent, cwd: None })
+            .unwrap();
+        let ap = |uid: &str, seq: i64, status: &str| serde_json::json!({ "kind": "approval", "requestId": uid, "toolName": "Bash", "input": {}, "status": status, "uid": uid, "seq": seq, "ts": now() });
+        put_event(&db, &s.id, &ap("a1", 1, "allowed")).unwrap();
+        put_event(&db, &s.id, &ap("a2", 2, "pending")).unwrap();
+        db.execute("UPDATE sessions SET status = 'waiting' WHERE id = ?", [&s.id]).unwrap();
+        recover_interrupted(&db).unwrap();
+        let evs = events(&db, &s.id).unwrap();
+        let statuses: Vec<_> = evs.iter().filter(|e| e["kind"] == "approval").map(|e| e["status"].as_str().unwrap().to_string()).collect();
+        assert_eq!(statuses, ["allowed", "expired"]);
+        assert_eq!(evs.last().unwrap()["text"], INTERRUPTED_NOTICE);
     }
 }
