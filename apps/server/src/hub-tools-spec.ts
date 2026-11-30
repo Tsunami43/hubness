@@ -165,5 +165,21 @@ export const HUB_TOOLS: HubToolSpec[] = [
   },
 ];
 
+/** The names of the rest of the hub's tools (hub-tools-admin.ts lists and does them). */
+export const ADMIN_TOOL_NAMES = [
+  'hub_agents',
+  'hub_settings_update',
+  'hub_skills',
+  'hub_skill_create',
+  'hub_skill_import',
+  'hub_skill_connect',
+  'hub_rules',
+  'hub_rules_write',
+  'hub_project_create',
+  'hub_project_clone',
+  'hub_group_create',
+  'hub_group_members',
+];
+
 /** `mcp__hub__<tool>` names for the agents' allow lists. */
-export const hubToolNames = (server: string) => HUB_TOOLS.map((t) => `mcp__${server}__${t.name}`);
+export const hubToolNames = (server: string) => [...HUB_TOOLS.map((t) => t.name), ...ADMIN_TOOL_NAMES].map((n) => `mcp__${server}__${n}`);

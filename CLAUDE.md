@@ -78,7 +78,8 @@ crates/         Rust server, API client and terminal UI (Cargo workspace)
   the hub's `hub_*` tools it forwards). `hub-tools.ts` (`hub-tools-spec.ts` lists them) lets an
   agent read the hub and change it: every change waits for an approval card with `hub` in the
   feed (`POST /sessions/:id/hub`, polled at `/sessions/:id/hub/:requestId`), whatever the
-  permission mode.
+  permission mode. `hub-tools-admin.ts` holds the settings / skills / rules / projects /
+  groups tools.
 - `project-mcp.ts` — MCP servers the hub keeps for projects and groups (encrypted values,
   bindings like SSH), handed to agent sessions per turn (RunContext `mcpServers`, stdio or
   http / sse) and described in their context; never written to the agents' own configs.

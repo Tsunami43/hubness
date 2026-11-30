@@ -16,7 +16,7 @@ import { readFileSafe, safeJoin } from '../fsops.ts';
 import * as git from '../git.ts';
 import { attachmentPath, MAX_ATTACHMENT, removeSessionAttachments, resolveAttachments, saveAttachment } from '../attachments.ts';
 import { isActive, respondApproval, retire, sendMessage, sessionCwd, stopSession } from '../runtime.ts';
-import { callHubTool, forgetHubSession, HUB_TOOLS, pollHub, respondHub } from '../hub-tools.ts';
+import { callHubTool, forgetHubSession, hubTools, pollHub, respondHub } from '../hub-tools.ts';
 import { browserAction, closeSessionBrowser } from '../browser.ts';
 import { previewPortFor } from '../runs.ts';
 import { AgentConfigSchema, parseBody, pumpSSE, shortText, validateAgent } from './http.ts';
@@ -279,7 +279,7 @@ sessionRoutes.post('/sessions/:id/convert', async (c) => {
 
 sessionRoutes.get('/sessions/:id/hub/tools', (c) => {
   sessionOr404(c.req.param('id'));
-  return c.json(HUB_TOOLS);
+  return c.json(hubTools());
 });
 sessionRoutes.post('/sessions/:id/hub', async (c) => {
   const b = await parseBody(c, HubCall);
