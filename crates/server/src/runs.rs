@@ -457,6 +457,17 @@ impl TermSize {
 }
 
 /// Start a run command (one run at a time: a running one is returned as is).
+/// `docker compose … up` (or `docker-compose … up`) → the same compose with `stop`: on Stop the
+/// containers must go too. The daemon owns them; the compose client is killed after 3 s, long
+/// before compose's own 10 s stop timeout, and the containers would keep running and holding
+/// their ports. Global options before `up` (-f, -p, --profile…) are kept; None for anything else.
+pub fn compose_stop_command(command: &str) -> Option<String> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[;&|(]\s*)(docker\s+compose|docker-compose)((?:\s+[^\s;&|)]+)*?)\s+up(?:$|[\s;&|)])").expect("compose regex")
+    });
+    RE.captures(command).map(|c| format!("{}{} stop", &c[1], &c[2]))
+}
+
 pub fn start_run(db: &Connection, config: &Config, p: &Project, id: &str, size: &TermSize) -> ApiResult<RunState> {
     let r = run_or_404(db, p, id)?;
     if is_running(id) {
@@ -466,6 +477,32 @@ pub fn start_run(db: &Connection, config: &Config, p: &Project, id: &str, size: 
     let env = secrets::env(db, &config.data_dir, &p.id)?;
     let spec = environments::exec_command(db, config, &Scope::Project(p.clone()), Some(&r.command), env, r.docker)?;
     let docker = environments::runtime_of(db, p)?.environment == RuntimeEnvironment::Docker;
+    // compose on this machine (in a docker-environment project the command runs in the container)
+    let on_kill: Option<terminal::Callback> = match (docker, compose_stop_command(&r.command)) {
+        (false, Some(stop)) => {
+            let (prev, cwd, env) = (spec.on_kill, spec.cwd.clone(), spec.env.clone());
+            Some(Box::new(move || {
+                if let Some(f) = &prev {
+                    f();
+                }
+                // on its own: it outlives the compose client that is being killed
+                use std::os::unix::process::CommandExt;
+                let _ = std::process::Command::new("bash")
+                    .args(["-lc", &stop])
+                    .current_dir(&cwd)
+                    .env_clear()
+                    .envs(crate::config::child_env())
+                    .envs(env.iter().map(|(k, v)| (k, v)))
+                    .process_group(0)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|mut c| std::thread::spawn(move || c.wait()));
+            }))
+        }
+        _ => spec.on_kill,
+    };
     let entry = Arc::new(Mutex::new(Running::default()));
     let key = preview_key(&p.id, &r.id);
     let host = config.host.clone();
@@ -501,7 +538,7 @@ pub fn start_run(db: &Connection, config: &Config, p: &Project, id: &str, size: 
         rows: size.rows,
         on_output: Some(Box::new(on_output)),
         on_exit: Some(Box::new(on_exit)),
-        on_kill: spec.on_kill,
+        on_kill,
     });
     lock(&entry).job_id = job.id;
     lock(&RUNNING).insert(r.id.clone(), entry);
@@ -797,6 +834,32 @@ async fn preview_logs_clear(State(s): State<AppState>, UrlPath((id, port)): Ids)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_of_a_compose_run_stops_its_containers() {
+        assert_eq!(compose_stop_command("docker compose up --build").as_deref(), Some("docker compose stop"));
+        assert_eq!(compose_stop_command("docker-compose up").as_deref(), Some("docker-compose stop"));
+        assert_eq!(
+            compose_stop_command("docker compose -f dev.yml -p shop --profile web up -d").as_deref(),
+            Some("docker compose -f dev.yml -p shop --profile web stop")
+        );
+        assert_eq!(compose_stop_command("npm i && docker compose up").as_deref(), Some("docker compose stop"));
+        assert_eq!(
+            compose_stop_command("docker compose --project-name up-stack up").as_deref(),
+            Some("docker compose --project-name up-stack stop")
+        );
+        for c in [
+            "docker compose logs -f --tail=200",
+            "docker compose down",
+            "npm run dev",
+            "docker run -p 80:80 nginx",
+            "echo docker compose up-to-date",
+            "docker compose up-to-date",
+            "mydocker compose up",
+        ] {
+            assert_eq!(compose_stop_command(c), None, "{c}");
+        }
+    }
+
     use super::*;
     use hubness_core::ProjectKind;
 

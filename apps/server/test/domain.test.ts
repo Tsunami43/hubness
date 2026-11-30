@@ -97,3 +97,15 @@ test('a restart expires the permission requests of interrupted sessions', async 
   assert.deepEqual(all.filter((e) => e.kind === 'approval').map((e) => (e as { status: string }).status), ['allowed', 'expired']);
   assert.equal(all.at(-1)!.kind, 'notice');
 });
+
+test('Stop of a compose run stops its containers: the compose stop command', async () => {
+  const { composeStopCommand } = await import('../src/runs.ts');
+  assert.equal(composeStopCommand('docker compose up --build'), 'docker compose stop');
+  assert.equal(composeStopCommand('docker-compose up'), 'docker-compose stop');
+  assert.equal(composeStopCommand('docker compose -f dev.yml -p shop --profile web up -d'), 'docker compose -f dev.yml -p shop --profile web stop');
+  assert.equal(composeStopCommand('npm i && docker compose up'), 'docker compose stop');
+  assert.equal(composeStopCommand('docker compose --project-name up-stack up'), 'docker compose --project-name up-stack stop');
+  // not an `up`: nothing to stop on Stop
+  for (const c of ['docker compose logs -f --tail=200', 'docker compose down', 'npm run dev', 'docker run -p 80:80 nginx', 'echo docker compose up-to-date', 'docker compose up-to-date', 'mydocker compose up'])
+    assert.equal(composeStopCommand(c), null, c);
+});
