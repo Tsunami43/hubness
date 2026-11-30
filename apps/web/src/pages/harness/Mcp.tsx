@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ExternalLink, Info, Library, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AgentKind, McpAgentInfo, McpCatalogEntry, McpCatalogVar, McpInstallOption, McpResponse, McpServerInfo, McpTransport } from '@hubness/shared';
 import { api } from '../../lib/api';
-import { useApi } from '../../lib/query';
+import { useAction, useApi } from '../../lib/query';
 import { AgentIcon } from '../../components/AgentIcon';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { Select } from '../../components/Select';
@@ -371,28 +371,16 @@ function ManualForm({ init, agents, project, onDone, onCancel }: { init: FormIni
   const [url, setUrl] = useState(init.url ?? '');
   const [headers, setHeaders] = useState(init.transport === 'stdio' ? '' : (init.keys ?? []).map((k) => `${k}: `).join('\n'));
   const [picked, setPicked] = useState<AgentKind[]>(init.agents ?? agents.filter((a) => a.supported && !a.error).map((a) => a.kind));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async () => {
-    setError(null);
+  const { run: add, busy, error, setError } = useAction(async (spec: Parameters<typeof api.mcpAdd>[0]) => onDone(await api.mcpAdd(spec, project)));
+  const submit = () => {
     const pairs = transport === 'stdio' ? parsePairs(env, '=') : parsePairs(headers, ':');
     if ('bad' in pairs) return setError(t('mcp.badLine', { line: pairs.bad }));
-    setBusy(true);
-    try {
-      const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, transport));
-      onDone(
-        await api.mcpAdd(
-          transport === 'stdio'
-            ? { name: name.trim(), transport, command: command.trim(), args: args.split('\n').map((x) => x.trim()).filter(Boolean), env: pairs.ok, agents: kinds }
-            : { name: name.trim(), transport, url: url.trim(), headers: pairs.ok, agents: kinds },
-          project,
-        ),
-      );
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, transport));
+    return add(
+      transport === 'stdio'
+        ? { name: name.trim(), transport, command: command.trim(), args: args.split('\n').map((x) => x.trim()).filter(Boolean), env: pairs.ok, agents: kinds }
+        : { name: name.trim(), transport, url: url.trim(), headers: pairs.ok, agents: kinds },
+    );
   };
   const area = `${inputCls} min-h-16 font-mono text-[13px]`;
   return (
@@ -596,16 +584,14 @@ function InstallForm({ entry, agents, existing, project, onBack, onDone }: { ent
   const vars = opt.kind === 'remote' ? opt.headers : opt.env;
   const [values, setValues] = useState<Record<string, string>>({});
   const [picked, setPicked] = useState<AgentKind[]>(agents.filter((a) => canHave(a, opt.transport)).map((a) => a.kind));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run: add, busy, error, setError } = useAction(async (spec: Parameters<typeof api.mcpAdd>[0]) => onDone(await api.mcpAdd(spec, project)));
   useEffect(() => {
     setArgs(opt.args.join('\n'));
     setUrl(opt.url ?? '');
     setValues(Object.fromEntries(vars.map((v) => [v.name, v.value ?? ''])));
   }, [idx]);
   const options = useMemo(() => entry.options.map((o, i) => ({ value: String(i), label: optionLabel(o) })), [entry]);
-  const submit = async () => {
-    setError(null);
+  const submit = () => {
     const argList = args.split('\n').map((x) => x.trim()).filter(Boolean);
     const missing = vars.filter((v) => v.required && !(values[v.name] ?? '').trim()).map((v) => v.name);
     if (missing.length) return setError(t('mcp.fillRequired', { names: missing.join(', ') }));
@@ -614,21 +600,11 @@ function InstallForm({ entry, agents, existing, project, onBack, onDone }: { ent
     // optional values left empty are not written
     const filled = Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''));
     const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, opt.transport));
-    setBusy(true);
-    try {
-      onDone(
-        await api.mcpAdd(
-          opt.kind === 'remote'
-            ? { name: name.trim(), transport: opt.transport, url: url.trim(), headers: filled, agents: kinds }
-            : { name: name.trim(), transport: 'stdio', command: opt.command ?? '', args: argList, env: filled, agents: kinds },
-          project,
-        ),
-      );
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    return add(
+      opt.kind === 'remote'
+        ? { name: name.trim(), transport: opt.transport, url: url.trim(), headers: filled, agents: kinds }
+        : { name: name.trim(), transport: 'stdio', command: opt.command ?? '', args: argList, env: filled, agents: kinds },
+    );
   };
   return (
     <form

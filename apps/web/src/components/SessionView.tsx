@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router';
 import { Archive, ArchiveRestore, ArrowUp, FolderInput, Loader2, Pencil, RotateCcw, Settings2, Square, Trash2 } from 'lucide-react';
 import type { AgentConfig, HubEvent, ProjectSuggestion } from '@hubness/shared';
 import { api } from '../lib/api';
+import { useAction } from '../lib/query';
 import { askDeleteSession } from './deleteSession';
 import { agentLabel, permissionLabel } from '../lib/format';
 import { useLocalStorage, useSessionStream, type SessionScope } from '../lib/hooks';
@@ -613,8 +614,6 @@ function SessionSettings({
 }) {
   const [title, setTitle] = useState(session.title);
   const [agent, setAgent] = useState(session.agent);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -624,17 +623,10 @@ function SessionSettings({
     }
   }, [open, session]);
 
-  const save = async () => {
-    setBusy(true);
-    try {
-      onSaved(await api.updateSession(session.id, { title, agent: { model: agent.model, permissionMode: agent.permissionMode } }));
-      onClose();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: save, busy, error, setError } = useAction(async () => {
+    onSaved(await api.updateSession(session.id, { title, agent: { model: agent.model, permissionMode: agent.permissionMode } }));
+    onClose();
+  });
 
   const remove = async () => {
     const ok = await askDeleteSession(session, t('session.deleteConfirm'));

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Check, Copy, KeyRound, Pencil, Plug, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
 import type { SshConnection } from '@hubness/shared';
 import { api } from '../../lib/api';
-import { useApi } from '../../lib/query';
+import { useAction, useApi } from '../../lib/query';
 import { Button, Empty, ErrorLine, Field, IconButton, inputCls, Sheet, Spinner } from '../../components/ui';
 import { t } from '../../i18n';
 import { Header } from './parts';
@@ -195,23 +195,13 @@ function SshForm({ initial, onClose, onSaved }: { initial: SshConnection | null;
   const [description, setDescription] = useState(initial?.description ?? '');
   const [importKey, setImportKey] = useState(false);
   const [privateKey, setPrivateKey] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  const save = async () => {
-    setBusy(true);
-    setError(null);
+  const { run: save, busy, error } = useAction(async () => {
     const body = { name: name.trim(), host: host.trim(), port: Number(port) || 22, username: username.trim(), description };
-    try {
-      if (initial) await api.updateSsh(initial.id, body);
-      else await api.createSsh({ ...body, ...(importKey && privateKey.trim() ? { privateKey } : {}) });
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+    if (initial) await api.updateSsh(initial.id, body);
+    else await api.createSsh({ ...body, ...(importKey && privateKey.trim() ? { privateKey } : {}) });
+    onSaved();
+  });
 
   return (
     <Sheet

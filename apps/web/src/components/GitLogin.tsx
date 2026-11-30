@@ -4,6 +4,7 @@ import { Check, CircleAlert, Copy, ExternalLink } from 'lucide-react';
 import { ProviderIcon } from './ProviderIcon';
 import type { GitAuthProblem, GitCredentialInfo, GitCredentialKind, JobInfo } from '@hubness/shared';
 import { api } from '../lib/api';
+import { useAction } from '../lib/query';
 import { t } from '../i18n';
 import { Button, ErrorLine, Field, Layer, Sheet, inputCls } from './ui';
 import { sheetTermSize } from './Terminal';
@@ -79,8 +80,6 @@ export function GitLoginSheet({
   const [kind, setKind] = useState<GitCredentialKind>('token');
   const [username, setUsername] = useState('');
   const [secret, setSecret] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   // hosts of the projects' remotes first (the ones likely to need a login), then public hostings
   const [suggested, setSuggested] = useState<string[]>(POPULAR_HOSTS);
 
@@ -132,18 +131,10 @@ export function GitLoginSheet({
   };
   const ready = h && username.trim() && secret;
 
-  const save = async () => {
-    if (!ready) return;
-    setBusy(true);
-    setError(null);
-    try {
-      onSaved(await api.setGitCredential(h, { username: username.trim(), kind, secret: kind === 'token' ? secret.trim() : secret }));
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: saveLogin, busy, error, setError } = useAction(async () =>
+    onSaved(await api.setGitCredential(h, { username: username.trim(), kind, secret: kind === 'token' ? secret.trim() : secret })),
+  );
+  const save = () => (ready ? saveLogin() : undefined);
 
   return (
     <Sheet

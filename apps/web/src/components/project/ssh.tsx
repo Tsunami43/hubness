@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { KeyRound, Plug, Plus, X } from 'lucide-react';
 import type { SshBinding, SshConnection } from '@hubness/shared';
 import { api } from '../../lib/api';
+import { useAction } from '../../lib/query';
 import { t } from '../../i18n';
 import { Button, ErrorLine, IconButton, inputCls, Spinner } from '../ui';
 
@@ -16,10 +17,8 @@ export function SshBindingsPanel({ scope }: { scope: Scope }) {
   const [all, setAll] = useState<SshConnection[] | null>(null);
   const [list, setList] = useState<{ connectionId: string; note: string }[] | null>(null);
   const [saved, setSaved] = useState<string>('');
-  const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
   const [tested, setTested] = useState<{ id: string; ok: boolean; output: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const key = 'projectId' in scope ? scope.projectId : scope.groupId;
 
   const apply = useCallback((b: SshBinding[]) => {
@@ -47,18 +46,10 @@ export function SshBindingsPanel({ scope }: { scope: Scope }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  const save = async () => {
-    if (!list) return;
-    setBusy(true);
-    setError(null);
-    try {
-      apply(await api.setSshBindings(scope, list));
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: saveBindings, busy, error, setError } = useAction(async (next: { connectionId: string; note: string }[]) =>
+    apply(await api.setSshBindings(scope, next)),
+  );
+  const save = () => (list ? saveBindings(list) : undefined);
 
   // "Test" right here: the connection becomes the agent's without a trip to System → SSH
   const test = async (id: string) => {

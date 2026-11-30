@@ -3,7 +3,7 @@ import { Link, Navigate, useNavigate, useParams } from 'react-router';
 import { Boxes, FolderGit2, MessagesSquare, Plus, Server, Settings2, SquareTerminal, Trash2 } from 'lucide-react';
 import type { GroupDetail, Project } from '@hubness/shared';
 import { api } from '../lib/api';
-import { useApi } from '../lib/query';
+import { useAction, useApi } from '../lib/query';
 import { RepoWorkspace, useDesktop, useGitByRepo, type Tool } from '../components/RepoWorkspace';
 import { MobileWorkspace, SimpleViewButton } from '../components/MobileWorkspace';
 import { useLocalStorage } from '../lib/hooks';
@@ -129,9 +129,7 @@ function GroupSettings({ group, onSaved, onAddProject }: { group: GroupDetail; o
   const [all, setAll] = useState<Project[] | null>(null);
   const [context, setContext] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setName(group.name);
@@ -144,20 +142,12 @@ function GroupSettings({ group, onSaved, onAddProject }: { group: GroupDetail; o
     api.projects().then((list) => setAll(list.filter((p) => p.kind === 'normal')), () => {});
   }, [group]);
 
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await api.updateGroup(group.id, { name, description, instructions, folder: folder.trim() || null, projectIds: members });
-      onSaved();
-      setSaved(true);
-      setTimeout(() => setSaved(false), 1500);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: save, busy, error, setError } = useAction(async () => {
+    await api.updateGroup(group.id, { name, description, instructions, folder: folder.trim() || null, projectIds: members });
+    onSaved();
+    setSaved(true);
+    setTimeout(() => setSaved(false), 1500);
+  });
 
   const remove = async () => {
     try {
