@@ -128,6 +128,8 @@ All settings are environment variables (see [`.env.example`](../.env.example)):
 | `HUBNESS_PREVIEW_INJECT` | on | `0` stops the preview proxy from adding its helper script to pages |
 | `HUBNESS_TAILSCALE` | `tailscale` | The Tailscale CLI the hub opens preview ports with behind Tailscale Serve; `0` turns that off |
 
-> **Security.** hubness gives agents shell access to the host. Keep it on `127.0.0.1`
-> unless it has its account (`hubness user add`; the TypeScript dev server has none and refuses
-> any other host), and put it behind HTTPS or a VPN before it leaves your machine.
+> **Security.** hubness gives agents shell access to the host. It always asks for its account
+> (made at the first visit or with `hubness user add`), also on `127.0.0.1`: a sandboxed agent
+> shares the host network and must not be able to drive the hub. Put it behind HTTPS or a VPN
+> before it leaves your machine. The TypeScript dev server has no sign-in, refuses any host
+> but loopback, and doesn't keep sandboxed agents away from its API — use it for development only.

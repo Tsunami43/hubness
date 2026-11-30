@@ -141,7 +141,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             println!("hubness: plain HTTP — use an HTTPS reverse proxy or a VPN across untrusted networks");
         }
     } else {
-        println!("hubness: no accounts yet — open to this machine only; create one in the web app or with `hubness user add <name>`");
+        println!("hubness: no account yet — create it in the web app on this machine or with `hubness user add <name>`");
     }
     // previews of a hub behind Tailscale Serve get their ports passed through it
     tailscale::init(addr.port(), &cfg.host);

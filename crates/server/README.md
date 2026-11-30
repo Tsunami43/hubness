@@ -22,9 +22,12 @@ by default so `cargo build` and `cargo test` need no web build; release builds (
 
 ## Remote access
 
-hubness is single-user: one account (username + password, argon2id), set at the first
-sign-in. Without it the hub listens on 127.0.0.1 and asks for nothing; the web app offers to
-create the account, which is accepted only from the hub's own machine.
+hubness is single-user: one account (username + password, argon2id), and sign-in is always
+required. Until the account exists the hub listens on 127.0.0.1 and answers nothing but
+health and `/api/auth/*`: the web app asks for the account, which is accepted only from the
+hub's own machine (or made with `hubness user add`). There is no open mode, even on loopback:
+a sandboxed agent shares the host network, and an API that trusts loopback would let it
+change hub settings, including its own project's environment.
 To reach the hub from another machine:
 
 ```sh
@@ -41,9 +44,10 @@ mode 0600) and sets an HttpOnly `SameSite=Lax` cookie for browsers. Failed sign-
 off per username and address. Settings → Account (web and TUI) changes the password
 (`PUT /api/auth/password` with the current one) and signs out; `hubness user add|passwd|show`
 works on the data folder (`HUBNESS_DATA_DIR`, also while the hub runs) — `passwd` is the way
-back in after a forgotten password. Without an account, a request (API or preview port)
-addressed to a host name other than `localhost`, an IP address, `HUBNESS_HOST` or one of
-`HUBNESS_ALLOWED_HOSTS` is refused (DNS rebinding); the TypeScript server always checks it. A password change ends the account's other sessions.
+back in after a forgotten password. Without an account, a request addressed to a host name
+other than `localhost`, an IP address, `HUBNESS_HOST` or one of `HUBNESS_ALLOWED_HOSTS` is
+refused (DNS rebinding: a rebound page must not claim the first-run setup); the TypeScript
+server always checks it. A password change ends the account's other sessions.
 Migration v7 keeps only the first account of hubs that had several. The hub MCP server of an agent session
 calls it back with a random token of that session from its environment; the token opens only
 that session's `POST /api/sessions/<id>/{pane,browser}`, never the rest of the API.
@@ -51,7 +55,7 @@ that session's `POST /api/sessions/<id>/{pane,browser}`, never the rest of the A
 The hub speaks plain HTTP — across untrusted networks put it behind an HTTPS reverse proxy
 (Caddy, nginx) or a VPN (Tailscale, WireGuard). The TypeScript server has no sign-in and
 stays loopback-only (it only shares the `users` / `auth_sessions` tables through migration
-v4).
+v4): it is a development server, and its sandbox does not keep an agent away from the hub API.
 
 ## Rules while both servers exist
 
@@ -97,7 +101,7 @@ v4).
 | Harness | `/harness/mcp` (MCP servers × agents from the agents' own configs: add, connect, disconnect, delete; TOML edited with `toml_edit`), `/harness/mcp/catalog` (the MCP Registry, proxied and normalized, `catalog.rs`), `/harness/skills…` (skills × agents: view, copy, create, import from git, remove into the hub trash, `skills.rs`), `/harness/extensions`, `/harness/:kind/extensions`, `/harness/:kind/rules`, `/harness/:kind/file` (`extensions/`) | done |
 | Voice | `GET/PUT /voice`, `POST /voice/install` and `POST /voice/models/:id` (terminal jobs: whisper.cpp build, model download), `DELETE /voice/models/:id`, `POST /voice/transcribe` (local whisper-cli + ffmpeg) | done |
 | SSH | `GET/POST /ssh`, `PATCH/DELETE /ssh/:id`, `POST /ssh/:id/test` (pins host keys), `GET/PUT /projects/:id/ssh` and `/groups/:id/ssh`; keys via `ssh-keygen`, private key encrypted like secrets; agent turns get an ssh-agent, an ssh config with aliases and wrappers (`ssh.rs`) | done |
-| Preview helper and agent browser | the preview proxy injects `preview-inject.js` and serves `/__hubness/*`; `GET/DELETE /projects/:id/previews/:port/logs`; `POST /sessions/:id/browser` drives a headless Chromium over a CDP pipe (`browser.rs`); `hubness mcp` has the `preview_*` tools. On a hub with accounts the headless page gets a service cookie for the preview port only | done |
+| Preview helper and agent browser | the preview proxy injects `preview-inject.js` and serves `/__hubness/*`; `GET/DELETE /projects/:id/previews/:port/logs`; `POST /sessions/:id/browser` drives a headless Chromium over a CDP pipe (`browser.rs`); `hubness mcp` has the `preview_*` tools. The headless page gets a service cookie for the preview port only | done |
 | System | `/system/*`: platform, overview (CPU, memory, disks, GPUs, sensors), Docker containers/networks/volumes (logs, actions, safe removal), systemd units (launchd on macOS), package managers and pacman package info; `POST /ask` | done |
 
 Session events are passed through as JSON (`HubEvent` is

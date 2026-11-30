@@ -247,7 +247,7 @@ do_install() {
   elif ! setup_hub; then
     say "${B}Next:${N}"
     say "  hubness server start        ${D}run the hub in the background (http://127.0.0.1:8787)${N}"
-    say "  hubness user add <name>     ${D}an account: needed to reach the hub from elsewhere${N}"
+    say "  hubness user add <name>     ${D}the hub's account (or create it at the first visit)${N}"
     say "  hubness tui                 ${D}terminal UI (or: hubness webapp)${N}"
   fi
 }

@@ -1,10 +1,12 @@
 //! Sign-in with user accounts (see `users.rs`).
 //!
-//! - No accounts: the hub listens on a loopback address only (the server refuses anything
-//!   else) and asks for nothing, as before. `/api/auth/status` reports `setup: true` and the
-//!   first account can be created from this machine (`POST /api/auth/setup`) or with
-//!   `hubness user add <name>`.
-//! - With accounts every `/api` request and every preview port needs a session:
+//! - No account yet (first run): the hub listens on a loopback address only (the server
+//!   refuses anything else) and answers nothing but health and `/api/auth/*`.
+//!   `/api/auth/status` reports `setup: true`; the account is created from this machine
+//!   (`POST /api/auth/setup`) or with `hubness user add <name>`. There is no open mode: a
+//!   sandboxed agent shares the host network, so trusting loopback would let it drive the
+//!   whole API (and switch its own project out of the sandbox).
+//! - With the account every `/api` request and every preview port needs a session:
 //!   - API clients (the TUI, scripts) send `Authorization: Bearer <token>` from
 //!     `POST /api/auth/login`;
 //!   - browsers get the same session as an HttpOnly cookie (EventSource can't send headers).
@@ -72,7 +74,7 @@ fn allowed_host(host: &str, extra: &[String]) -> bool {
     name == "localhost" || name.parse::<IpAddr>().is_ok() || extra.contains(&name)
 }
 
-/// DNS rebinding protection for what a hub without accounts trusts to this machine: a page of
+/// DNS rebinding protection for the first-run setup of a hub without an account: a page of
 /// another site can point its own name at 127.0.0.1 and become same-origin with the hub, but
 /// the browser still sends that name as Host. Allowed: localhost, an IP address (a page can't
 /// be same-origin with one it doesn't serve), `HUBNESS_HOST` and `HUBNESS_ALLOWED_HOSTS`.
@@ -109,7 +111,7 @@ fn agent_route(path: &str) -> Option<&str> {
 /// Who makes a request.
 #[derive(Clone, Debug)]
 pub enum Principal {
-    /// No accounts yet and the request comes from this machine.
+    /// Sign-in is not turned on in this process (tests that build the router directly).
     Open,
     /// The hub MCP server of an agent session, on that session's MCP routes only.
     Agent,
@@ -207,13 +209,11 @@ pub fn preview_pass(port: u16) -> String {
 }
 
 fn preview_authorized(db: &Connection, headers: &HeaderMap, port: u16) -> bool {
-    (!has_users(db) && known_host(headers))
-        || authenticate(db, headers).is_some()
-        || cookie_value(headers, PREVIEW_COOKIE).is_some_and(|v| eq(v, &preview_pass(port)))
+    authenticate(db, headers).is_some() || cookie_value(headers, PREVIEW_COOKIE).is_some_and(|v| eq(v, &preview_pass(port)))
 }
 
 /// May the request use the preview of `port`? Preview ports listen on the hub's own address:
-/// the browser's hub session (or no accounts at all), or the agents' browser with its pass.
+/// the browser's hub session, or the agents' browser with its pass.
 pub fn authorized(headers: &HeaderMap, port: u16) -> bool {
     let Some(db) = db() else { return true };
     preview_authorized(&db, headers, port)
@@ -242,21 +242,18 @@ pub fn strip_credentials(headers: &mut HeaderMap) {
     }
 }
 
-/// `/api` guard: everything but health and the auth routes needs a session once the hub has
-/// accounts. The handlers get a `Caller`.
+/// `/api` guard: everything but health and the auth routes needs a session (before the
+/// account exists nothing else is open). The handlers get a `Caller`.
 pub async fn guard(mut req: Request, next: Next) -> Response {
     let (local, ip) = local_peer(&req);
     // `None` until `init` (tests building the router directly): nothing is checked
     let checked = db().map(|db| (identify(&db, req.headers(), req.uri().path()), has_users(&db)));
-    let Some((mut principal, users_exist)) = checked else {
+    let Some((principal, users_exist)) = checked else {
         req.extensions_mut().insert(Caller { principal: Some(Principal::Open), local, ip });
         return next.run(req).await;
     };
     if !users_exist && !known_host(req.headers()) {
         return HttpError::new(403, "This host name is not allowed: add it to HUBNESS_ALLOWED_HOSTS").into_response();
-    }
-    if principal.is_none() && !users_exist && local {
-        principal = Some(Principal::Open);
     }
     let path = req.uri().path();
     let open = path == "/health" || path.starts_with("/auth/") || path == "/api/health" || path.starts_with("/api/auth/");
@@ -264,7 +261,7 @@ pub async fn guard(mut req: Request, next: Next) -> Response {
         let msg = if users_exist {
             "Sign in to hubness"
         } else {
-            "This hub has no accounts yet: create one on its machine with `hubness user add <name>`"
+            "This hub has no account yet: create it in the web app on the hub's machine or with `hubness user add <name>`"
         };
         return HttpError::new(401, msg).into_response();
     }
@@ -298,8 +295,9 @@ async fn verify(password: String, hash: Option<String>) -> bool {
 }
 
 async fn status(Extension(c): Extension<Caller>) -> Json<AuthStatus> {
-    let required = db().is_some_and(|db| has_users(&db));
-    Json(AuthStatus { required, setup: !required, user: c.user().cloned() })
+    // sign-in is always required; `setup` until the account exists
+    let Some(db) = db() else { return Json(AuthStatus { required: false, setup: false, user: None }) };
+    Json(AuthStatus { required: true, setup: !has_users(&db), user: c.user().cloned() })
 }
 
 #[derive(Deserialize)]
@@ -463,10 +461,10 @@ mod tests {
         assert_eq!(pass.len(), 64);
         assert_eq!(pass, preview_pass(8790));
         assert_ne!(pass, preview_pass(8791), "a pass is for one port");
-        assert!(preview_authorized(&db, &HeaderMap::new(), 8790), "no account: previews are as open as the hub");
-        let mut rebound = HeaderMap::new();
-        rebound.insert(header::HOST, HeaderValue::from_static("evil.example:8790"));
-        assert!(!preview_authorized(&db, &rebound, 8790), "a foreign host name (DNS rebinding)");
+        assert!(!preview_authorized(&db, &HeaderMap::new(), 8790), "no account yet: previews are closed like the API");
+        let mut local = HeaderMap::new();
+        local.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8790"));
+        assert!(!preview_authorized(&db, &local, 8790), "loopback is not trusted (a sandboxed agent shares it)");
 
         let user = users::create_first(&db, "alice", "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$aGFzaA").unwrap();
         let session = users::create_session(&db, &user.id).unwrap();
