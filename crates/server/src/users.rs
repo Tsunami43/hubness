@@ -122,14 +122,13 @@ pub fn create_first(db: &Connection, username: &str, hash: &str) -> ApiResult<Us
     })
 }
 
-/// Set a new password and end the user's sessions (except `keep`, the session that changed it).
-pub fn set_password(db: &Connection, id: &str, hash: &str, keep: Option<&str>) -> ApiResult<()> {
+/// Set a new password and end all the user's sessions (only `hubness user passwd` changes it).
+pub fn set_password(db: &Connection, id: &str, hash: &str) -> ApiResult<()> {
     db::tx(db, || {
         if db.execute("UPDATE users SET password_hash = ? WHERE id = ?", params![hash, id])? == 0 {
             return Err(HttpError::not_found("No such user"));
         }
-        let keep = keep.map(token_hash).unwrap_or_default();
-        db.execute("DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?", params![id, keep])?;
+        db.execute("DELETE FROM auth_sessions WHERE user_id = ?", params![id])?;
         Ok(())
     })
 }
@@ -223,7 +222,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         (Some("passwd"), 1 | 2) => {
             let Some(user) = account else { anyhow::bail!("the hub has no account yet: `hubness user add <name>`") };
             let password = read_password(&format!("New password for {}", user.username))?;
-            set_password(&db, &user.id, &hash_password(&password).map_err(err)?, None).map_err(err)?;
+            set_password(&db, &user.id, &hash_password(&password).map_err(err)?).map_err(err)?;
             println!("password changed for {} (signed out everywhere)", user.username);
         }
         (Some("show" | "list"), 1) => match account {
@@ -316,10 +315,10 @@ mod tests {
         let t2 = create_session(&db, &a.id).unwrap();
         assert_eq!(session_user(&db, &t1).unwrap(), Some(a.clone()));
         assert_eq!(session_user(&db, "nope").unwrap(), None);
-        set_password(&db, &a.id, h, Some(&t2)).unwrap();
-        assert_eq!(session_user(&db, &t1).unwrap(), None, "a password change ends other sessions");
-        assert!(session_user(&db, &t2).unwrap().is_some(), "but keeps the one that changed it");
         delete_session(&db, &t2).unwrap();
         assert_eq!(session_user(&db, &t2).unwrap(), None);
+        assert!(session_user(&db, &t1).unwrap().is_some());
+        set_password(&db, &a.id, h).unwrap();
+        assert_eq!(session_user(&db, &t1).unwrap(), None, "a new password ends every session");
     }
 }

@@ -41,10 +41,9 @@ exists every `/api` request and every preview port needs a session: `POST /api/a
 `{username, password}` returns `{token, user}` for API clients (`Authorization: Bearer`;
 the TUI asks on start and keeps the token per hub URL in `~/.config/hubness/tui.json`,
 mode 0600) and sets an HttpOnly `SameSite=Lax` cookie for browsers. Failed sign-ins back
-off per username and address. Settings → Account (web and TUI) changes the password
-(`PUT /api/auth/password` with the current one) and signs out; `hubness user add|passwd|show`
-works on the data folder (`HUBNESS_DATA_DIR`, also while the hub runs) — `passwd` is the way
-back in after a forgotten password. Without an account, a request addressed to a host name
+off per username and address. Settings → Account (web and TUI) shows the account and signs out; the password is changed only
+on the hub machine: `hubness user add|passwd|show` works on the data folder (`HUBNESS_DATA_DIR`,
+also while the hub runs), and `passwd` signs the account out everywhere. Without an account, a request addressed to a host name
 other than `localhost`, an IP address, `HUBNESS_HOST` or one of `HUBNESS_ALLOWED_HOSTS` is
 refused (DNS rebinding: a rebound page must not claim the first-run setup); the TypeScript
 server always checks it. A password change ends the account's other sessions.
@@ -72,7 +71,7 @@ v4): it is a development server, and its sandbox does not keep an agent away fro
 | Area | Routes | State |
 | --- | --- | --- |
 | Core | `GET /health`, CSRF guard, `{error}` responses, web app + SPA fallback | done |
-| Auth | accounts: `/auth/status`, `/auth/login`, `/auth/setup`, `/auth/logout`, `PUT /auth/password` (one account); `hubness user add|passwd|show` — Rust only | done |
+| Auth | accounts: `/auth/status`, `/auth/login`, `/auth/setup`, `/auth/logout` (one account; the password only through the CLI); `hubness user add|passwd|show` — Rust only | done |
 | Database | open, WAL, migrations v1–v4 | done |
 | Projects | `GET /projects`, `GET /projects/discover`, `POST /projects/import`, `PATCH /projects/:id`, `DELETE /projects/:id` | done (incl. `?files=1&confirm=` with the TS safety checks) |
 | Settings | `GET /settings`, `PUT /settings` | done |

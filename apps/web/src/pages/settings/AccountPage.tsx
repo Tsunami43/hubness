@@ -1,14 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { LogOut, UserRound } from 'lucide-react';
-import { api } from '../../lib/api';
-import { useAction } from '../../lib/query';
 import { t } from '../../i18n';
 import { useAuth } from '../../components/AuthGate';
 import { Button, ErrorLine, Field, inputCls } from '../../components/ui';
 
 /**
  * Settings → Account: the hub's one account (hubness is a one-person hub). Shows who is signed
- * in, changes the password and logs out; a hub without an account can create it here.
+ * in and logs out (the password is changed with `hubness user passwd` on the hub machine); a hub
+ * without an account can create it here.
  */
 export function AccountPage() {
   const auth = useAuth();
@@ -24,51 +23,7 @@ export function AccountPage() {
           {t('auth.logout')}
         </Button>
       </div>
-      <ChangePassword username={auth.user.username} />
     </div>
-  );
-}
-
-function ChangePassword({ username }: { username: string }) {
-  const [current, setCurrent] = useState('');
-  const [password, setPassword] = useState('');
-  const [repeat, setRepeat] = useState('');
-  const [done, setDone] = useState(false);
-  const { run: change, busy, error, setError } = useAction(async () => {
-    setDone(false);
-    await api.changePassword({ currentPassword: current, password });
-    setCurrent('');
-    setPassword('');
-    setRepeat('');
-    setDone(true);
-  });
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (password !== repeat) return setError(t('auth.mismatch'));
-    void change();
-  };
-
-  return (
-    <form onSubmit={submit} className="space-y-3 rounded-xl border border-line bg-surface p-4">
-      <h3 className="text-sm font-semibold">{t('account.changePassword')}</h3>
-      {/* lets password managers tie the new password to the account */}
-      <input type="text" autoComplete="username" value={username} readOnly hidden />
-      <Field label={t('account.currentPassword')}>
-        <input className={inputCls} type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
-      </Field>
-      <Field label={t('account.newPassword')} hint={t('auth.passwordHint')}>
-        <input className={inputCls} type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
-      </Field>
-      <Field label={t('auth.repeat')}>
-        <input className={inputCls} type="password" autoComplete="new-password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
-      </Field>
-      <ErrorLine error={error} />
-      {done ? <p className="text-sm text-ok">{t('account.changed')}</p> : null}
-      <Button type="submit" variant="primary" loading={busy} disabled={!current || !password || !repeat}>
-        {t('account.changePassword')}
-      </Button>
-    </form>
   );
 }
 
