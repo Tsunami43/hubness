@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::KeyEvent;
 use hubness_client::Client;
+use hubness_core::{AgentInfo, AgentsResponse};
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -214,7 +216,7 @@ pub struct Ctx {
 #[derive(Default, Clone)]
 pub struct Shared {
     /// `GET /api/agents`.
-    pub agents: Value,
+    pub agents: Option<AgentsResponse>,
     /// `GET /api/settings`.
     pub settings: Value,
     /// Every active session (`GET /api/sessions?all=1`), kept live by the global stream.
@@ -225,6 +227,18 @@ pub struct Shared {
     pub groups: Vec<Value>,
     /// The hub URL (for links and the preview ports).
     pub base_url: String,
+}
+
+impl Shared {
+    /// The agent new sessions get when none is chosen.
+    pub fn default_kind(&self) -> String {
+        self.agents.as_ref().map_or_else(|| "claude-code".to_string(), |a| a.default_kind.clone())
+    }
+
+    /// The registered agents, in the hub's order ([] until loaded).
+    pub fn agent_list(&self) -> &[AgentInfo] {
+        self.agents.as_ref().map_or(&[], |a| &a.agents)
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -395,6 +409,23 @@ impl Ctx {
             }
         }
     }
+
+    /// Like [`Ctx::ok`], read as an API type (`hubness_core`); a body of another shape is
+    /// reported too.
+    pub fn parse<T: DeserializeOwned>(&mut self, result: anyhow::Result<Value>) -> Option<T> {
+        match decode(result) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error(e);
+                None
+            }
+        }
+    }
+}
+
+/// A task result as an API type (`hubness_core`).
+pub fn decode<T: DeserializeOwned>(result: anyhow::Result<Value>) -> anyhow::Result<T> {
+    serde_json::from_value(result?).map_err(|e| anyhow::anyhow!("unexpected response: {e}"))
 }
 
 /// A context for unit tests: no hub behind it (requests fail in the background) and nobody

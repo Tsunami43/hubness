@@ -44,7 +44,7 @@ pub struct Ask {
 impl Ask {
     /// Ask about `target` (`{kind, id, scope?}`), described as `what` in the prompt.
     pub fn start(&mut self, ctx: &mut Ctx, target: Value, what: &str) {
-        let agent = ctx.shared.agents["defaultKind"].as_str().unwrap_or("claude-code").to_string();
+        let agent = ctx.shared.default_kind();
         self.target = Some(target);
         ctx.prompt("ask:question", format!("Question for {agent} (optional) · {what}"), "");
     }
@@ -55,7 +55,7 @@ impl Ask {
             "ask:question" => {
                 let target = self.target.take();
                 if let (Ok(Value::String(q)), Some(target)) = (result, target) {
-                    let agent = ctx.shared.agents["defaultKind"].as_str().unwrap_or("claude-code").to_string();
+                    let agent = ctx.shared.default_kind();
                     let mut body = json!({ "target": target, "agent": { "kind": agent, "permissionMode": "ask" } });
                     if !q.trim().is_empty() {
                         body["question"] = json!(q.trim());

@@ -264,7 +264,7 @@ impl App {
         let Ok(v) = result else { return };
         let list = |v: Value| v.as_array().cloned().unwrap_or_default();
         match key {
-            "shared:agents" => self.ctx.shared.agents = v,
+            "shared:agents" => self.ctx.shared.agents = serde_json::from_value(v).ok(),
             "shared:settings" => self.ctx.shared.settings = v,
             "shared:sessions" => self.ctx.shared.sessions = list(v),
             "shared:projects" => self.ctx.shared.projects = list(v),

@@ -1,6 +1,7 @@
 //! The new-session composer shared by Chats and the Sessions tabs of projects and groups:
 //! the first message plus the agent, model and permission mode to start with.
 
+use hubness_core::AgentModelsResponse;
 use ratatui::text::Span;
 use serde_json::{Value, json};
 
@@ -8,6 +9,20 @@ use super::session::MODES;
 use crate::core::{Action, Ctx};
 use crate::ui::Theme;
 use crate::ui::input::TextInput;
+
+/// The model picker's items: "Agent default", then the agent's labelled options (with their
+/// descriptions when `describe`) or its plain model ids.
+pub fn model_items(m: &AgentModelsResponse, describe: bool) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = vec![(String::new(), "Agent default".into())];
+    match &m.options {
+        Some(opts) => items.extend(opts.iter().map(|o| {
+            let desc = o.description.as_deref().filter(|_| describe).map(|d| format!(" — {d}")).unwrap_or_default();
+            (o.id.clone(), format!("{}{desc}", o.label))
+        })),
+        None => items.extend(m.models.iter().map(|id| (id.clone(), id.clone()))),
+    }
+    items
+}
 
 pub struct NewSession {
     pub input: TextInput,
@@ -25,7 +40,7 @@ impl Default for NewSession {
 impl NewSession {
     /// The chosen agent or the hub default.
     pub fn agent(&self, ctx: &Ctx) -> String {
-        self.agent.clone().unwrap_or_else(|| ctx.shared.agents["defaultKind"].as_str().unwrap_or("claude-code").to_string())
+        self.agent.clone().unwrap_or_else(|| ctx.shared.default_kind())
     }
 
     /// The chosen permission mode or the hub default.
@@ -42,16 +57,13 @@ impl NewSession {
     pub fn on_action(&mut self, key: &str, ctx: &mut Ctx) -> bool {
         match key {
             "A" => {
-                let items = ctx.shared.agents["agents"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let items = ctx
+                    .shared
+                    .agent_list()
+                    .iter()
                     .map(|a| {
-                        let ok = if a["available"] == true { "" } else { " (unavailable)" };
-                        (
-                            a["kind"].as_str().unwrap_or_default().to_string(),
-                            format!("{} — {}{ok}", a["label"].as_str().unwrap_or_default(), a["detail"].as_str().unwrap_or_default()),
-                        )
+                        let ok = if a.available { "" } else { " (unavailable)" };
+                        (a.kind.clone(), format!("{} — {}{ok}", a.label, a.detail))
                     })
                     .collect();
                 ctx.pick("agent", "Agent", items);
@@ -72,20 +84,10 @@ impl NewSession {
                     self.model = None;
                 }
             }
-            "models" => {
-                let mut items: Vec<(String, String)> = vec![(String::new(), "Agent default".into())];
-                match v["options"].as_array() {
-                    Some(opts) => {
-                        items.extend(opts.iter().map(|o| {
-                            (o["id"].as_str().unwrap_or_default().to_string(), o["label"].as_str().unwrap_or_default().to_string())
-                        }))
-                    }
-                    None => items.extend(
-                        v["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(|m| (m.to_string(), m.to_string())),
-                    ),
-                }
-                ctx.pick("model", "Model", items);
-            }
+            "models" => match serde_json::from_value::<AgentModelsResponse>(v.clone()) {
+                Ok(m) => ctx.pick("model", "Model", model_items(&m, false)),
+                Err(e) => ctx.error(format!("unexpected response: {e}")),
+            },
             "model" => {
                 if let Some(m) = v.as_str() {
                     self.model = (!m.is_empty()).then(|| m.to_string());

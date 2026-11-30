@@ -400,18 +400,9 @@ impl Screen for SessionView {
                 }
             }
             "models" => {
-                let mut items: Vec<(String, String)> = vec![(String::new(), "Agent default".into())];
-                match v["options"].as_array() {
-                    Some(opts) => items.extend(opts.iter().map(|o| {
-                        let id = o["id"].as_str().unwrap_or_default().to_string();
-                        let desc = o["description"].as_str().map(|d| format!(" — {d}")).unwrap_or_default();
-                        (id, format!("{}{desc}", o["label"].as_str().unwrap_or_default()))
-                    })),
-                    None => items.extend(
-                        v["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(|m| (m.to_string(), m.to_string())),
-                    ),
+                if let Some(m) = ctx.parse(Ok(v)) {
+                    ctx.pick("model", "Model", super::composer::model_items(&m, true));
                 }
-                ctx.pick("model", "Model", items);
             }
             "model" => {
                 if let Some(m) = v.as_str() {
