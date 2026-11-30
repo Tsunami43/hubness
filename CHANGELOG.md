@@ -40,6 +40,14 @@ All notable changes to this project are documented here. The format follows
   connections, change a project or group and add run commands. Every change waits for a
   card in the chat, in any permission mode; "Allow for this session" lets that kind of
   change through until the hub restarts. No tool reveals a secret or a private key.
+- MCP servers for projects (Harness → MCP → For projects): the hub keeps a server (Grafana,
+  a database…) with its values encrypted, attaches it to projects and groups in their new
+  MCP tab with a note on what it is for there, and hands it to their agent sessions for each
+  turn — stdio or remote (http / sse) — without writing it into the agents' configs. The
+  agent is told what each server reaches. The catalog can install a server for projects
+  too. Agents add them as well (`hub_mcp_catalog`, `hub_mcp_add`, `hub_mcp_bind`,
+  `hub_mcp_set`…): the values a server needs are typed by the person on the approval card
+  (or passed from the chat), and never reach the feed.
 
 ### Changed
 

@@ -165,8 +165,18 @@ function transcript(history: HubEvent[]): string {
   return s.length > 30_000 ? '…\n' + s.slice(-30_000) : s;
 }
 
-const mcpParam = (servers: McpServerSpec[]) =>
-  servers.map((m) => ({ name: m.name, command: m.command, args: m.args, env: Object.entries(m.env).map(([name, value]) => ({ name, value })) }));
+/**
+ * ACP `mcpServers`: stdio servers always; http / sse ones only when the agent says it takes
+ * them (`mcpCapabilities`), else they are left out.
+ */
+export const mcpParam = (servers: McpServerSpec[], caps: { http?: boolean; sse?: boolean } = {}): Record<string, unknown>[] =>
+  servers.flatMap((m): Record<string, unknown>[] => {
+    if (m.transport === 'http' || m.transport === 'sse') {
+      if (!caps[m.transport]) return [];
+      return [{ type: m.transport, name: m.name, url: m.url ?? '', headers: Object.entries(m.headers ?? {}).map(([name, value]) => ({ name, value })) }];
+    }
+    return [{ name: m.name, command: m.command, args: m.args, env: Object.entries(m.env).map(([name, value]) => ({ name, value })) }];
+  });
 
 export function createAcpAdapter(spec: AcpSpec): AgentAdapter {
   return {
@@ -214,6 +224,8 @@ class AcpRun {
   // (sessionCapabilities.additionalDirectories); the rest see them via
   // symlinks in cwd (group workspace)
   private extraDirsSupported = false;
+  /** What MCP transports besides stdio the agent takes (initialize → agentCapabilities.mcpCapabilities). */
+  private mcpCaps: { http?: boolean; sse?: boolean } = {};
 
   constructor(spec: AcpSpec, ctx: RunContext) {
     this.spec = spec;
@@ -426,7 +438,7 @@ class AcpRun {
     const meta = this.spec.sessionMeta?.(this.mode);
     return {
       cwd: this.ctx.cwd,
-      mcpServers: this.spec.mcpViaParam ? mcpParam(this.ctx.mcpServers) : [],
+      mcpServers: this.spec.mcpViaParam ? mcpParam(this.ctx.mcpServers, this.mcpCaps) : [],
       ...(this.extraDirsSupported && this.ctx.extraDirs.length ? { additionalDirectories: this.ctx.extraDirs } : {}),
       ...(meta ? { _meta: meta } : {}),
     };
@@ -439,6 +451,10 @@ class AcpRun {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     });
     this.extraDirsSupported = Boolean(init?.agentCapabilities?.sessionCapabilities?.additionalDirectories);
+    this.mcpCaps = { http: Boolean(init?.agentCapabilities?.mcpCapabilities?.http), sse: Boolean(init?.agentCapabilities?.mcpCapabilities?.sse) };
+    const skipped = this.ctx.mcpServers.filter((m) => (m.transport === 'http' || m.transport === 'sse') && !this.mcpCaps[m.transport]).map((m) => m.name);
+    if (this.spec.mcpViaParam && skipped.length)
+      this.ctx.put(`mcp-skipped:${Date.now()}`, { kind: 'notice', level: 'info', text: `${this.spec.label} takes no remote MCP servers: ${skipped.join(', ')} not available in this turn.` });
     // images go to the model only if the agent says it takes them; otherwise just the path
     const imagesSupported = Boolean(init?.agentCapabilities?.promptCapabilities?.image);
     if (this.ctx.attachments.length)

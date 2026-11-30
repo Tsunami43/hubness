@@ -33,6 +33,7 @@ pub mod mcp;
 pub mod paths;
 pub mod preview;
 pub mod proc;
+pub mod project_mcp;
 pub mod routes;
 pub mod runs;
 pub mod runtime;

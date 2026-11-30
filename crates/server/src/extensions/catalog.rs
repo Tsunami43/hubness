@@ -233,6 +233,16 @@ fn http() -> &'static reqwest::Client {
     C.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent("hubness").build().expect("http client"))
 }
 
+/// A catalog entry by its id or title: the hub's popular list first, then a Registry search.
+pub(crate) async fn catalog_lookup(r: &str) -> ApiResult<Option<McpCatalogEntry>> {
+    let want = r.trim().to_lowercase();
+    let matches = |e: &McpCatalogEntry| e.id.to_lowercase() == want || e.title.to_lowercase() == want;
+    if let Some(e) = popular().iter().find(|e| matches(e)) {
+        return Ok(Some(e.clone()));
+    }
+    Ok(mcp_catalog(Some(r), None).await?.entries.into_iter().find(|e| matches(e)))
+}
+
 type Cache = Mutex<HashMap<String, (Instant, McpCatalogResponse)>>;
 
 fn cache() -> &'static Cache {
@@ -240,7 +250,7 @@ fn cache() -> &'static Cache {
     C.get_or_init(Default::default)
 }
 
-pub(super) async fn mcp_catalog(q: Option<&str>, cursor: Option<&str>) -> ApiResult<McpCatalogResponse> {
+pub(crate) async fn mcp_catalog(q: Option<&str>, cursor: Option<&str>) -> ApiResult<McpCatalogResponse> {
     let query = q.unwrap_or_default().trim().to_string();
     let after = cursor.unwrap_or_default().trim().to_string();
     if query.chars().count() > 200 {

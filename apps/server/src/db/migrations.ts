@@ -329,6 +329,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_group ON git_login_bindings
 `);
 }
 
+/**
+ * v10 — MCP servers the hub keeps for projects and groups (Grafana for one project): the
+ * definition with its variables and headers encrypted (secrets.ts, the server and the name as
+ * the context), attached to projects and groups with a note on what it is for there. The
+ * hub hands them to agent sessions there for each turn; they are not written to the agents'
+ * own configs.
+ */
+export function projectMcpServers(db: DatabaseSync) {
+  db.exec(`
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  transport TEXT NOT NULL,
+  command TEXT NOT NULL DEFAULT '',
+  args TEXT NOT NULL DEFAULT '[]',
+  url TEXT NOT NULL DEFAULT '',
+  env TEXT NOT NULL DEFAULT '{}',
+  headers TEXT NOT NULL DEFAULT '{}',
+  description TEXT NOT NULL DEFAULT '',
+  catalog TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_bindings (
+  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  note TEXT NOT NULL DEFAULT '',
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS mcp_bindings_project ON mcp_bindings(project_id);
+CREATE INDEX IF NOT EXISTS mcp_bindings_group ON mcp_bindings(group_id);
+`);
+}
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'baseline schema', up: baseline },
   { version: 2, name: 'legacy groups (projects.kind = group) → project_groups', up: migrateLegacyGroups },
@@ -339,6 +374,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 7, name: 'one account: the first one stays', up: singleAccount },
   { version: 8, name: 'git logins: the last check and the account picture', up: gitLoginChecks },
   { version: 9, name: 'several git logins per host and their project / group bindings', up: gitLogins },
+  { version: 10, name: 'MCP servers kept by the hub and their project / group bindings', up: projectMcpServers },
 ];
 
 /** Shared with the Rust server word for word (`db/migrations.rs`). */

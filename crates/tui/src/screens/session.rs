@@ -47,6 +47,8 @@ pub struct SessionView {
     suggestion: Value,
     /// AskUserQuestion answers being collected: (request id, questions, answers so far).
     asking: Option<(String, Vec<Value>, serde_json::Map<String, Value>)>,
+    /// A hub change whose card asks values: its request id, the fields and the values so far.
+    filling: Option<(String, Vec<Value>, serde_json::Map<String, Value>)>,
     loaded: bool,
     /// Rendered (markdown, highlighted) and wrapped lines per event uid, so a frame only
     /// renders events that changed. Valid for `feed_key`.
@@ -55,6 +57,11 @@ pub struct SessionView {
 }
 
 /// What comes back to the session view, by job.
+/// A hub change whose card asks values (fields): it is always answered with them, never remembered.
+fn hub_has_fields(p: &Value) -> bool {
+    p["hub"]["fields"].as_array().is_some_and(|f| !f.is_empty())
+}
+
 enum Task {
     Suggestion(anyhow::Result<Value>),
     /// A path typed to attach.
@@ -69,6 +76,8 @@ enum Task {
     AnswerText(Option<String>),
     /// Why the pending request is denied (typed after `N`).
     DenyReason(Option<String>),
+    /// A value typed for a field of a hub change's card.
+    Field(Option<String>),
     /// The project name to move the chat into.
     Convert(Option<String>),
     Converted(anyhow::Result<Value>),
@@ -104,6 +113,7 @@ impl SessionView {
             detail: Detail::Compact,
             suggestion: Value::Null,
             asking: None,
+            filling: None,
             loaded: false,
             feed_cache: HashMap::new(),
             feed_key: None,
@@ -151,6 +161,12 @@ impl SessionView {
             self.ask_next(ctx);
             return;
         }
+        if allow && let Some(fields) = p["hub"]["fields"].as_array().filter(|f| !f.is_empty()) {
+            // a hub change whose card asks values (a token): each is typed, then allowed with them
+            self.filling = Some((rid, fields.clone(), serde_json::Map::new()));
+            self.fill_next(None, ctx);
+            return;
+        }
         // a hub change goes back to the agent as "declined", with no made-up reason
         let body = match (allow, p["hub"].is_object()) {
             (true, _) => json!({ "decision": "allow" }),
@@ -160,9 +176,52 @@ impl SessionView {
         ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), body, done(None));
     }
 
-    /// A hub change: allow it and the same kind for the rest of the session.
+    /// Ask the next field of a hub change's card (`again`: the field left empty was required),
+    /// or send the answer with the values once every field is asked.
+    fn fill_next(&mut self, again: Option<&str>, ctx: &mut Ctx) {
+        let Some((rid, fields, values)) = &self.filling else { return };
+        let Some(f) = fields.get(values.len()) else {
+            let body = json!({ "decision": "allow", "values": values });
+            let rid = rid.clone();
+            self.filling = None;
+            ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), body, done(None));
+            return;
+        };
+        let name = f["name"].as_str().unwrap_or_default();
+        let desc = f["description"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" — {d}")).unwrap_or_default();
+        let required = if f["required"] == true { " (required)" } else { " (optional)" };
+        let title = match again {
+            Some(n) => format!("{n} is required{desc}"),
+            None => format!("{name}{required}{desc}"),
+        };
+        if f["secret"] == true {
+            ctx.prompt_secret(Reply::text(Task::Field), title);
+        } else {
+            ctx.prompt(Reply::text(Task::Field), title, f["value"].as_str().unwrap_or_default());
+        }
+    }
+
+    /// The value typed for the field asked: kept (a required one left empty is asked again);
+    /// cancelled — nothing is answered, the card still waits.
+    fn on_field(&mut self, text: Option<String>, ctx: &mut Ctx) {
+        let Some(text) = text else {
+            self.filling = None;
+            return;
+        };
+        let Some((_, fields, values)) = &mut self.filling else { return };
+        let Some(f) = fields.get(values.len()).cloned() else { return };
+        let name = f["name"].as_str().unwrap_or_default().to_string();
+        if text.trim().is_empty() && f["required"] == true {
+            return self.fill_next(Some(&name), ctx);
+        }
+        values.insert(name, json!(text.trim()));
+        self.fill_next(None, ctx);
+    }
+
+    /// A hub change: allow it and the same kind for the rest of the session (not for a card
+    /// that asks values: those are always typed).
     fn allow_for_session(&mut self, ctx: &mut Ctx) {
-        let Some(p) = self.pending().filter(|p| p["hub"].is_object()).cloned() else { return };
+        let Some(p) = self.pending().filter(|p| p["hub"].is_object() && !hub_has_fields(p)).cloned() else { return };
         let rid = p["requestId"].as_str().unwrap_or_default();
         ctx.request(Method::POST, self.path(&format!("/approvals/{rid}")), json!({ "decision": "allow", "remember": true }), done(None));
     }
@@ -324,7 +383,7 @@ impl Screen for SessionView {
         let mut a = vec![];
         if let Some(p) = self.pending() {
             a.push(Action::new("y", "Allow / answer"));
-            if p["hub"].is_object() {
+            if p["hub"].is_object() && !hub_has_fields(p) {
                 a.push(Action::new("Y", "Allow this kind of hub change for the rest of the session"));
             }
             a.push(Action::new("n", "Deny"));
@@ -520,6 +579,7 @@ impl Screen for SessionView {
             Task::Answer(answer) => self.on_answer(answer, ctx),
             Task::AnswerText(text) => self.answered(text, ctx),
             Task::DenyReason(reason) => self.deny_with_reason(reason, ctx),
+            Task::Field(text) => self.on_field(text, ctx),
             Task::Convert(name) => {
                 if let Some(name) = name {
                     ctx.request(Method::POST, self.path("/convert"), json!({ "name": name }), Task::Converted);
@@ -669,4 +729,48 @@ impl Screen for SessionView {
 /// The feed cache key of an event: its uid (the position for an event without one).
 fn event_key(e: &Value, index: usize) -> String {
     e["uid"].as_str().map(String::from).unwrap_or_else(|| format!("#{index}"))
+}
+
+#[cfg(test)]
+mod hub_field_tests {
+    use super::*;
+
+    fn modal_title(ctx: &Ctx) -> (String, String, bool) {
+        match ctx.requests.last() {
+            Some(crate::core::Request::Modal(crate::core::Modal::Input { title, value, secret, .. })) => {
+                (title.clone(), value.clone(), *secret)
+            }
+            _ => panic!("no input asked"),
+        }
+    }
+
+    #[test]
+    fn a_hub_card_with_fields_asks_each_value_and_never_remembers() {
+        let mut ctx = crate::core::test_ctx();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let mut v = SessionView::new("s1");
+        v.events.push(json!({
+            "uid": "ap:hub:1", "seq": 1, "kind": "approval", "requestId": "hub:1", "status": "pending",
+            "hub": { "action": "mcp.add", "title": "Add MCP server grafana", "lines": [], "fields": [
+                { "name": "GRAFANA_API_KEY", "description": "A token", "secret": true, "required": true },
+                { "name": "GRAFANA_URL", "description": "", "secret": false, "required": false, "value": "https://grafana.example" }
+            ] }
+        }));
+        assert!(!v.actions().iter().any(|a| a.key == "Y"), "no \"for this session\" for a card with values");
+        v.decide(true, &mut ctx);
+        assert_eq!(modal_title(&ctx), ("GRAFANA_API_KEY (required) — A token".into(), String::new(), true));
+        // a required value left empty is asked again
+        v.on_field(Some("  ".into()), &mut ctx);
+        assert_eq!(modal_title(&ctx).0, "GRAFANA_API_KEY is required — A token");
+        v.on_field(Some("glsa_x".into()), &mut ctx);
+        assert_eq!(modal_title(&ctx), ("GRAFANA_URL (optional)".into(), "https://grafana.example".into(), false), "prefilled, not masked");
+        assert_eq!(v.filling.as_ref().unwrap().2.get("GRAFANA_API_KEY"), Some(&json!("glsa_x")));
+        v.on_field(Some("https://grafana.example".into()), &mut ctx);
+        assert!(v.filling.is_none(), "answered with the values");
+        // cancelled midway: nothing is answered
+        v.decide(true, &mut ctx);
+        v.on_field(None, &mut ctx);
+        assert!(v.filling.is_none());
+    }
 }

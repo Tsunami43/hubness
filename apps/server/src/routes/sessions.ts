@@ -50,6 +50,7 @@ const Approval = z.object({
   reason: z.string().max(10_000).optional(),
   answers: z.record(z.string(), z.string()).optional(),
   remember: z.boolean().optional(),
+  values: z.record(z.string(), z.string().max(8192)).optional(),
 });
 const HubCall = z.object({ tool: z.string().max(200), args: z.record(z.string(), z.unknown()).optional() });
 const Convert = z.object({ name: shortText().default('') });

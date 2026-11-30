@@ -195,13 +195,26 @@ fn hub_approval(e: &Value, t: &Theme) -> Vec<Line<'static>> {
     let title = hub["title"].as_str().unwrap_or_default().to_string();
     match e["status"].as_str().unwrap_or_default() {
         "pending" => {
+            let fields: Vec<&str> = hub["fields"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str()).collect();
+            // a card that asks values is always answered with them: no "for this session"
+            let keys = if fields.is_empty() {
+                "  — y allow · Y for this session · n deny · N with a reason"
+            } else {
+                "  — y fill in and allow · n deny · N with a reason"
+            };
             let mut out = vec![
                 Line::styled("  ? The agent asks to change the hub", Style::default().fg(t.warn)),
                 Line::from(vec![
                     Span::styled(format!("    {title}"), Style::default().fg(t.warn).add_modifier(Modifier::BOLD)),
-                    Span::styled("  — y allow · Y for this session · n deny · N with a reason", Style::default().fg(t.warn)),
+                    Span::styled(keys, Style::default().fg(t.warn)),
                 ]),
             ];
+            if !fields.is_empty() {
+                out.push(Line::styled(
+                    format!("    asks: {} (typed here, never shown in the chat)", fields.join(", ")),
+                    Style::default().fg(t.warn),
+                ));
+            }
             out.extend(
                 hub["lines"]
                     .as_array()

@@ -689,7 +689,7 @@ pub struct SshBinding {
 
 /// What an agent asks to change in the hub, as the approval card shows it (the approval
 /// event's `hub`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HubActionInfo {
     /// The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind for the session.
@@ -701,6 +701,56 @@ pub struct HubActionInfo {
     /// Allowed without a question: the same kind was allowed "for this session" before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remembered: Option<bool>,
+    /// Values the person fills in on the card (a token for an MCP server); they go with the answer, never into the feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<HubActionField>>,
+}
+
+/// A value asked on a hub change's card.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubActionField {
+    pub name: String,
+    pub description: String,
+    /// Typed into a masked field.
+    pub secret: bool,
+    pub required: bool,
+    /// A starting value (never for a secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// For an MCP server: `env` (a variable, the default) or `header`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+// ---------- MCP servers the hub keeps for projects and groups ----------
+
+/// An MCP server the hub keeps, attached to projects and groups and handed to their agent
+/// sessions for each turn. Values of `env` and `headers` never leave the server: only names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMcpServer {
+    pub id: String,
+    pub name: String,
+    pub transport: McpTransport,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub env: Vec<String>,
+    pub headers: Vec<String>,
+    pub description: String,
+    pub catalog: String,
+    pub project_ids: Vec<String>,
+    pub group_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One server attached to a project or group, with what it is for there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectMcpBinding {
+    pub server: ProjectMcpServer,
+    pub note: String,
 }
 
 /// `POST /sessions/:id/hub`: a hub MCP tool call.

@@ -48,6 +48,7 @@ pub fn api() -> Router<AppState> {
         .merge(crate::environments::routes())
         .merge(crate::voice::routes())
         .merge(crate::ssh::routes())
+        .merge(crate::project_mcp::routes())
         .fallback(|| async { HttpError::not_found("Not found") })
 }
 

@@ -57,7 +57,12 @@ export const opencodeAdapter = createAcpAdapter({
     const inlineConfig = {
       ...permissionConfig(mode),
       mcp: Object.fromEntries(
-        ctx.mcpServers.map((m) => [m.name, { type: 'local', command: [m.command, ...m.args], environment: m.env, enabled: true }]),
+        ctx.mcpServers.map((m) => [
+          m.name,
+          m.transport === 'http' || m.transport === 'sse'
+            ? { type: 'remote', url: m.url, headers: m.headers ?? {}, enabled: true }
+            : { type: 'local', command: [m.command, ...m.args], environment: m.env, enabled: true },
+        ]),
       ),
     };
     return { cmd: OPENCODE_BIN, args: ['acp'], env: { OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig) } };

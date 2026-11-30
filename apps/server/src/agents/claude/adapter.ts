@@ -51,7 +51,7 @@ function buildArgs(ctx: RunContext, mcpFile: string | null): string[] {
   if (mcpFile) {
     args.push('--mcp-config', mcpFile);
     // the pane tools only show something; a hub_* change asks in the hub's own card — no prompt of the agent's
-    args.push('--allowedTools', ...ctx.mcpServers.flatMap((m) => [`mcp__${m.name}__open_pane`, `mcp__${m.name}__close_pane`, ...hubToolNames(m.name)]));
+    args.push('--allowedTools', ...ctx.mcpServers.filter((m) => m.name === 'hub').flatMap((m) => [`mcp__${m.name}__open_pane`, `mcp__${m.name}__close_pane`, ...hubToolNames(m.name)]));
   }
   if (ctx.session.agentSessionId) args.push('--resume', ctx.session.agentSessionId);
   return args;
@@ -86,7 +86,9 @@ function writeMcpConfig(ctx: RunContext): McpConfig | null {
   const dir = join(runtimeBase(), `mcp-${randomUUID().slice(0, 12)}`);
   mkdirSync(dir, { mode: 0o700 });
   const file = join(dir, 'mcp.json');
-  const mcpServers = Object.fromEntries(ctx.mcpServers.map((m) => [m.name, { command: m.command, args: m.args, env: m.env }]));
+  const mcpServers = Object.fromEntries(
+    ctx.mcpServers.map((m) => [m.name, m.transport === 'http' || m.transport === 'sse' ? { type: m.transport, url: m.url, headers: m.headers ?? {} } : { command: m.command, args: m.args, env: m.env }]),
+  );
   writeFileSync(file, JSON.stringify({ mcpServers }), { mode: 0o600, flag: 'wx' });
   return { dir, file };
 }
