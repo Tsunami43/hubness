@@ -1,7 +1,8 @@
-import { spawn, execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { ApprovalDecision, AskQuestion } from '@hubness/shared';
 import { childEnv } from '../../config.ts';
+import { exec } from '../../proc.ts';
 import { recordClaudeLimits } from './harness.ts';
 import { CLAUDE_BIN, claudeProfile, profileEnv } from './accounts.ts';
 import { stopNotice, type AgentAdapter, type RunContext, type RunHandle, type StopReason } from '../types.ts';
@@ -358,10 +359,7 @@ export const claudeAdapter: AgentAdapter = {
   },
 };
 
-export function claudeVersion(): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(CLAUDE_BIN, ['--version'], { timeout: 10_000, env: childEnv() }, (err, out) =>
-      resolve(err ? null : out.trim()),
-    );
-  });
+export async function claudeVersion(): Promise<string | null> {
+  const r = await exec(CLAUDE_BIN, ['--version'], { timeoutMs: 10_000 });
+  return r.code === 0 ? r.out.trim() : null;
 }

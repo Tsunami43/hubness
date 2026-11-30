@@ -308,19 +308,14 @@ pub fn browse(path: Option<&str>) -> ApiResult<BrowseResponse> {
 /// outside git — a folder walk.
 pub fn list_files(root: &Path, limit: usize) -> ApiResult<Vec<String>> {
     let root_real = real(root)?;
-    let out = Command::new("git")
-        .args(crate::git::SAFE_ARGS)
+    let out = crate::proc::exec("git", crate::git::SAFE_ARGS)
         .arg("-C")
         .arg(&root_real)
         .args(["ls-files", "-co", "--exclude-standard"])
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stderr(Stdio::null())
-        .output();
-    if let Ok(o) = out
-        && o.status.success()
-    {
-        return Ok(String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.is_empty()).take(limit).map(String::from).collect());
+        .capture(crate::proc::Capture::Out)
+        .run_sync();
+    if out.ok() {
+        return Ok(out.out.lines().filter(|l| !l.is_empty()).take(limit).map(String::from).collect());
     }
     fn walk(root: &Path, dir: &Path, limit: usize, out: &mut Vec<String>) {
         let Ok(rd) = fs::read_dir(dir) else { return };

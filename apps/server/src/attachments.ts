@@ -1,9 +1,8 @@
-import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, join, resolve } from 'node:path';
 import type { Attachment } from '@hubness/shared';
-import { childEnv } from './config.ts';
+import { execSync } from './proc.ts';
 import { HttpError } from './errors.ts';
 
 /**
@@ -52,9 +51,9 @@ const isFile = (path: string) => existsSync(path) && lstatSync(path).isFile();
 
 /** Keep the attachments folder out of git, locally (works for worktrees too). */
 function excludeFromGit(cwd: string) {
-  const r = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel', '--git-path', 'info/exclude'], { encoding: 'utf8', timeout: 5000, env: childEnv() });
-  if (r.status !== 0) return;
-  const [top, rel] = r.stdout.trim().split('\n');
+  const r = execSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel', '--git-path', 'info/exclude'], { timeoutMs: 5000 });
+  if (r.code !== 0) return;
+  const [top, rel] = r.out.trim().split('\n');
   if (!top || !rel) return;
   const file = resolve(cwd, rel);
   try {

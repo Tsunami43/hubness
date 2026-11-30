@@ -121,18 +121,12 @@ pub fn prompt(p: &Project) -> Option<String> {
 
 /// Docker containers by name: (state, status). `None` — Docker is not available.
 async fn docker_containers() -> Option<Vec<(String, String, String)>> {
-    let out = tokio::process::Command::new("docker")
-        .args(["ps", "-a", "--format", "{{json .}}"])
-        .env_clear()
-        .envs(crate::config::child_env())
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
+    let out = crate::proc::exec("docker", ["ps", "-a", "--format", "{{json .}}"]).capture(crate::proc::Capture::Out).run().await;
+    if !out.ok() {
         return None;
     }
     Some(
-        String::from_utf8_lossy(&out.stdout)
+        out.out
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .map(|r| (js_string(&r["Names"]), js_string(&r["State"]), js_string(&r["Status"])))

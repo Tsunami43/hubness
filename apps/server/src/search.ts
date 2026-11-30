@@ -1,8 +1,9 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SearchFile, SearchOptions, SearchResult } from '@hubness/shared';
 import { childEnv } from './config.ts';
+import { execSync } from './proc.ts';
 import { HttpError } from './errors.ts';
 import { listFiles } from './fsops.ts';
 
@@ -18,7 +19,7 @@ const MAX_LINE = 400;
 const TIMEOUT_MS = 15_000;
 
 let rgOk: boolean | null = null;
-const hasRg = () => (rgOk ??= spawnSync('rg', ['--version'], { timeout: 3000, env: childEnv() }).status === 0);
+const hasRg = () => (rgOk ??= execSync('rg', ['--version'], { timeoutMs: 3000 }).code === 0);
 
 const globs = (s: string | undefined) =>
   (s ?? '')

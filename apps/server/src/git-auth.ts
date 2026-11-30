@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,8 +6,9 @@ import { gitCredentialRows } from './db/index.ts';
 import { HttpError } from './errors.ts';
 import { parseRemote } from './git-providers.ts';
 import { decrypt, encrypt } from './secrets.ts';
-import { childEnv, config } from './config.ts';
-import { shq as qsh, startJob } from './terminal.ts';
+import { config } from './config.ts';
+import { execSync, shq, shqAlways } from './proc.ts';
+import { startJob } from './terminal.ts';
 
 /**
  * Git logins per host (token or login + password over https) for the hub's own git
@@ -92,7 +92,6 @@ function credentialsFor(hosts: string[]): Record<string, { username: string; pas
 }
 
 const HELPER = fileURLToPath(new URL('./git-credential-helper.ts', import.meta.url));
-const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * `-c` options and environment that make git use the stored logins for these remote
@@ -109,7 +108,7 @@ export function gitAuthFor(urls: string[]): { args: string[]; env: Record<string
   const creds = credentialsFor(hosts);
   if (!Object.keys(creds).length) return { args: [], env: {} };
   return {
-    args: ['-c', 'credential.helper=', '-c', `credential.helper=!${shq(process.execPath)} ${shq(HELPER)}`],
+    args: ['-c', 'credential.helper=', '-c', `credential.helper=!${shqAlways(process.execPath)} ${shqAlways(HELPER)}`],
     env: { HUB_GIT_CREDENTIALS: JSON.stringify(creds) },
   };
 }
@@ -154,25 +153,25 @@ export function ghLoginScript(root: string, host: string): string {
     'set -e',
     'fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL "$1"; else wget -qO- "$1"; fi; }',
     'if command -v gh >/dev/null 2>&1; then GH=gh; else',
-    `  GH=${qsh(bin)}`,
+    `  GH=${shq(bin)}`,
     '  if [ ! -x "$GH" ]; then',
     '    case "$(uname -s)-$(uname -m)" in',
     '      Linux-x86_64) A=linux_amd64 ;; Linux-aarch64|Linux-arm64) A=linux_arm64 ;; Darwin-arm64) A=macOS_arm64 ;; Darwin-x86_64) A=macOS_amd64 ;;',
     "      *) echo 'No GitHub CLI for this platform: install gh'; exit 1 ;;",
     '    esac',
     `    echo "Downloading the GitHub CLI ${GH_VERSION}…"`,
-    `    rm -rf ${qsh(dl)} && mkdir -p ${qsh(dl)} ${qsh(`${root}/bin`)}`,
+    `    rm -rf ${shq(dl)} && mkdir -p ${shq(dl)} ${shq(`${root}/bin`)}`,
     '    case "$A" in',
-    `      macOS*) fetch "${base}$A.zip" > ${qsh(`${dl}/gh.zip`)} && (cd ${qsh(dl)} && unzip -q gh.zip) ;;`,
-    `      *) fetch "${base}$A.tar.gz" | tar -xz -C ${qsh(dl)} ;;`,
+    `      macOS*) fetch "${base}$A.zip" > ${shq(`${dl}/gh.zip`)} && (cd ${shq(dl)} && unzip -q gh.zip) ;;`,
+    `      *) fetch "${base}$A.tar.gz" | tar -xz -C ${shq(dl)} ;;`,
     '    esac',
-    `    cp ${qsh(dl)}/gh_${GH_VERSION}_"$A"/bin/gh "$GH"`,
-    `    rm -rf ${qsh(dl)}`,
+    `    cp ${shq(dl)}/gh_${GH_VERSION}_"$A"/bin/gh "$GH"`,
+    `    rm -rf ${shq(dl)}`,
     '  fi',
     'fi',
-    `export GH_CONFIG_DIR=${qsh(`${root}/config`)}`,
+    `export GH_CONFIG_DIR=${shq(`${root}/config`)}`,
     'rm -rf "$GH_CONFIG_DIR"',
-    `BROWSER=true GH_BROWSER=true "$GH" auth login --hostname ${qsh(host)} --git-protocol ssh --skip-ssh-key --web --scopes workflow --insecure-storage </dev/null`,
+    `BROWSER=true GH_BROWSER=true "$GH" auth login --hostname ${shq(host)} --git-protocol ssh --skip-ssh-key --web --scopes workflow --insecure-storage </dev/null`,
   ].join('\n');
 }
 
@@ -182,9 +181,9 @@ function ghCollect(host: string) {
   const own = join(ghRoot(), 'bin', 'gh');
   const gh = existsSync(own) ? own : 'gh';
   const run = (args: string[]) => {
-    const r = spawnSync(gh, args, { env: { ...childEnv(), GH_CONFIG_DIR: cfg }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    const out = (r.stdout ?? '').trim();
-    return r.status === 0 && out ? out : null;
+    const r = execSync(gh, args, { env: { GH_CONFIG_DIR: cfg }, timeoutMs: 60_000 });
+    const out = r.out.trim();
+    return r.code === 0 && out ? out : null;
   };
   const token = run(['auth', 'token', '--hostname', host]);
   const login = run(['api', '--hostname', host, 'user', '--jq', '.login']);

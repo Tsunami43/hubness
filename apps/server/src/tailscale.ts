@@ -1,5 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
-import { childEnv } from './config.ts';
+import { exec, execSync } from './proc.ts';
 
 /**
  * Previews behind Tailscale Serve. A hub opened as `https://<machine>.<tailnet>.ts.net`
@@ -63,10 +62,10 @@ export function initTailscale(port: number, host: string) {
   front = null;
 }
 
-const run = (args: string[]) =>
-  new Promise<{ ok: boolean; out: string }>((resolve) =>
-    execFile(tool(), args, { timeout: 10_000, env: childEnv() }, (err, stdout, stderr) => resolve({ ok: !err, out: `${stdout}${stderr}`.trim() })),
-  );
+const run = async (args: string[]) => {
+  const r = await exec(tool(), args, { timeoutMs: 10_000 });
+  return { ok: r.code === 0, out: `${r.out}${r.err}`.trim() };
+};
 
 async function currentFront(): Promise<ServeFront | null> {
   if (front && Date.now() - front.at < FRONT_TTL_MS) return front.value;
@@ -131,9 +130,7 @@ export function unexposePreview(port: number): Promise<void> {
 export function unexposeAllPreviews() {
   if (!on()) return;
   for (const [port, f] of exposed) {
-    try {
-      execFileSync(tool(), ['serve', flag(f, port), 'off'], { timeout: 5000, stdio: 'ignore', env: childEnv() });
-    } catch {}
+    execSync(tool(), ['serve', flag(f, port), 'off'], { timeoutMs: 5000 });
   }
   exposed.clear();
 }

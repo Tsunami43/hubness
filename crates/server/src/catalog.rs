@@ -539,7 +539,7 @@ pub fn clone_repo(
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
-    let sh = crate::terminal::shq;
+    let sh = crate::proc::shq;
     let mut parts = vec!["git".to_string()];
     parts.extend(auth.args.iter().map(|a| sh(a)));
     parts.extend(["clone".into(), "--progress".into(), "--".into(), sh(&url), sh(&paths::to_string(&dir))]);
@@ -584,20 +584,10 @@ pub async fn create_repo(s: &AppState, name: Option<&str>, group_id: Option<&str
         (dir, slug, group)
     };
     fs::create_dir_all(&dir)?;
-    let out = tokio::process::Command::new("git")
-        .arg("init")
-        .arg("-q")
-        .arg(&dir)
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
-    if !out.status.success() {
-        return Err(HttpError::new(
-            500,
-            format!("Command failed: git init -q {}\n{}", paths::to_string(&dir), String::from_utf8_lossy(&out.stderr)),
-        ));
+    let out = crate::proc::exec("git", ["init", "-q"]).arg(&dir).run().await;
+    if !out.ok() {
+        let why = out.error.unwrap_or(out.err);
+        return Err(HttpError::new(500, format!("Command failed: git init -q {}\n{why}", paths::to_string(&dir))));
     }
     let db = s.db()?;
     let p = projects::create(&db, &slug, &paths::to_string(&dir), ProjectKind::Normal)?;

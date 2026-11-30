@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::{Path as UrlPath, State};
 use axum::routing::{get, post};
@@ -27,22 +27,12 @@ use crate::db::{groups, projects};
 use crate::error::{ApiResult, HttpError};
 use crate::http::{JsonBody, blocking};
 use crate::paths::home;
-use crate::terminal::shq;
+use crate::proc::{Capture, shq};
 use crate::{AppState, catalog, paths};
 
 pub fn sandbox_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        Command::new("bwrap")
-            .args(["--ro-bind", "/", "/", "--dev", "/dev", "true"])
-            .env_clear()
-            .envs(crate::config::child_env())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+    *OK.get_or_init(|| run_sync("bwrap", &["--ro-bind", "/", "/", "--dev", "/dev", "true"], Duration::from_secs(5)).is_some_and(|r| r.0))
 }
 
 /// Saved project environment settings (`projects.runtime` JSON); only explicitly set fields.
@@ -240,34 +230,8 @@ const DEFAULT_IMAGE: &str = "node:24-bookworm";
 
 /// Run a short command: exit status and stdout, or `None` if it failed to start or timed out.
 fn run_sync(cmd: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
-    let mut child = Command::new(cmd)
-        .args(args)
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    Some((status.success(), reader.join().unwrap_or_default()))
+    let r = crate::proc::exec(cmd, args).timeout(timeout).capture(Capture::Out).run_sync();
+    r.code.map(|code| (code == 0, r.out))
 }
 
 pub fn docker_available() -> bool {

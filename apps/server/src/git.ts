@@ -5,7 +5,7 @@ import type { GitBranch, GitCommit, GitFile, GitLogResponse, GitOpResult, GitRep
 import { childEnv } from './config.ts';
 import { authProblem, gitAuthFor } from './git-auth.ts';
 import { parseRemote } from './git-providers.ts';
-import { shq } from './terminal.ts';
+import { shq } from './proc.ts';
 
 interface ExecResult {
   code: number;

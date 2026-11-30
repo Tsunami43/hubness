@@ -97,9 +97,11 @@ pub fn find_chrome() -> Option<String> {
     {
         return Some(v);
     }
+    // PATH order first, then the order of the candidates
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .find_map(|d| CANDIDATES.iter().map(|n| d.join(n)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()))
+        .find_map(|d| CANDIDATES.iter().find_map(|n| crate::proc::which_in(d.as_os_str(), n)))
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

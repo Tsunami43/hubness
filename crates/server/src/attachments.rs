@@ -11,7 +11,6 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use hubness_core::Attachment;
 use serde_json::Value;
@@ -71,14 +70,15 @@ fn valid_id(id: &str) -> bool {
 
 /// Keep the attachments folder out of git, locally (works for worktrees too).
 fn exclude_from_git(cwd: &Path) {
-    let Ok(out) = Command::new("git").arg("-C").arg(cwd).args(["rev-parse", "--show-toplevel", "--git-path", "info/exclude"]).output()
-    else {
-        return;
-    };
-    if !out.status.success() {
+    let out = crate::proc::exec("git", ["-C"])
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel", "--git-path", "info/exclude"])
+        .timeout(std::time::Duration::from_secs(5))
+        .run_sync();
+    if !out.ok() {
         return;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = out.out;
     let mut lines = text.trim().lines();
     let (Some(top), Some(rel)) = (lines.next(), lines.next()) else { return };
     // only when the session folder is the repository root (a group workspace is not a repository);
@@ -219,6 +219,8 @@ pub fn serve_mime(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]

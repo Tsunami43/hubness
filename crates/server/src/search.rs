@@ -34,16 +34,7 @@ pub struct Options {
 
 fn has_rg() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        std::process::Command::new("rg")
-            .arg("--version")
-            .env_clear()
-            .envs(crate::config::child_env())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+    *OK.get_or_init(|| crate::proc::exec("rg", ["--version"]).timeout(std::time::Duration::from_secs(3)).run_sync().ok())
 }
 
 fn globs(s: &Option<String>) -> Vec<String> {

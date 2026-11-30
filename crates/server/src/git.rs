@@ -93,7 +93,7 @@ async fn network_args(cwd: &Path) -> Vec<String> {
         }
     }
     if ssh.is_empty() {
-        ssh = std::env::var("GIT_SSH").ok().filter(|v| !v.is_empty()).map(|v| crate::terminal::shq(&v)).unwrap_or_else(|| "ssh".into());
+        ssh = std::env::var("GIT_SSH").ok().filter(|v| !v.is_empty()).map(|v| crate::proc::shq(&v)).unwrap_or_else(|| "ssh".into());
     }
     args.extend(["-c".to_string(), format!("core.sshCommand={ssh}")]);
     args
