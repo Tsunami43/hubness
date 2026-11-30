@@ -1,7 +1,7 @@
 import { action, cachedLatest, npmLatest, versionInfo } from '../kit.ts';
 import type { AgentModule } from '../types.ts';
-import { codexExtensions, codexMcp } from './extensions.ts';
-import { CODEX_ACP_PKG, codexAcpCommand, codexAdapter, codexAuth, codexDir, codexInstallCommand, codexInstalled, codexModels, npmGlobalWritable } from './adapter.ts';
+import { codexExtensions, codexHome, codexMcp } from './extensions.ts';
+import { CODEX_ACP_PKG, codexAcpCommand, codexAdapter, codexAuth, codexInstallCommand, codexInstalled, codexModels, npmGlobalWritable } from './adapter.ts';
 
 const KIND = 'codex';
 
@@ -62,7 +62,7 @@ export const codexModule: AgentModule = {
       usage: null,
     };
   },
-  statePaths: () => [codexDir],
+  statePaths: () => [codexHome()],
   mcp: codexMcp,
   extensions: codexExtensions,
 };

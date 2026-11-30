@@ -1,9 +1,9 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import '../../config.ts';
 import { kv } from '../../db/index.ts';
 import { createAcpAdapter, modelsKey } from '../acp.ts';
+import { codexHome } from './extensions.ts';
 
 /** Custom Codex ACP adapter command; defaults to the globally installed pinned codex-acp. */
 const ACP_OVERRIDE = process.env.HUBNESS_CODEX_ACP?.trim().split(/\s+/) ?? null;
@@ -85,11 +85,10 @@ export const codexAdapter = createAcpAdapter({
   modeIds: { ask: 'read-only', plan: 'read-only', acceptEdits: 'auto', bypass: 'full-access' },
 });
 
-export const codexDir = process.env.CODEX_HOME ?? join(homedir(), '.codex');
 
 /** How Codex is authenticated: ChatGPT subscription (auth.json) or an API key in the environment. */
 export function codexAuth(): string | null {
-  if (existsSync(join(codexDir, 'auth.json'))) return 'ChatGPT / auth.json';
+  if (existsSync(join(codexHome(), 'auth.json'))) return 'ChatGPT / auth.json';
   if (process.env.CODEX_API_KEY) return 'CODEX_API_KEY';
   if (process.env.OPENAI_API_KEY) return 'OPENAI_API_KEY';
   return null;

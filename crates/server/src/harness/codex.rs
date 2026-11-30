@@ -55,7 +55,7 @@ pub(super) fn codex_install_command(acp: &str) -> String {
 }
 
 pub(super) fn codex_dir() -> PathBuf {
-    std::env::var("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".codex"))
+    crate::extensions::codex_home()
 }
 
 /// How Codex is authenticated: ChatGPT subscription (auth.json) or an API key.
