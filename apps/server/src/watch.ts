@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import type { FileChangeMsg } from '@hubness/shared';
 import { PLATFORM } from './system/host.ts';
 
@@ -91,8 +91,9 @@ function start(root: string, emit: Listener): () => void {
 /** Linux (and other non-macOS): a non-recursive watch per directory. */
 function dirWatches(root: string, push: (rel: string) => void): () => void {
   const watchers = new Map<string, FSWatcher>();
-  // the folder each watch is on: `rm -rf x && mkdir x` gives the path a new inode, and the old
-  // watch hears nothing from it
+  // the folder each watch is on: `rm -rf x && mkdir x` may give the path a new inode, and the
+  // old watch hears nothing from it. Not enough on its own: ext4 often hands the freed inode
+  // straight to the new folder, so the watch's own removal event is the reliable sign.
   const inodes = new Map<string, number>();
   const remove = (dir: string) => {
     for (const [d, w] of watchers)
@@ -109,6 +110,15 @@ function dirWatches(root: string, push: (rel: string) => void): () => void {
       w = watch(dir, { persistent: false }, (_type, name) => {
         if (!name) return push(relative(root, dir));
         const full = join(dir, name.toString());
+        // the watched folder itself was removed (inotify reports it under the folder's own
+        // name): this watch is dead even if the path is made again — watch it afresh. A file of
+        // the same name removed inside it only costs a re-added watch.
+        if (dir !== root && name.toString() === basename(dir) && !existsSync(full)) {
+          remove(dir);
+          push(relative(root, dir));
+          if (isDir(dir)) add(dir);
+          return;
+        }
         push(relative(root, full));
         if (SKIP.has(name.toString())) return;
         // a new directory gets its own watch; a removed one drops its watches
@@ -145,6 +155,14 @@ function dirWatches(root: string, push: (rel: string) => void): () => void {
     for (const w of watchers.values()) w.close();
     watchers.clear();
   };
+}
+
+function isDir(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** The repository's .git folder and its refs: commits, checkouts, staging. */
