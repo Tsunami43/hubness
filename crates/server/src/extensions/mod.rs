@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 use axum::Router;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::routing::{delete, get, post, put};
+use hubness_core::{
+    HarnessExtensions, HarnessExtensionsAll, McpCatalogResponse, McpResponse, RulesFileContent, SkillContent, SkillImportPreview,
+    SkillsResponse,
+};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use toml_edit::DocumentMut;
 
 use crate::AppState;
@@ -133,12 +137,16 @@ fn project_dir(s: &AppState, q: &ExtQuery) -> ApiResult<Option<PathBuf>> {
     Ok(Some(PathBuf::from(p.path)))
 }
 
-async fn mcp_get(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn mcp_get(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<McpResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(mcp_matrix(dir.as_deref())))
 }
 
-async fn mcp_post(State(s): State<AppState>, Query(q): Query<ExtQuery>, JsonBody(b): JsonBody<McpBody>) -> ApiResult<axum::Json<Value>> {
+async fn mcp_post(
+    State(s): State<AppState>,
+    Query(q): Query<ExtQuery>,
+    JsonBody(b): JsonBody<McpBody>,
+) -> ApiResult<axum::Json<McpResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(mcp_add(b, dir.as_deref())?))
 }
@@ -147,7 +155,7 @@ async fn mcp_connect_route(
     State(s): State<AppState>,
     UrlPath((name, kind)): UrlPath<(String, String)>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<McpResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(mcp_connect(&name, &kind, dir.as_deref())?))
 }
@@ -156,7 +164,7 @@ async fn mcp_disconnect_route(
     State(s): State<AppState>,
     UrlPath((name, kind)): UrlPath<(String, String)>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<McpResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(mcp_disconnect(&name, &kind, dir.as_deref())?))
 }
@@ -165,25 +173,25 @@ async fn mcp_delete_route(
     State(s): State<AppState>,
     UrlPath(name): UrlPath<String>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<McpResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(mcp_delete(&name, dir.as_deref())?))
 }
 
-async fn catalog_get(Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn catalog_get(Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<McpCatalogResponse>> {
     Ok(axum::Json(catalog::mcp_catalog(q.q.as_deref(), q.cursor.as_deref()).await?))
 }
 
 /// Every agent's extensions at once (the cross-agent Rules / Subagents / Commands / Plugins pages).
-async fn extensions_all(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn extensions_all(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<HarnessExtensionsAll>> {
     let dir = project_dir(&s, &q)?;
-    let agents: Vec<Value> = AGENTS.iter().map(|a| extensions_of(*a, dir.as_deref())).collect();
-    Ok(axum::Json(json!({ "agents": agents })))
+    let agents = AGENTS.iter().map(|a| extensions_of(*a, dir.as_deref())).collect();
+    Ok(axum::Json(HarnessExtensionsAll { agents }))
 }
 
 // ---------- skills across the agents ----------
 
-async fn skills_get(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn skills_get(State(s): State<AppState>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<SkillsResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skills_matrix(dir.as_deref())))
 }
@@ -192,7 +200,7 @@ async fn skills_post(
     State(s): State<AppState>,
     Query(q): Query<ExtQuery>,
     JsonBody(b): JsonBody<skills::SkillBody>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<SkillsResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skill_create(&s.config().data_dir, b, dir.as_deref())?))
 }
@@ -202,7 +210,7 @@ struct PreviewBody {
     url: String,
 }
 
-async fn skills_preview(State(s): State<AppState>, JsonBody(b): JsonBody<PreviewBody>) -> ApiResult<axum::Json<Value>> {
+async fn skills_preview(State(s): State<AppState>, JsonBody(b): JsonBody<PreviewBody>) -> ApiResult<axum::Json<SkillImportPreview>> {
     Ok(axum::Json(skills::skill_import_preview(&s.config().data_dir, &b.url).await?))
 }
 
@@ -210,12 +218,16 @@ async fn skills_import(
     State(s): State<AppState>,
     Query(q): Query<ExtQuery>,
     JsonBody(b): JsonBody<skills::ImportBody>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<SkillsResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skill_import(&s.config().data_dir, b, dir.as_deref())?))
 }
 
-async fn skill_get(State(s): State<AppState>, UrlPath(name): UrlPath<String>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn skill_get(
+    State(s): State<AppState>,
+    UrlPath(name): UrlPath<String>,
+    Query(q): Query<ExtQuery>,
+) -> ApiResult<axum::Json<SkillContent>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skill_content(&name, q.agent.as_deref(), dir.as_deref())?))
 }
@@ -224,7 +236,7 @@ async fn skill_delete_route(
     State(s): State<AppState>,
     UrlPath(name): UrlPath<String>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<SkillsResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skill_delete(&s.config().data_dir, &name, dir.as_deref())?))
 }
@@ -233,7 +245,7 @@ async fn skill_connect_route(
     State(s): State<AppState>,
     UrlPath((name, kind)): UrlPath<(String, String)>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<SkillsResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skill_connect(&name, &kind, dir.as_deref())?))
 }
@@ -242,7 +254,7 @@ async fn skill_disconnect_route(
     State(s): State<AppState>,
     UrlPath((name, kind)): UrlPath<(String, String)>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<SkillsResponse>> {
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(skills::skill_disconnect(&s.config().data_dir, &name, &kind, dir.as_deref())?))
 }
@@ -251,46 +263,56 @@ async fn extensions_route(
     State(s): State<AppState>,
     UrlPath(kind): UrlPath<String>,
     Query(q): Query<ExtQuery>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<HarnessExtensions>> {
     let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
     Ok(axum::Json(extensions_of(agent, dir.as_deref())))
 }
 
-async fn rules_get(State(s): State<AppState>, UrlPath(kind): UrlPath<String>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn rules_get(
+    State(s): State<AppState>,
+    UrlPath(kind): UrlPath<String>,
+    Query(q): Query<ExtQuery>,
+) -> ApiResult<axum::Json<RulesFileContent>> {
     let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
     let path = listed_rules(agent, dir.as_deref(), q.path.as_deref())?;
     if !path.exists() {
-        return Ok(axum::Json(json!({ "path": p(&path), "exists": false, "content": "" })));
+        return Ok(axum::Json(RulesFileContent { path: p(&path), exists: false, content: String::new() }));
     }
     if std::fs::metadata(&path)?.len() > MAX_RULES {
         return Err(HttpError::new(413, "The file is too large to edit here"));
     }
     let content = std::fs::read_to_string(&path).map_err(|_| HttpError::new(422, "The file is not UTF-8 text"))?;
-    Ok(axum::Json(json!({ "path": p(&path), "exists": true, "content": content })))
+    Ok(axum::Json(RulesFileContent { path: p(&path), exists: true, content }))
 }
 
 /// A skill, subagent or command file the listing names, read-only (markdown files only: an
 /// agent defined inside a JSON config is never served, the config may hold secrets).
-async fn file_get(State(s): State<AppState>, UrlPath(kind): UrlPath<String>, Query(q): Query<ExtQuery>) -> ApiResult<axum::Json<Value>> {
+async fn file_get(
+    State(s): State<AppState>,
+    UrlPath(kind): UrlPath<String>,
+    Query(q): Query<ExtQuery>,
+) -> ApiResult<axum::Json<RulesFileContent>> {
     let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
     let path = q.path.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| HttpError::bad_request("path is required"))?;
     let ext = extensions_of(agent, dir.as_deref());
-    let listed = ["skills", "agents", "commands"].iter().any(|k| ext[*k].as_array().is_some_and(|a| a.iter().any(|x| x["path"] == path)));
+    let listed = ext.skills.iter().any(|x| x.path == path)
+        || ext.agents.iter().any(|x| x.path == path)
+        || ext.commands.iter().any(|x| x.path == path);
     if !listed || !path.ends_with(".md") {
         return Err(HttpError::new(403, "Not an extension file of this agent"));
     }
     let file = PathBuf::from(path);
     if !is_file(&file) {
-        return Ok(axum::Json(json!({ "path": path, "exists": false, "content": "" })));
+        return Ok(axum::Json(RulesFileContent { path: path.to_string(), exists: false, content: String::new() }));
     }
     if std::fs::metadata(&file)?.len() > MAX_RULES {
         return Err(HttpError::new(413, "The file is too large to show here"));
     }
     let content = std::fs::read_to_string(&file).map_err(|_| HttpError::new(422, "The file is not UTF-8 text"))?;
-    Ok(axum::Json(json!({ "path": path, "exists": true, "content": content })))
+    Ok(axum::Json(RulesFileContent { path: path.to_string(), exists: true, content }))
 }
 
 #[derive(Deserialize)]
@@ -303,7 +325,7 @@ async fn rules_put(
     UrlPath(kind): UrlPath<String>,
     Query(q): Query<ExtQuery>,
     JsonBody(b): JsonBody<RulesBody>,
-) -> ApiResult<axum::Json<Value>> {
+) -> ApiResult<axum::Json<RulesFileContent>> {
     let agent = agents::get(&kind)?;
     let dir = project_dir(&s, &q)?;
     let path = listed_rules(agent, dir.as_deref(), q.path.as_deref())?;
@@ -311,12 +333,13 @@ async fn rules_put(
         return Err(HttpError::new(413, "content: at most 1 MB"));
     }
     write_config(&path, &b.content, false)?;
-    Ok(axum::Json(json!({ "path": p(&path), "exists": true, "content": b.content })))
+    Ok(axum::Json(RulesFileContent { path: p(&path), exists: true, content: b.content }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hubness_core::McpTransport;
 
     #[test]
     fn frontmatter_subset() {
@@ -342,7 +365,7 @@ mod tests {
         std::fs::write(&file, "# top\nmodel = \"x\"\n\n[mcp_servers.a]\ncommand = \"a\"\n\n[mcp_servers.a.env]\nK = \"v\"\n\n# keep me\n[profiles.p]\nmodel = \"y\"\n").expect("write");
         let def = McpDef {
             name: "b".into(),
-            transport: "http",
+            transport: McpTransport::Http,
             command: None,
             args: vec![],
             env: vec![],

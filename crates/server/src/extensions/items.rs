@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use hubness_core::{CommandInfo, ExtensionScope, HarnessExtensions, PluginInfo, RulesFileInfo, SkillInfo, SubagentInfo};
 
 use crate::agents::Agent;
 use crate::error::{ApiResult, HttpError};
@@ -136,18 +136,18 @@ pub(super) fn is_dir(path: &Path) -> bool {
 }
 
 /// A folder of extensions and its scope.
-pub(crate) type Dir = (PathBuf, &'static str);
+pub(crate) type Dir = (PathBuf, ExtensionScope);
 
 /// A rules file: label, path, scope, listed only when present.
 pub(crate) struct Rules {
     label: &'static str,
     path: PathBuf,
-    scope: &'static str,
+    scope: ExtensionScope,
     if_exists: bool,
 }
 
 impl Rules {
-    pub(crate) fn new(label: &'static str, path: PathBuf, scope: &'static str) -> Self {
+    pub(crate) fn new(label: &'static str, path: PathBuf, scope: ExtensionScope) -> Self {
         Rules { label, path, scope, if_exists: false }
     }
 
@@ -165,8 +165,8 @@ pub(crate) struct Layout {
     pub(crate) agents: Vec<Dir>,
     pub(crate) commands: Vec<Dir>,
     /// From the agent's own config: agents listed in it, plugins and their skills.
-    pub(crate) more_agents: Vec<Value>,
-    pub(crate) plugins: Vec<Value>,
+    pub(crate) more_agents: Vec<SubagentInfo>,
+    pub(crate) plugins: Vec<PluginInfo>,
 }
 
 impl Layout {
@@ -175,16 +175,16 @@ impl Layout {
     pub(crate) fn standard(base: &Path, project_dir: &str, project: Option<&Path>, names: [&str; 3]) -> Self {
         let mut l = Layout::default();
         for (dirs, name) in [(&mut l.skills, names[0]), (&mut l.agents, names[1]), (&mut l.commands, names[2])] {
-            dirs.push((base.join(name), "user"));
+            dirs.push((base.join(name), ExtensionScope::User));
             if let Some(pr) = project {
-                dirs.push((pr.join(project_dir).join(name), "project"));
+                dirs.push((pr.join(project_dir).join(name), ExtensionScope::Project));
             }
         }
         l
     }
 }
 
-pub(super) fn skills_in((dir, scope): &Dir) -> Vec<Value> {
+pub(super) fn skills_in(&(ref dir, scope): &Dir) -> Vec<SkillInfo> {
     names(dir)
         .into_iter()
         .filter_map(|n| {
@@ -194,12 +194,12 @@ pub(super) fn skills_in((dir, scope): &Dir) -> Vec<Value> {
             }
             let (f, _) = parse_frontmatter(&read_head(&path, HEAD_BYTES));
             let name = Some(field(&f, "name")).filter(|s| !s.is_empty()).unwrap_or(&n);
-            Some(json!({ "name": name, "description": cut(field(&f, "description"), 1000), "path": p(&path), "scope": scope }))
+            Some(SkillInfo { name: name.to_string(), description: cut(field(&f, "description"), 1000), path: p(&path), scope })
         })
         .collect()
 }
 
-pub(super) fn agents_in((dir, scope): &Dir) -> Vec<Value> {
+pub(super) fn agents_in(&(ref dir, scope): &Dir) -> Vec<SubagentInfo> {
     names(dir)
         .into_iter()
         .filter_map(|n| {
@@ -210,18 +210,18 @@ pub(super) fn agents_in((dir, scope): &Dir) -> Vec<Value> {
             }
             let (f, _) = parse_frontmatter(&read_head(&path, HEAD_BYTES));
             let name = Some(field(&f, "name")).filter(|s| !s.is_empty()).unwrap_or(stem);
-            let model = Some(field(&f, "model")).filter(|s| !s.is_empty());
-            Some(json!({ "name": name, "description": cut(field(&f, "description"), 1000), "model": model, "path": p(&path), "scope": scope }))
+            let model = Some(field(&f, "model")).filter(|s| !s.is_empty()).map(String::from);
+            Some(SubagentInfo { name: name.to_string(), description: cut(field(&f, "description"), 1000), model, path: p(&path), scope })
         })
         .collect()
 }
 
-pub(super) fn commands_in((dir, scope): &Dir) -> Vec<Value> {
+pub(super) fn commands_in(&(ref dir, scope): &Dir) -> Vec<CommandInfo> {
     let one = |path: &Path, name: String| {
         let (f, body) = parse_frontmatter(&read_head(path, HEAD_BYTES));
         let d = field(&f, "description");
         let description = if d.is_empty() { first_line(&body) } else { d.to_string() };
-        json!({ "name": name, "description": cut(&description, 1000), "path": p(path), "scope": scope })
+        CommandInfo { name, description: cut(&description, 1000), path: p(path), scope }
     };
     let mut out = vec![];
     for n in names(dir) {
@@ -244,7 +244,7 @@ pub(super) fn commands_in((dir, scope): &Dir) -> Vec<Value> {
     out
 }
 
-pub(super) fn rules_of(l: &Layout) -> Vec<Value> {
+pub(super) fn rules_of(l: &Layout) -> Vec<RulesFileInfo> {
     l.rules
         .iter()
         .filter_map(|r| {
@@ -255,23 +255,24 @@ pub(super) fn rules_of(l: &Layout) -> Vec<Value> {
             let size = if exists { std::fs::metadata(&r.path).map(|m| m.len()).unwrap_or(0) } else { 0 };
             let preview =
                 if exists { Some(cut(&read_head(&r.path, 4096), 300).trim_end().to_string()).filter(|s| !s.is_empty()) } else { None };
-            Some(json!({ "label": r.label, "path": p(&r.path), "scope": r.scope, "exists": exists, "size": size, "preview": preview }))
+            Some(RulesFileInfo { label: r.label.to_string(), path: p(&r.path), scope: r.scope, exists, size, preview })
         })
         .collect()
 }
 
-pub(super) fn extensions_of(agent: &dyn Agent, project: Option<&Path>) -> Value {
+pub(super) fn extensions_of(agent: &dyn Agent, project: Option<&Path>) -> HarnessExtensions {
     let l = agent.extensions(project);
-    let mut agents: Vec<Value> = l.agents.iter().flat_map(agents_in).collect();
-    agents.extend(l.more_agents.iter().cloned());
-    json!({
-        "kind": agent.kind(),
-        "skills": l.skills.iter().flat_map(skills_in).collect::<Vec<_>>(),
-        "rules": rules_of(&l),
-        "agents": agents,
-        "commands": l.commands.iter().flat_map(commands_in).collect::<Vec<_>>(),
-        "plugins": l.plugins,
-    })
+    let mut agents: Vec<SubagentInfo> = l.agents.iter().flat_map(agents_in).collect();
+    let rules = rules_of(&l);
+    agents.extend(l.more_agents);
+    HarnessExtensions {
+        kind: agent.kind().to_string(),
+        skills: l.skills.iter().flat_map(skills_in).collect(),
+        rules,
+        agents,
+        commands: l.commands.iter().flat_map(commands_in).collect(),
+        plugins: l.plugins,
+    }
 }
 
 /// Only a rules file the listing names can be opened or saved — never an arbitrary path.
@@ -280,7 +281,7 @@ pub(super) fn listed_rules(agent: &dyn Agent, project: Option<&Path>, path: Opti
     let l = agent.extensions(project);
     rules_of(&l)
         .iter()
-        .find(|r| r["path"] == path)
+        .find(|r| r.path == path)
         .map(|_| PathBuf::from(path))
         .ok_or_else(|| HttpError::new(403, "Not a rules file of this agent"))
 }

@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use hubness_core::{McpCatalogEntry, McpCatalogResponse, McpCatalogSource, McpCatalogVar, McpInstallKind, McpInstallOption, McpTransport};
+use serde_json::Value;
 
 use crate::error::{ApiResult, HttpError};
 
@@ -33,20 +34,20 @@ fn list(v: &Value) -> Vec<&Value> {
     v.as_array().map(|a| a.iter().filter(|x| x.is_object()).collect()).unwrap_or_default()
 }
 
-fn vars(v: &Value, ok: fn(&str) -> bool) -> Vec<Value> {
+fn vars(v: &Value, ok: fn(&str) -> bool) -> Vec<McpCatalogVar> {
     list(v)
         .into_iter()
-        .filter(|x| x["name"].as_str().is_some_and(ok))
-        .take(50)
-        .map(|x| {
-            json!({
-                "name": x["name"],
-                "description": cut(&s(&x["description"]).unwrap_or_default(), 500),
-                "required": x["isRequired"] == true,
-                "secret": x["isSecret"] == true,
-                "value": s(&x["value"]).or_else(|| s(&x["default"])),
+        .filter_map(|x| {
+            let name = x["name"].as_str().filter(|n| ok(n))?;
+            Some(McpCatalogVar {
+                name: name.to_string(),
+                description: cut(&s(&x["description"]).unwrap_or_default(), 500),
+                required: x["isRequired"] == true,
+                secret: x["isSecret"] == true,
+                value: s(&x["value"]).or_else(|| s(&x["default"])),
             })
         })
+        .take(50)
         .collect()
 }
 
@@ -78,19 +79,12 @@ fn argv(v: &Value) -> Vec<String> {
     out
 }
 
-fn option(
-    kind: &str,
-    transport: &str,
-    command: Option<String>,
-    args: Vec<String>,
-    url: Option<String>,
-    env: Vec<Value>,
-    headers: Vec<Value>,
-) -> Value {
-    json!({ "kind": kind, "transport": transport, "command": command, "args": args, "url": url, "env": env, "headers": headers })
+/// A stdio package option.
+fn stdio(kind: McpInstallKind, command: String, args: Vec<String>, env: Vec<McpCatalogVar>) -> McpInstallOption {
+    McpInstallOption { kind, transport: McpTransport::Stdio, command: Some(command), args, url: None, env, headers: vec![] }
 }
 
-fn package_option(p: &Value) -> Option<Value> {
+fn package_option(p: &Value) -> Option<McpInstallOption> {
     if p["transport"]["type"] != "stdio" {
         return None;
     }
@@ -114,7 +108,7 @@ fn package_option(p: &Value) -> Option<Value> {
                 None => id,
             });
             args.extend(rest);
-            Some(option("npm", "stdio", Some(command), args, None, env, vec![]))
+            Some(stdio(McpInstallKind::Npm, command, args, env))
         }
         Some("pypi") => {
             let command = s(&p["runtimeHint"]).unwrap_or_else(|| "uvx".into());
@@ -124,7 +118,7 @@ fn package_option(p: &Value) -> Option<Value> {
                 None => id,
             });
             args.extend(rest);
-            Some(option("pypi", "stdio", Some(command), args, None, env, vec![]))
+            Some(stdio(McpInstallKind::Pypi, command, args, env))
         }
         Some("oci") => {
             let command = s(&p["runtimeHint"]).unwrap_or_else(|| "docker".into());
@@ -137,24 +131,32 @@ fn package_option(p: &Value) -> Option<Value> {
             args.extend(if runtime.is_empty() { vec!["-i".into(), "--rm".into()] } else { runtime });
             for e in &env {
                 args.push("-e".into());
-                args.push(e["name"].as_str().unwrap_or_default().to_string());
+                args.push(e.name.clone());
             }
             args.push(image);
             args.extend(rest);
-            Some(option("docker", "stdio", Some(command), args, None, env, vec![]))
+            Some(stdio(McpInstallKind::Docker, command, args, env))
         }
         _ => None,
     }
 }
 
-fn remote_option(r: &Value) -> Option<Value> {
+fn remote_option(r: &Value) -> Option<McpInstallOption> {
     let transport = match r["type"].as_str() {
-        Some("streamable-http") => "http",
-        Some("sse") => "sse",
+        Some("streamable-http") => McpTransport::Http,
+        Some("sse") => McpTransport::Sse,
         _ => return None,
     };
     let url = s(&r["url"]).filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
-    Some(option("remote", transport, None, vec![], Some(url), vec![], vars(&r["headers"], header_name_ok)))
+    Some(McpInstallOption {
+        kind: McpInstallKind::Remote,
+        transport,
+        command: None,
+        args: vec![],
+        url: Some(url),
+        env: vec![],
+        headers: vars(&r["headers"], header_name_ok),
+    })
 }
 
 const PREFIXES: [&str; 3] = ["mcp-server-", "server-", "mcp-"];
@@ -194,35 +196,35 @@ pub(super) fn suggested_name(id: &str) -> String {
 }
 
 /// One registry record (`{server, _meta}` or a bare server.json) as a catalog entry.
-fn entry(rec: &Value) -> Option<Value> {
+fn entry(rec: &Value) -> Option<McpCatalogEntry> {
     let srv = if rec["server"].is_object() { &rec["server"] } else { rec };
     if !srv.is_object() {
         return None;
     }
     let id = s(&srv["name"])?;
-    let mut options: Vec<Value> = list(&srv["packages"]).into_iter().filter_map(package_option).collect();
+    let mut options: Vec<McpInstallOption> = list(&srv["packages"]).into_iter().filter_map(package_option).collect();
     options.extend(list(&srv["remotes"]).into_iter().filter_map(remote_option));
     options.truncate(10);
     let short = id.rsplit('/').next().unwrap_or_default().to_string();
-    Some(json!({
-        "id": cut(&id, 200),
-        "title": cut(&s(&srv["title"]).unwrap_or(short), 200),
-        "description": cut(&s(&srv["description"]).unwrap_or_default(), 1000),
-        "version": s(&srv["version"]),
-        "repository": s(&srv["repository"]["url"]),
-        "website": s(&srv["websiteUrl"]),
-        "suggestedName": suggested_name(&id),
-        "options": options,
-    }))
+    Some(McpCatalogEntry {
+        id: cut(&id, 200),
+        title: cut(&s(&srv["title"]).unwrap_or(short), 200),
+        description: cut(&s(&srv["description"]).unwrap_or_default(), 1000),
+        version: s(&srv["version"]),
+        repository: s(&srv["repository"]["url"]),
+        website: s(&srv["websiteUrl"]),
+        suggested_name: suggested_name(&id),
+        options,
+    })
 }
 
-fn entries(records: &[Value]) -> Vec<Value> {
+fn entries(records: &[Value]) -> Vec<McpCatalogEntry> {
     let mut seen = std::collections::HashSet::new();
-    records.iter().filter_map(entry).filter(|e| seen.insert(e["id"].as_str().unwrap_or_default().to_string())).collect()
+    records.iter().filter_map(entry).filter(|e| seen.insert(e.id.clone())).collect()
 }
 
-fn popular() -> &'static Vec<Value> {
-    static P: OnceLock<Vec<Value>> = OnceLock::new();
+fn popular() -> &'static Vec<McpCatalogEntry> {
+    static P: OnceLock<Vec<McpCatalogEntry>> = OnceLock::new();
     P.get_or_init(|| entries(serde_json::from_str::<Vec<Value>>(POPULAR).as_deref().unwrap_or_default()))
 }
 
@@ -231,12 +233,14 @@ fn http() -> &'static reqwest::Client {
     C.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent("hubness").build().expect("http client"))
 }
 
-fn cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
-    static C: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+type Cache = Mutex<HashMap<String, (Instant, McpCatalogResponse)>>;
+
+fn cache() -> &'static Cache {
+    static C: OnceLock<Cache> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
-pub(super) async fn mcp_catalog(q: Option<&str>, cursor: Option<&str>) -> ApiResult<Value> {
+pub(super) async fn mcp_catalog(q: Option<&str>, cursor: Option<&str>) -> ApiResult<McpCatalogResponse> {
     let query = q.unwrap_or_default().trim().to_string();
     let after = cursor.unwrap_or_default().trim().to_string();
     if query.chars().count() > 200 {
@@ -246,7 +250,7 @@ pub(super) async fn mcp_catalog(q: Option<&str>, cursor: Option<&str>) -> ApiRes
         return Err(HttpError::bad_request("cursor: at most 500 characters"));
     }
     if query.is_empty() && after.is_empty() {
-        return Ok(json!({ "entries": popular(), "nextCursor": null, "source": "popular" }));
+        return Ok(McpCatalogResponse { entries: popular().clone(), next_cursor: None, source: McpCatalogSource::Popular });
     }
     let base = registry();
     let key = format!("{base}\n{query}\n{after}");
@@ -276,7 +280,11 @@ pub(super) async fn mcp_catalog(q: Option<&str>, cursor: Option<&str>) -> ApiRes
     let unreadable = || HttpError::new(502, "The MCP Registry sent an unreadable answer");
     let body: Value = res.json().await.map_err(|_| unreadable())?;
     let Some(servers) = body["servers"].as_array() else { return Err(unreadable()) };
-    let value = json!({ "entries": entries(servers), "nextCursor": s(&body["metadata"]["nextCursor"]), "source": "registry" });
+    let value = McpCatalogResponse {
+        entries: entries(servers),
+        next_cursor: s(&body["metadata"]["nextCursor"]),
+        source: McpCatalogSource::Registry,
+    };
     let mut c = cache().lock().expect("cache");
     if c.len() >= MAX_CACHE
         && let Some(oldest) = c.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())

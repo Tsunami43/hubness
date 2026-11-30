@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use hubness_core::{AgentConfig, PermissionMode};
+use hubness_core::{AgentConfig, AgentModelsResponse, HarnessInfo, ModelStyle, PermissionMode};
 use serde::Deserialize;
-use serde_json::Value;
 use tokio::task::JoinHandle;
 
 use crate::AppState;
@@ -52,14 +51,14 @@ pub(crate) trait Agent: Sync {
     fn kind(&self) -> &'static str;
     fn label(&self) -> &'static str;
     /// How the model picker offers models: `options` (the agent's own list) or `search`.
-    fn model_style(&self) -> &'static str {
-        "search"
+    fn model_style(&self) -> ModelStyle {
+        ModelStyle::Search
     }
     fn status(&self) -> BoxFuture<'_, AgentStatus>;
-    /// `{ models, options? }` for the model picker.
-    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, Value>;
+    /// The models for the model picker.
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, AgentModelsResponse>;
     /// The full info of the Harness page; `refresh` also re-reads what is cached for hours.
-    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, Value>;
+    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, HarnessInfo>;
     /// Save the agent's default model in its own config.
     fn set_default_model(&self, _model: Option<&str>) -> ApiResult<()> {
         Err(HttpError::not_found("This agent has no default model setting"))
