@@ -9,6 +9,7 @@ import { projects, sessions } from '../db/index.ts';
 import { sendMessage } from '../runtime.ts';
 import { inboxDirFor } from '../inbox.ts';
 import { systemPlatform } from './host.ts';
+import { outputBlock } from '../untrusted.ts';
 import {
   containerInspectSummary,
   containerLogs,
@@ -47,7 +48,7 @@ export function ensureHomeProject(): Project {
   return projects.create('home', config.homeProjectDir, 'system');
 }
 
-const fence = (label: string, body: string) => `### ${label}\n\`\`\`\n${body.trim() || '(empty)'}\n\`\`\``;
+const fence = outputBlock;
 
 async function buildContext(target: AskTarget): Promise<{ title: string; intro: string; blocks: string[] }> {
   switch (target.kind) {

@@ -9,6 +9,7 @@
  * Env: HUB_URL (http://127.0.0.1:8787), HUB_SESSION_ID.
  */
 import { createInterface } from 'node:readline';
+import { previewToolText } from '../untrusted.ts';
 
 const HUB_URL = process.env.HUB_URL ?? 'http://127.0.0.1:8787';
 const SESSION_ID = process.env.HUB_SESSION_ID ?? '';
@@ -114,12 +115,7 @@ async function browser(args: Json, action: string) {
   const res = await fetch(`${HUB_URL}/api/sessions/${SESSION_ID}/browser`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const r = (await res.json().catch(() => ({}))) as Json;
   if (!res.ok) return text(r.error ?? `hub responded ${res.status}`, true);
-  const lines = [r.text, r.url ? `Page: ${r.title ? `${r.title} — ` : ''}${r.url}` : ''].filter(Boolean);
-  if (r.logs?.length) {
-    lines.push('', 'Console / errors:');
-    for (const l of r.logs) lines.push(`[${l.source === 'user' ? 'user ' : ''}${l.level}] ${l.text}`);
-  } else if (action !== 'close') lines.push('No console errors.');
-  const content: Json[] = [{ type: 'text', text: lines.join('\n') }];
+  const content: Json[] = [{ type: 'text', text: previewToolText(action, r) }];
   if (r.screenshot) content.push({ type: 'image', data: r.screenshot, mimeType: 'image/png' });
   return { content, isError: false };
 }

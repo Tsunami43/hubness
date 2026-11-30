@@ -41,6 +41,7 @@ pub mod ssh;
 pub mod system;
 pub mod tailscale;
 pub mod terminal;
+pub mod untrusted;
 pub mod users;
 pub mod version;
 pub mod voice;
