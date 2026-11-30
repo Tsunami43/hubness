@@ -267,6 +267,8 @@ export const en = {
   'ap.customAnswer': 'Your own answer',
   'ap.skip': 'Skip',
   'ap.answer': 'Answer',
+  'ap.hub': 'The agent asks to change the hub',
+  'ap.allowSession': 'Allow for this session',
 
   // projects
   'projects.title': 'Projects',
@@ -866,6 +868,11 @@ export const en = {
   'secrets.keyFile': 'Encryption key: generated in the hubness data folder (secret.key). Set HUBNESS_SECRET_KEY to manage it yourself; keep backups of the key apart from the database.',
   'languages.other': 'Other',
   'ev.stopped': 'Stopped',
+  'ev.hubAllowed': 'Allowed: {what}',
+  'ev.hubRemembered': 'Allowed for this session: {what}',
+  'ev.hubDenied': 'Declined: {what}',
+  'ev.hubDeniedReason': 'Declined: {what} — {reason}',
+  'ev.hubExpired': 'Not answered: {what}',
   'ws.resize': 'Drag to resize',
   'ws.settings': 'Settings',
   'run.logsHint': 'Start a command to see its output here.',

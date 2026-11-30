@@ -1,3 +1,4 @@
+import { hubToolNames } from '../../hub-tools-spec.ts';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { ApprovalDecision, AskQuestion } from '@hubness/shared';
@@ -49,8 +50,8 @@ function buildArgs(ctx: RunContext, mcpFile: string | null): string[] {
   if (ctx.systemPrompt) args.push('--append-system-prompt', ctx.systemPrompt);
   if (mcpFile) {
     args.push('--mcp-config', mcpFile);
-    // hub tools are safe (they only show a pane), so don't ask for permission
-    args.push('--allowedTools', ...ctx.mcpServers.flatMap((m) => [`mcp__${m.name}__open_pane`, `mcp__${m.name}__close_pane`]));
+    // the pane tools only show something; a hub_* change asks in the hub's own card — no prompt of the agent's
+    args.push('--allowedTools', ...ctx.mcpServers.flatMap((m) => [`mcp__${m.name}__open_pane`, `mcp__${m.name}__close_pane`, ...hubToolNames(m.name)]));
   }
   if (ctx.session.agentSessionId) args.push('--resume', ctx.session.agentSessionId);
   return args;

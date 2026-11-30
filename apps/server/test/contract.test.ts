@@ -998,7 +998,29 @@ test('hub MCP server: open_pane and close_pane reach the session (rust: `hubness
   };
   assert.equal((await rpc(1, 'initialize', { protocolVersion: '2025-06-18' })).result.serverInfo.name, 'hubness');
   mcp.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-  assert.deepEqual((await rpc(2, 'tools/list')).result.tools.map((t: any) => t.name), ['open_pane', 'close_pane', 'preview_open', 'preview_screenshot', 'preview_click', 'preview_type', 'preview_press', 'preview_eval', 'preview_console', 'preview_close']);
+  assert.deepEqual((await rpc(2, 'tools/list')).result.tools.map((t: any) => t.name), [
+    'open_pane',
+    'close_pane',
+    'preview_open',
+    'preview_screenshot',
+    'preview_click',
+    'preview_type',
+    'preview_press',
+    'preview_eval',
+    'preview_console',
+    'preview_close',
+    // the hub's own tools, as the hub lists them
+    'hub_context',
+    'hub_projects',
+    'hub_ssh_connections',
+    'hub_ssh_bind',
+    'hub_ssh_unbind',
+    'hub_ssh_create',
+    'hub_ssh_test',
+    'hub_project_update',
+    'hub_group_update',
+    'hub_run_add',
+  ]);
   const bad = await rpc(3, 'tools/call', { name: 'open_pane', arguments: { kind: 'video', target: 'x' } });
   assert.equal(bad.result.isError, true);
   const opened = await rpc(4, 'tools/call', { name: 'open_pane', arguments: { kind: 'url', target: 'http://localhost:5173', title: 'App' } });
@@ -1013,6 +1035,19 @@ test('hub MCP server: open_pane and close_pane reach the session (rust: `hubness
   assert.equal(m.pane, null);
   assert.equal((await rpc(6, 'nope')).error.code, -32601);
   live.close();
+  // the hub's tools go through with the session's token: reading at once, a change once answered
+  const read = await rpc(7, 'tools/call', { name: 'hub_context', arguments: {} });
+  assert.match(read.result.content[0].text, /^This chat belongs to no project/);
+  const project = (await call('POST', '/projects/new-repo', { name: 'mcp-hub' })).json;
+  const reply = rpc(8, 'tools/call', { name: 'hub_project_update', arguments: { project: 'mcp-hub', description: 'Via MCP' } });
+  let card: any;
+  for (let i = 0; i < 100 && !card; i++) {
+    card = (await call('GET', `/sessions/${s.id}/events`)).json.find((e: any) => e.kind === 'approval' && e.status === 'pending');
+    if (!card) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal((await call('POST', `/sessions/${s.id}/approvals/${encodeURIComponent(card.requestId)}`, { decision: 'allow' })).status, 200);
+  assert.deepEqual((await reply).result, { content: [{ type: 'text', text: 'Project mcp-hub changed (description).' }], isError: false });
+  assert.equal((await call('GET', `/projects/${project.id}`)).json.description, 'Via MCP');
   mcp.stdin!.end();
 });
 
@@ -1020,13 +1055,17 @@ test('hub MCP server: the preview_* tools send the same requests and format the 
   // a stand-in hub: records what the MCP server asks for and answers from a script
   const asked: { url: string; body: any; auth: boolean }[] = [];
   let answer: { status: number; json: object } = { status: 200, json: {} };
+  // per-address answers win over `answer` (the hub_* calls and their polls)
+  let route: (url: string) => { status: number; json: object } | null = () => null;
   const hub = createServer((req, res) => {
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
-      asked.push({ url: `${req.method} ${req.url}`, body: body ? JSON.parse(body) : null, auth: Boolean(req.headers['content-type']?.includes('json')) });
-      res.writeHead(answer.status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(answer.json));
+      const url = `${req.method} ${req.url}`;
+      asked.push({ url, body: body ? JSON.parse(body) : null, auth: Boolean(req.headers['content-type']?.includes('json')) });
+      const a = route(url) ?? answer;
+      res.writeHead(a.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(a.json));
     });
   });
   await new Promise<void>((r) => hub.listen(0, '127.0.0.1', r));
@@ -1124,6 +1163,20 @@ test('hub MCP server: the preview_* tools send the same requests and format the 
     assert.equal((await tool('preview_nope')).isError, true, 'an unknown tool');
     assert.equal((await tool('nope')).isError, true);
     assert.ok(asked.length <= before + 1, 'at most the unknown preview_ action reaches the hub');
+
+    // hub_* calls are forwarded as they are; a change waits, polled, until the hub has the outcome
+    let polls = 0;
+    route = (url) => {
+      if (url === 'POST /api/sessions/S1/hub') return { status: 200, json: { pending: 'hub:r1' } };
+      if (url === 'GET /api/sessions/S1/hub/hub%3Ar1') return ++polls < 2 ? { status: 200, json: { pending: 'hub:r1' } } : { status: 200, json: { text: 'Attached box.' } };
+      return null;
+    };
+    asked.length = 0;
+    assert.deepEqual(await tool('hub_ssh_bind', { connection: 'box', note: 'prod' }), { content: [{ type: 'text', text: 'Attached box.' }], isError: false });
+    assert.deepEqual(asked.map((a) => a.url), ['POST /api/sessions/S1/hub', 'GET /api/sessions/S1/hub/hub%3Ar1', 'GET /api/sessions/S1/hub/hub%3Ar1']);
+    assert.deepEqual(asked[0]!.body, { tool: 'hub_ssh_bind', args: { connection: 'box', note: 'prod' } });
+    route = (url) => (url === 'POST /api/sessions/S1/hub' ? { status: 200, json: { text: 'No project nope', isError: true } } : null);
+    assert.deepEqual(await tool('hub_context', { project: 'nope' }), { content: [{ type: 'text', text: 'No project nope' }], isError: true });
   } finally {
     mcp.stdin!.end();
     mcp.kill();
@@ -1883,6 +1936,106 @@ test('git logins in a turn: only a binding marked for agents reaches the agent, 
     assert.ok(!args.includes('glpat-agent'), 'never in the arguments');
   } finally {
     await call('DELETE', `/git-logins/${login.id}`);
+  }
+});
+
+test('hub tools: the agent reads the hub, and every change waits for the person (or is remembered for the session)', async () => {
+  const project = (await call('POST', '/projects/new-repo', { name: 'hub-tools' })).json;
+  const box = (await call('POST', '/ssh', { name: 'tools-box', host: '203.0.113.9', username: 'deploy', description: 'Production API' })).json;
+  const dev = (await call('POST', '/ssh', { name: 'tools-dev', host: '203.0.113.10', username: 'dev' })).json;
+  const s = (await call('POST', '/sessions', { projectId: project.id, agent: { kind: 'claude-code' } })).json;
+  const hub = async (tool: string, args: object = {}) => {
+    const r = await call('POST', `/sessions/${s.id}/hub`, { tool, args });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json;
+  };
+  const answer = async (rid: string, body: object) => call('POST', `/sessions/${s.id}/approvals/${encodeURIComponent(rid)}`, body);
+  const poll = async (rid: string) => (await call('GET', `/sessions/${s.id}/hub/${encodeURIComponent(rid)}`)).json;
+  const cards = async () => (await feed(s.id)).filter((e: any) => e.kind === 'approval' && e.hub);
+  try {
+    const tools = (await call('GET', `/sessions/${s.id}/hub/tools`)).json.map((t: any) => t.name);
+    assert.deepEqual(tools, ['hub_context', 'hub_projects', 'hub_ssh_connections', 'hub_ssh_bind', 'hub_ssh_unbind', 'hub_ssh_create', 'hub_ssh_test', 'hub_project_update', 'hub_group_update', 'hub_run_add']);
+    assert.equal((await call('GET', '/sessions/missing/hub/tools')).status, 404);
+    assert.equal((await call('POST', `/sessions/${s.id}/hub`, { args: {} })).status, 400, 'tool is required');
+
+    // reading needs no answer
+    const ctx = await hub('hub_context');
+    assert.equal(ctx.isError ?? false, false);
+    assert.match(ctx.text, /^# Project hub-tools/);
+    assert.match(ctx.text, /## SSH connections\n- none attached\nNot attached here \(hub_ssh_bind\): .*tools-box/);
+    assert.match((await hub('hub_ssh_connections')).text, /`tools-box` — deploy@203\.0\.113\.9:22 — Production API \(not tested yet/);
+    assert.match((await hub('hub_projects')).text, /- hub-tools — id /);
+    assert.match((await hub('hub_context', { project: 'nope' })).text, /^No project nope\. There are: /);
+    assert.equal((await hub('hub_nope')).isError, true);
+
+    // a change: a card in the feed, nothing changed until the person answers
+    const asked = await hub('hub_ssh_bind', { connection: 'tools-box', note: 'read logs only' });
+    assert.match(asked.pending, /^hub:/);
+    const [card] = await cards();
+    assert.deepEqual(
+      { status: card.status, requestId: card.requestId, hub: card.hub },
+      { status: 'pending', requestId: asked.pending, hub: { action: 'ssh.bind', title: 'Attach SSH tools-box to project hub-tools', lines: ['deploy@203.0.113.9:22 — Production API', 'Note: read logs only', 'Not tested yet: agents get it after a test.'] } },
+    );
+    assert.deepEqual((await call('GET', `/projects/${project.id}/ssh`)).json, [], 'nothing changed yet');
+    assert.deepEqual(await poll(asked.pending), { pending: asked.pending });
+    assert.equal((await answer('hub:nope', { decision: 'allow' })).status, 404);
+    assert.equal((await answer(asked.pending, { decision: 'allow', remember: true })).status, 200);
+    assert.equal((await answer(asked.pending, { decision: 'allow' })).status, 404, 'answered once');
+    const done = await poll(asked.pending);
+    assert.match(done.text, /^Attached tools-box to project hub-tools\. It is not tested yet/);
+    assert.equal((await call('GET', `/sessions/${s.id}/hub/${encodeURIComponent(asked.pending)}`)).status, 404, 'an outcome is read once');
+    assert.deepEqual((await call('GET', `/projects/${project.id}/ssh`)).json.map((b: any) => [b.connection.name, b.note]), [['tools-box', 'read logs only']]);
+    assert.equal((await cards())[0].status, 'allowed');
+
+    // "for this session": the same kind of change goes through at once, and the feed says so
+    const again = await hub('hub_ssh_bind', { connection: dev.id });
+    assert.equal(again.pending, undefined);
+    assert.match(again.text, /^Attached tools-dev/);
+    const last = (await cards()).at(-1);
+    assert.deepEqual([last.status, last.hub.remembered], ['allowed', true]);
+    assert.deepEqual((await call('GET', `/projects/${project.id}/ssh`)).json.map((b: any) => b.connection.name), ['tools-box', 'tools-dev']);
+    assert.match((await hub('hub_context')).text, /- `tools-box` — .* — here: read logs only/);
+
+    // another kind still asks; declined, with the reason going back to the agent
+    const rename = await hub('hub_project_update', { description: 'The API' });
+    assert.ok(rename.pending);
+    await answer(rename.pending, { decision: 'deny', reason: 'not now' });
+    assert.deepEqual(await poll(rename.pending), { text: 'The person declined this change: not now.', isError: true });
+    assert.equal((await call('GET', `/projects/${project.id}`)).json.description, '');
+    assert.deepEqual([(await cards()).at(-1).status, (await cards()).at(-1).reason], ['denied', 'not now']);
+
+    // a new connection: the agent gets the public key and the command for the server, never the private key
+    const create = await hub('hub_ssh_create', { name: 'tools-new', host: '203.0.113.11', username: 'root', description: 'Staging' });
+    await answer(create.pending, { decision: 'allow' });
+    const created = await poll(create.pending);
+    assert.match(created.text, /^Added tools-new\. Its public key:\nssh-ed25519 /);
+    assert.match(created.text, />> ~\/\.ssh\/authorized_keys/);
+    assert.ok(!created.text.includes('PRIVATE KEY'));
+    assert.ok((await call('GET', '/ssh')).json.some((c: any) => c.name === 'tools-new'));
+
+    // a run command, allowed
+    const run = await hub('hub_run_add', { name: 'dev', command: 'pnpm dev', port: 5173 });
+    assert.deepEqual((await cards()).at(-1).hub.lines, ['dev: pnpm dev (port 5173)']);
+    await answer(run.pending, { decision: 'allow' });
+    assert.match((await poll(run.pending)).text, /^Added the run command dev to hub-tools/);
+    assert.deepEqual((await call('GET', `/projects/${project.id}/runs`)).json.map((r: any) => [r.name, r.command, r.port]), [['dev', 'pnpm dev', 5173]]);
+    // a change that fails says why
+    const twice = await hub('hub_ssh_create', { name: 'tools-new', host: 'h', username: 'u' });
+    await answer(twice.pending, { decision: 'allow' });
+    const refused = await poll(twice.pending);
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /tools-new/);
+
+    // a chat of no project: the agent is told to name one
+    const chat = (await call('POST', '/sessions', { agent: { kind: 'claude-code' } })).json;
+    const inbox = (await call('POST', `/sessions/${chat.id}/hub`, { tool: 'hub_context', args: {} })).json;
+    assert.match(inbox.text, /^This chat belongs to no project/);
+    const noTarget = (await call('POST', `/sessions/${chat.id}/hub`, { tool: 'hub_run_add', args: { name: 'x', command: 'y' } })).json;
+    assert.deepEqual(noTarget, { text: 'This chat belongs to no project: say which project (or group)', isError: true });
+    await call('DELETE', `/sessions/${chat.id}`);
+  } finally {
+    await call('DELETE', `/sessions/${s.id}`);
+    for (const c of (await call('GET', '/ssh')).json) if (c.name.startsWith('tools-')) await call('DELETE', `/ssh/${c.id}`);
   }
 });
 

@@ -185,6 +185,26 @@ function ResolvedApproval({ ev }: { ev: Ev<'approval'> }) {
       </div>
     );
   }
+  if (ev.hub) {
+    // a change to the hub: what it was, and whether it went through
+    const what =
+      ev.status === 'allowed'
+        ? ev.hub.remembered
+          ? t('ev.hubRemembered', { what: ev.hub.title })
+          : t('ev.hubAllowed', { what: ev.hub.title })
+        : ev.status === 'denied'
+          ? ev.reason
+            ? t('ev.hubDeniedReason', { what: ev.hub.title, reason: ev.reason })
+            : t('ev.hubDenied', { what: ev.hub.title })
+          : t('ev.hubExpired', { what: ev.hub.title });
+    const HubIcon = ev.status === 'allowed' ? ShieldCheck : ShieldX;
+    return (
+      <div className={`flex items-start gap-2 pl-3 text-xs ${ev.status === 'allowed' ? 'text-muted' : 'text-warn'}`}>
+        <HubIcon className="mt-px size-3.5 shrink-0" />
+        <span className="min-w-0 break-words">{what}</span>
+      </div>
+    );
+  }
   const label =
     ev.status === 'allowed'
       ? ev.toolName === 'ExitPlanMode'

@@ -82,6 +82,8 @@ export type HubEvent = EventBase &
         questions?: AskQuestion[];
         answers?: Record<string, string>;
         reason?: string;
+        /** A change to the hub asked for through the hub MCP (`hub_*` tools), not a tool of the agent. */
+        hub?: HubActionInfo;
       }
     | { kind: 'notice'; level: 'info' | 'error'; text: string }
     | {
@@ -125,6 +127,34 @@ export interface ApprovalDecision {
   decision: 'allow' | 'deny';
   reason?: string;
   answers?: Record<string, string>;
+  /** A hub change: allow this kind of change without asking for the rest of the session. */
+  remember?: boolean;
+}
+
+/** What an agent asks to change in the hub, as the approval card shows it. */
+export interface HubActionInfo {
+  /** The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind for the session. */
+  action: string;
+  /** One line: what happens. */
+  title: string;
+  /** The details, one per line (values of secrets are never among them). */
+  lines: string[];
+  /** Allowed without a question: the same kind was allowed "for this session" before. */
+  remembered?: boolean;
+}
+
+/** `POST /sessions/:id/hub`: a hub MCP tool call. */
+export interface HubToolCall {
+  tool: string;
+  args?: Record<string, unknown>;
+}
+
+/** The answer to a hub tool call: its text, or a change waiting for the person (poll `GET /sessions/:id/hub/:requestId`). */
+export interface HubToolResult {
+  text?: string;
+  isError?: boolean;
+  /** The change waits for an answer in the feed. */
+  pending?: string;
 }
 
 export type CardColumn = 'todo' | 'doing' | 'review' | 'done';

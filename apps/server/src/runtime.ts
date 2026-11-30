@@ -29,6 +29,8 @@ interface ActiveTurn {
   handle: RunHandle;
   answered: boolean;
   retired: boolean;
+  /** The turn's feed: events the hub itself adds while the turn runs (hub changes asked for) go through it. */
+  feed?: Pick<RunContext, 'put' | 'patch' | 'get' | 'setStatus'>;
 }
 
 const active = new Map<string, ActiveTurn>();
@@ -117,6 +119,7 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
   // this turn's place among the running ones (the handle comes once the agent starts)
   const turn: ActiveTurn = { handle: null as unknown as RunHandle, answered: false, retired: false };
   const feed = turnFeed(sessionId, turn);
+  turn.feed = feed;
   const ssh = turnSsh(scope.owners, sessionId);
   // the logins of the project's bindings marked for agents; the bound author signs the agent's commits
   const gitAccess = agentGitAccess(scope.owners);
@@ -374,6 +377,32 @@ export function stopSession(sessionId: string): boolean {
   if (t.answered) retire(sessionId);
   else t.handle.stop();
   return true;
+}
+
+/**
+ * Where the hub adds an event of its own to a session: the running turn's feed (its sequence
+ * numbers), else straight to the store and the stream.
+ */
+export function sessionFeed(sessionId: string): Pick<RunContext, 'put' | 'patch' | 'get' | 'setStatus'> {
+  const t = active.get(sessionId);
+  if (t?.feed && !t.retired) return t.feed;
+  const put = (uid: string, body: EventBody) => {
+    const prev = events.get(sessionId, uid);
+    const ev = { ...body, uid, seq: prev?.seq ?? events.nextSeq(sessionId), ts: prev?.ts ?? new Date().toISOString() } as HubEvent;
+    events.put(sessionId, ev);
+    bus.emitSession(sessionId, { type: 'event', event: ev });
+  };
+  return {
+    put,
+    patch(uid, patch) {
+      const prev = events.get(sessionId, uid);
+      if (!prev) return;
+      const { uid: _u, seq: _s, ts: _t, ...body } = prev;
+      put(uid, { ...body, ...patch } as EventBody);
+    },
+    get: (uid) => events.get(sessionId, uid) ?? undefined,
+    setStatus() {},
+  };
 }
 
 export function respondApproval(sessionId: string, requestId: string, d: ApprovalDecision): boolean {

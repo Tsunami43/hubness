@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { MessageCircleQuestion, ShieldAlert, ClipboardList } from 'lucide-react';
+import { MessageCircleQuestion, ShieldAlert, ClipboardList, Settings2 } from 'lucide-react';
 import type { ApprovalDecision, HubEvent } from '@hubness/shared';
 import { Button, inputCls } from './ui';
 import { Markdown } from './Markdown';
@@ -33,6 +33,7 @@ export function ApprovalCard({
   };
 
   if (ev.questions?.length) return <QuestionsCard ev={ev} onDecide={decide} busy={busy !== null} />;
+  if (ev.hub) return <HubActionCard ev={ev} hub={ev.hub} onDecide={decide} busy={busy} />;
 
   const isPlan = ev.toolName === 'ExitPlanMode';
   const Icon = isPlan ? ClipboardList : ShieldAlert;
@@ -83,6 +84,71 @@ export function ApprovalCard({
             </Button>
             <Button className="flex-1" variant="primary" loading={busy === 'allow'} onClick={() => decide({ decision: 'allow' })}>
               {isPlan ? t('ap.approve') : t('ap.allow')}
+            </Button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A change to the hub the agent asks for (hub MCP `hub_*` tools): what changes, line by line;
+ * allow once, allow this kind for the rest of the session, or decline with a reason.
+ */
+function HubActionCard({
+  hub,
+  onDecide,
+  busy,
+}: {
+  ev: Approval;
+  hub: NonNullable<Approval['hub']>;
+  onDecide: (d: ApprovalDecision) => Promise<void>;
+  busy: 'allow' | 'deny' | null;
+}) {
+  const [denying, setDenying] = useState(false);
+  const [reason, setReason] = useState('');
+  return (
+    <div className="rounded-xl border-2 border-warn/60 bg-surface">
+      <div className="flex items-center gap-2 px-3.5 pt-3 text-sm text-muted">
+        <Settings2 className="size-4 text-warn" />
+        {t('ap.hub')}
+      </div>
+      <div className="space-y-1.5 px-3.5 py-2.5">
+        <div className="font-medium">{hub.title}</div>
+        {hub.lines.length ? (
+          <ul className="space-y-0.5 text-sm text-muted">
+            {hub.lines.map((l, i) => (
+              <li key={i} className="break-words">
+                {l}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {denying ? (
+          <textarea autoFocus rows={2} className={inputCls} placeholder={t('ap.reasonTool')} value={reason} onChange={(e) => setReason(e.target.value)} />
+        ) : null}
+      </div>
+      <div className="flex flex-wrap gap-2 px-3.5 pb-3.5">
+        {denying ? (
+          <>
+            <Button variant="ghost" onClick={() => setDenying(false)}>
+              {t('common.back')}
+            </Button>
+            <Button className="flex-1" variant="danger" loading={busy === 'deny'} onClick={() => void onDecide({ decision: 'deny', reason })}>
+              {t('ap.deny')}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={() => setDenying(true)}>
+              {t('ap.deny')}
+            </Button>
+            <Button className="flex-1" variant="secondary" disabled={busy !== null} onClick={() => void onDecide({ decision: 'allow', remember: true })}>
+              {t('ap.allowSession')}
+            </Button>
+            <Button className="flex-1" variant="primary" loading={busy === 'allow'} onClick={() => void onDecide({ decision: 'allow' })}>
+              {t('ap.allow')}
             </Button>
           </>
         )}
