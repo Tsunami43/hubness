@@ -49,3 +49,26 @@ test('file edits, new folders and commits are reported; the watcher stops after 
 
   assert.equal(watchedFolders(), 0, 'no subscribers — no watcher');
 });
+
+test('a folder deleted and made again is watched again (at once or apart)', async () => {
+  const { rmSync } = await import('node:fs');
+  const root = makeRepo(join(tmp, 'watched-recreated'));
+  const sub = join(root, 'src', 'x');
+  mkdirSync(sub, { recursive: true });
+  for (const pause of [0, 300]) {
+    let n = 0;
+    await until(
+      root,
+      () => {
+        rmSync(sub, { recursive: true });
+        const again = () => {
+          mkdirSync(sub);
+          setTimeout(() => writeFileSync(join(sub, `f${pause}.txt`), String(++n)), 400);
+        };
+        if (pause) setTimeout(again, pause);
+        else again();
+      },
+      (all) => has(all, `src/x/f${pause}.txt`),
+    );
+  }
+});
