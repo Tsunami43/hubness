@@ -91,11 +91,15 @@ function start(root: string, emit: Listener): () => void {
 /** Linux (and other non-macOS): a non-recursive watch per directory. */
 function dirWatches(root: string, push: (rel: string) => void): () => void {
   const watchers = new Map<string, FSWatcher>();
+  // the folder each watch is on: `rm -rf x && mkdir x` gives the path a new inode, and the old
+  // watch hears nothing from it
+  const inodes = new Map<string, number>();
   const remove = (dir: string) => {
     for (const [d, w] of watchers)
       if (d === dir || d.startsWith(dir + sep)) {
         w.close();
         watchers.delete(d);
+        inodes.delete(d);
       }
   };
   const add = (dir: string) => {
@@ -108,19 +112,26 @@ function dirWatches(root: string, push: (rel: string) => void): () => void {
         push(relative(root, full));
         if (SKIP.has(name.toString())) return;
         // a new directory gets its own watch; a removed one drops its watches
-        let isDir = false;
+        let st;
         try {
-          isDir = statSync(full).isDirectory();
+          st = statSync(full);
         } catch {
           return remove(full);
         }
-        if (isDir && !watchers.has(full)) add(full);
+        if (!st.isDirectory()) return;
+        if (watchers.has(full) && inodes.get(full) === st.ino) return;
+        // new, or made again in its place
+        remove(full);
+        add(full);
       });
     } catch {
       return;
     }
     w.on('error', () => remove(dir));
     watchers.set(dir, w);
+    try {
+      inodes.set(dir, statSync(dir).ino);
+    } catch {}
     let list;
     try {
       list = readdirSync(dir, { withFileTypes: true });
