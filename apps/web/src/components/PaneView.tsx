@@ -56,8 +56,14 @@ export function PaneView({ sessionId, projectId, pane, onClose }: { sessionId: s
     setFile(null);
     setDiff(null);
     setError(null);
-    if (pane.kind === 'file') api.paneFile(sessionId, pane.target).then(setFile, (e) => setError((e as Error).message));
-    if (pane.kind === 'diff') api.paneDiff(sessionId, pane.target).then((r) => setDiff(r.diff), (e) => setError((e as Error).message));
+    // the agent may open another pane before this one has loaded: its late answer is dropped
+    let alive = true;
+    const fail = (e: unknown) => alive && setError((e as Error).message);
+    if (pane.kind === 'file') api.paneFile(sessionId, pane.target).then((f) => alive && setFile(f), fail);
+    if (pane.kind === 'diff') api.paneDiff(sessionId, pane.target).then((r) => alive && setDiff(r.diff), fail);
+    return () => {
+      alive = false;
+    };
   }, [sessionId, pane, reloadKey]);
 
   const Icon = pane.kind === 'url' ? Globe : pane.kind === 'diff' ? GitCompare : FileText;
