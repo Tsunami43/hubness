@@ -116,8 +116,9 @@ both servers, backed by a contract test.
   under `$XDG_CONFIG_HOME` (`src/hubenv.rs`), data under `$XDG_DATA_HOME/hubness`;
   `HUBNESS_SYSTEMCTL`/`_JOURNALCTL`/`_LOGINCTL` swap the tools for tests), `user`, `tui`,
   `webapp` (opens the web app; `HUBNESS_OPENER` swaps the opener), `update` (self-update from
-  GitHub Releases, `src/update.rs`; `HUBNESS_RELEASE_URL` points it at another release
-  folder, also `file://`), plus hidden `mcp` and `git-credential-helper` that the server
+  GitHub Releases, `src/update.rs`: installs only archives listed in a `SHA256SUMS` signed
+  with the key in `minisign.pub`, built in; `HUBNESS_RELEASE_URL` points it at another release
+  folder, also `file://`, `HUBNESS_RELEASE_PUBKEY` at another key), plus hidden `mcp` and `git-credential-helper` that the server
   starts from its own executable (`current_exe`). Two flavors of the same binary: the
   default feature `server` is the full build (feature `embed-web` compiles the web app in),
   `--no-default-features` the client build (tui, webapp, update; no server code — keep
@@ -126,7 +127,8 @@ both servers, backed by a contract test.
 - `install.sh` (repo root) — POSIX `curl … | sh` installer of the GitHub Release archives
   (`--tui-only` for the client build, `--from-source`, `--version`, `--uninstall`;
   `HUBNESS_RELEASE_URL` points it at another release folder for tests).
-  `.github/workflows/release.yml` builds them on a `v*.*.*` tag (see `RELEASING.md`);
+  `.github/workflows/release.yml` builds them on a `v*.*.*` tag and signs `SHA256SUMS` with
+  the `MINISIGN_SECRET_KEY` secret (see `RELEASING.md`);
   `ci.yml` runs the checks below.
 - `apps/server/test/contract.test.ts` — black-box HTTP tests every server must pass; they
   run against TS in `pnpm test` and against Rust with `pnpm test:contract:rust`.

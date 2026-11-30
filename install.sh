@@ -23,8 +23,12 @@ PNPM_VERSION="11.29.0"
 # Where releases live: $RELEASES/latest/download/VERSION and $RELEASES/download/v<version>/…
 RELEASES="${HUBNESS_RELEASE_URL:-https://github.com/$REPO/releases}"
 SOURCE_REPO="${HUBNESS_SOURCE_REPO:-https://github.com/$REPO}"
-# tests swap systemctl for a fake (the hubness binary honors the same variable)
+# The minisign key a release's SHA256SUMS is signed with (RELEASING.md); checked when minisign
+# is installed. `hubness update` always checks it (the same key is built into the binary).
+RELEASE_KEY="${HUBNESS_RELEASE_PUBKEY:-RWQ2A2s/FLFrSZ6Yve3Txl6ua8DSuOz2BtnqG+WzGZoUT2MKT50RsBHC}"
+# tests swap systemctl for a fake (the hubness binary honors the same variable), and minisign
 SYSTEMCTL="${HUBNESS_SYSTEMCTL:-systemctl}"
+MINISIGN="${HUBNESS_MINISIGN:-minisign}"
 
 INSTALL_DIR="${HUBNESS_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${HUBNESS_VERSION:-}"
@@ -145,6 +149,29 @@ target_triple() {
   esac
 }
 
+# check_release DIR_URL FILE: $TMP/FILE matches its line of the release's SHA256SUMS, and
+# SHA256SUMS carries the release signature (checked with minisign when it is installed;
+# releases made before signing have only the checksum).
+check_release() {
+  fetch "$1/SHA256SUMS" "$TMP/SHA256SUMS" || die "can't download the checksums $1/SHA256SUMS"
+  if fetch "$1/SHA256SUMS.minisig" "$TMP/SHA256SUMS.minisig" 2>/dev/null; then
+    if have "$MINISIGN"; then
+      "$MINISIGN" -V -q -P "$RELEASE_KEY" -m "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" >/dev/null 2>&1 ||
+        die "the signature of SHA256SUMS doesn't match the hubness release key: not installing"
+      ok "signature verified"
+    else
+      warn "minisign is not installed: the release signature is not checked here (hubness update checks it)"
+    fi
+  else
+    warn "hubness $VERSION is not signed (a release made before signing): only its checksum is checked"
+  fi
+  want=$(awk -v f="$2" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")
+  [ -n "$want" ] || die "$2 is not listed in SHA256SUMS"
+  got=$(sha256_of "$TMP/$2")
+  [ "$want" = "$got" ] || die "checksum mismatch for $2 (expected $want, got $got)"
+  ok "checksum verified"
+}
+
 install_release() {
   target=$(target_triple)
   if [ -z "$VERSION" ]; then
@@ -161,11 +188,7 @@ install_release() {
   step "Downloading hubness $VERSION for $target ($FLAVOR build)"
   fetch "$url" "$TMP/$name.tar.gz" || die "can't download $url
   (is $VERSION a released version? Or try --from-source)"
-  fetch "$url.sha256" "$TMP/$name.tar.gz.sha256" || die "can't download the checksum $url.sha256"
-  want=$(cut -d' ' -f1 <"$TMP/$name.tar.gz.sha256")
-  got=$(sha256_of "$TMP/$name.tar.gz")
-  [ "$want" = "$got" ] || die "checksum mismatch for $name.tar.gz (expected $want, got $got)"
-  ok "checksum verified"
+  check_release "$RELEASES/download/v$VERSION" "$name.tar.gz"
   tar -xzf "$TMP/$name.tar.gz" -C "$TMP"
   BUILT="$TMP/$name"
 }

@@ -9,7 +9,7 @@ Installing, running and configuring a hub in detail. The short version is in the
 curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh
 ```
 
-It downloads the latest release for your OS and CPU, checks its sha256 and puts one
+It downloads the latest release for your OS and CPU, checks its sha256 (and its release signature when `minisign` is installed; `hubness update` always checks it) and puts one
 command, `hubness`, into `~/.local/bin`: the hub (server with the web app inside), its
 management commands, the terminal UI and self-update. `--tui-only` installs the client build
 of the same command instead — the terminal UI and `webapp` for a hub on another machine, no
