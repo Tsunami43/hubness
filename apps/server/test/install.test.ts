@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { minisignKey } from './fixtures/minisign.ts';
 
 // install.sh against a release folder on disk (HUBNESS_RELEASE_URL=file://…): the "binaries"
-// are scripts that only answer --version with their flavor
+// are scripts that only answer --version, naming the archive they came from
 const script = resolve(import.meta.dirname, '../../../install.sh');
 const os = execFileSync('uname', ['-s'], { encoding: 'utf8' }).trim();
 const arch = execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim();
@@ -21,7 +21,8 @@ writeFileSync(join(releases, 'latest', 'download', 'VERSION'), 'v9.9.9\n');
 // the release key of these tests (install.sh gets it through HUBNESS_RELEASE_PUBKEY)
 const key = minisignKey();
 
-/** A release like release.yml makes it: both flavors, .sha256 files, SHA256SUMS and its signature. */
+/** A release like release.yml makes it: the binary under both names (-full, and -client for
+ * former client builds), .sha256 files, SHA256SUMS and its signature. */
 function release(version: string, signature: 'good' | 'forged' | 'none' = 'good', tamper = false) {
   const out = join(releases, 'download', `v${version}`);
   mkdirSync(out, { recursive: true });
@@ -30,7 +31,7 @@ function release(version: string, signature: 'good' | 'forged' | 'none' = 'good'
     const name = `hubness-${version}-${target}-${flavor}`;
     const dir = join(root, 'build', name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'hubness'), `#!/bin/sh\necho "hubness ${version} (${flavor}) ${target}"\n`);
+    writeFileSync(join(dir, 'hubness'), `#!/bin/sh\necho "hubness ${version} ${target} ${flavor}"\n`);
     chmodSync(join(dir, 'hubness'), 0o755);
     execFileSync('tar', ['-czf', join(out, `${name}.tar.gz`), '-C', join(root, 'build'), name]);
     const sum = createHash('sha256').update(readFileSync(join(out, `${name}.tar.gz`))).digest('hex');
@@ -67,26 +68,23 @@ function installWith(minisign: string, dir: string, ...args: string[]) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
-const flavorOf = (dir: string) => execFileSync(join(dir, 'hubness'), ['--version'], { encoding: 'utf8' }).match(/\((\w+)\)/)?.[1];
+/** Which archive the installed "binary" came from (the fixtures name it). */
+const flavorOf = (dir: string) => execFileSync(join(dir, 'hubness'), ['--version'], { encoding: 'utf8' }).trim().split(' ').pop();
 
-test('install.sh: --tui-only never replaces an installed full build', { skip: !target && 'no release target for this machine' }, () => {
+test('install.sh: one build; --tui-only (gone) installs it without a hub, also over a former client build', { skip: !target && 'no release target for this machine' }, () => {
   const bin = join(root, 'bin');
-  const full = install(bin);
-  assert.equal(full.status, 0, full.stderr);
-  assert.equal(flavorOf(bin), 'full');
-
-  const client = install(bin, '--tui-only');
-  assert.notEqual(client.status, 0, 'refused');
-  assert.match(client.stderr + client.stdout, /full build/);
-  assert.equal(flavorOf(bin), 'full', 'the full build is still there');
-
-  const elsewhere = join(root, 'tui-bin');
-  const other = install(elsewhere, '--tui-only');
-  assert.equal(other.status, 0, other.stderr);
-  assert.equal(flavorOf(elsewhere), 'client', 'another folder is fine');
-  const again = install(elsewhere, '--tui-only');
-  assert.equal(again.status, 0, 'a client over a client is an upgrade');
-  assert.equal(flavorOf(bin), 'full');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'hubness'), `#!/bin/sh\necho "hubness 0.4.9 (client) ${target}"\n`);
+  chmodSync(join(bin, 'hubness'), 0o755);
+  const run = spawnSync('sh', [script, '--tui-only', '--dir', bin], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, HOME: join(root, 'home'), HUBNESS_RELEASE_URL: `file://${releases}`, HUBNESS_RELEASE_PUBKEY: key.publicKey, HUBNESS_MINISIGN: noMinisign, HUBNESS_SYSTEMCTL: '/bin/false' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /--tui-only is gone/);
+  assert.equal(flavorOf(bin), 'full', 'the one build replaced the client build');
+  assert.doesNotMatch(run.stdout, /Starting the hub/);
 });
 
 test('install.sh: checks the release signature (with minisign) and the archive against SHA256SUMS', { skip: !target && 'no release target for this machine' }, () => {

@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The TUI follows the hub's version: on a remote hub that runs another hubness version it
+  offers to install that version (newer or older, signed) and reopens on the same hub; `n`
+  keeps its own version until the hub changes. A machine with its own hub service is only
+  told how (`hubness server restart` or `hubness update --version X`): the hub is never
+  changed for a TUI.
+
+### Removed
+
+- The client build and `install.sh --tui-only`: hubness is one build on every machine, and a
+  machine that only uses hubs elsewhere just doesn't start one (`--tui-only` now means
+  `--no-start`). A client build's `hubness update` moves it onto the one build.
+
 ## [0.4.9] - 2026-11-28
 
 ### Changed

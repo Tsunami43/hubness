@@ -85,6 +85,10 @@ pub struct App {
     pub quit: bool,
     /// Set with `quit` to open another hub instead of exiting.
     pub next: Option<Next>,
+    /// This binary may be switched to a remote hub's version (no hub service here).
+    follow: bool,
+    /// The hub's version, once asked (after the sign-in: `/system/version` needs it).
+    hub_version: Option<String>,
 }
 
 /// Where to go after this hub (`Space H`, Settings → Connection).
@@ -93,6 +97,50 @@ pub enum Next {
     Hub(String),
     /// The connect screen, to add a hub.
     Add,
+    /// Install this hubness version (the hub's) and open the TUI on this hub again.
+    Follow(String),
+}
+
+/// What to say when the hub runs another hubness version than this TUI: screens whose API
+/// changed between the two may fail, so the TUI follows the hub (never the other way round).
+#[derive(Debug, PartialEq, Eq)]
+enum VersionAdvice {
+    /// Same version, or one that isn't a release (a dev build): nothing.
+    None,
+    /// A remote hub and nothing here to break: offer to switch this binary to its version.
+    Follow,
+    /// This machine's own hub, older than this TUI: the service still runs the binary from
+    /// before the last update.
+    Restart,
+    /// This binary isn't switched from the TUI (it also runs this machine's hub, the hub is
+    /// this machine's, or it is a cargo build): only say how.
+    Manual,
+}
+
+fn version_advice(hub: &str, tui: &str, follow: bool, local: bool) -> VersionAdvice {
+    use hubness_core::version::{Version, compare};
+    use std::cmp::Ordering;
+    if Version::parse(hub).is_none() || Version::parse(tui).is_none() {
+        return VersionAdvice::None;
+    }
+    match compare(hub, tui) {
+        Ordering::Equal => VersionAdvice::None,
+        // a hub on this machine may run this very binary: never switched from under it
+        Ordering::Less if local => VersionAdvice::Restart,
+        _ if follow && !local => VersionAdvice::Follow,
+        _ => VersionAdvice::Manual,
+    }
+}
+
+/// A hub on this machine: `http://127.0.0.1:8787`, `http://localhost:9000`, `http://[::1]:8787`.
+fn is_local(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 const CACHE: usize = 12;
@@ -107,6 +155,7 @@ enum AppTask {
     Sessions(anyhow::Result<Vec<Value>>),
     Projects(anyhow::Result<Vec<Value>>),
     Groups(anyhow::Result<Vec<Value>>),
+    HubVersion(anyhow::Result<Value>),
 }
 
 impl App {
@@ -115,6 +164,7 @@ impl App {
         tx: mpsc::UnboundedSender<AppEvent>,
         login: Option<LoginForm>,
         user: Option<String>,
+        follow: bool,
     ) -> Self {
         let base_url = client.base().to_string();
         let ctx = Ctx {
@@ -146,6 +196,8 @@ impl App {
             user,
             quit: false,
             next: None,
+            follow,
+            hub_version: None,
         };
         if app.login.is_none() {
             app.start();
@@ -157,6 +209,10 @@ impl App {
     fn start(&mut self) {
         self.refresh_shared();
         self.ctx.screen = APP;
+        if self.hub_version.is_none() {
+            // read as plain JSON: its shape may differ between versions, `version` doesn't
+            self.ctx.fetch("/system/version", AppTask::HubVersion);
+        }
         self.ctx.stream("global", "/stream");
         if self.screens.contains_key(&self.route) {
             self.with_screen(|s, ctx| s.on_show(ctx));
@@ -281,11 +337,70 @@ impl App {
             AppTask::Sessions(Ok(v)) => shared.sessions = v,
             AppTask::Projects(Ok(v)) => shared.projects = v,
             AppTask::Groups(Ok(v)) => shared.groups = v,
+            AppTask::HubVersion(Ok(v)) => {
+                if let Some(version) = v["version"].as_str() {
+                    self.on_hub_version(version.to_string());
+                }
+            }
+            // an older hub without the endpoint: nothing to compare
+            AppTask::HubVersion(Err(_)) => {}
             AppTask::Agents(Err(_))
             | AppTask::Settings(Err(_))
             | AppTask::Sessions(Err(_))
             | AppTask::Projects(Err(_))
             | AppTask::Groups(Err(_)) => {}
+        }
+    }
+
+    /// The hub runs `version`: offer to match it once per hub version (see `VersionAdvice`).
+    fn on_hub_version(&mut self, version: String) {
+        let url = self.ctx.client.base().to_string();
+        let tui = env!("CARGO_PKG_VERSION");
+        self.hub_version = Some(version.clone());
+        let kept = crate::hubs::Store::load().get(&url).and_then(|h| h.keep_version.clone());
+        if kept.as_deref() == Some(version.as_str()) {
+            return;
+        }
+        let gap = format!("This hub runs hubness {version}, this TUI is {tui}: screens whose API changed between them may fail.");
+        let text = match version_advice(&version, tui, self.follow, is_local(&url)) {
+            VersionAdvice::None => return,
+            VersionAdvice::Follow => {
+                let message =
+                    format!("{gap}\n\nInstall hubness {version} here and reopen the TUI on this hub? (n: keep {tui} for this hub version)");
+                let modal = Modal::Confirm { title: "Match the hub's version".into(), message, key: Reply::from("follow"), danger: false };
+                self.open_modal(modal);
+                return;
+            }
+            VersionAdvice::Restart => {
+                format!("{gap}\n\nThe hub service still runs the binary from before the last update: hubness server restart")
+            }
+            VersionAdvice::Manual => format!(
+                "{gap}\n\nThis binary isn't switched from the TUI: it also runs this machine's hub, or it is a cargo build. To match the hub:\n  \
+                 hubness update --version {version}   (a hub service on this machine restarts on it too)"
+            ),
+        };
+        crate::hubs::keep_version(&url, &version);
+        self.open_modal(Modal::Message { title: "Another hub version".into(), text });
+    }
+
+    /// The app's own modal, after the one already open (if any).
+    fn open_modal(&mut self, modal: Modal) {
+        if self.modal.is_some() {
+            self.queued.push_back((APP, modal, TextInput::default()));
+        } else {
+            self.modal = Some((APP, modal, TextInput::default()));
+        }
+    }
+
+    /// The answer to "Match the hub's version".
+    fn on_follow(&mut self, yes: bool) {
+        let Some(version) = self.hub_version.clone() else { return };
+        if yes {
+            self.next = Some(Next::Follow(version));
+            self.quit = true;
+        } else {
+            crate::hubs::keep_version(self.ctx.client.base(), &version);
+            self.ctx.info(format!("Keeping this TUI's version on this hub (hubness {version})"));
         }
     }
 
@@ -1083,6 +1198,8 @@ impl App {
                 {
                     let url = id.strip_prefix("hub:").map(String::from);
                     self.switch_hub(url);
+                } else if key == "follow" {
+                    self.on_follow(value == Value::Bool(true));
                 }
             } else {
                 self.answer(owner, &key, value);
@@ -1174,6 +1291,60 @@ fn open_url(url: &str, ctx: &mut Ctx) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_tui_follows_the_hub_version() {
+        use VersionAdvice::*;
+        assert_eq!(version_advice("0.4.9", "0.4.9", true, false), None);
+        // a remote hub, no hub service here: follow it either way, also down
+        assert_eq!(version_advice("0.5.0", "0.4.9", true, false), Follow);
+        assert_eq!(version_advice("0.4.1", "0.4.9", true, false), Follow);
+        // this machine's hub is never switched from under it
+        assert_eq!(version_advice("0.4.1", "0.4.9", true, true), Restart);
+        assert_eq!(version_advice("0.4.1", "0.4.9", false, true), Restart);
+        assert_eq!(version_advice("0.5.0", "0.4.9", true, true), Manual);
+        // a hub service here (or a cargo build): only told how
+        assert_eq!(version_advice("0.5.0", "0.4.9", false, false), Manual);
+        assert_eq!(version_advice("0.4.1", "0.4.9", false, false), Manual);
+        assert_eq!(version_advice("dev", "0.4.9", true, false), None);
+    }
+
+    #[test]
+    fn local_hubs() {
+        for url in ["http://127.0.0.1:8787", "http://localhost:9000", "http://[::1]:8787", "http://localhost"] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in ["https://hub.example.com", "http://10.0.0.5:8787", "https://localhost.example.com"] {
+            assert!(!is_local(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn declining_keeps_the_version_for_this_hub_version_only() {
+        let dir = std::env::temp_dir().join(format!("hubness-tui-follow-{}", std::process::id()));
+        // SAFETY: the only test that reads the store from XDG_CONFIG_HOME
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // a remote hub (this machine's own is never switched from under it)
+        let mut app = {
+            let _guard = rt.enter();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            App::new(hubness_client::Client::new("http://hub.invalid:1", None).unwrap(), tx, None, None, true)
+        };
+        app.on_hub_version("0.0.1".into());
+        assert!(matches!(&app.modal, Some((APP, Modal::Confirm { .. }, _))), "a hub of another version asks");
+        app.modal = None;
+        app.on_follow(false);
+        assert!(!app.quit);
+        app.on_hub_version("0.0.1".into());
+        assert!(app.modal.is_none(), "not asked again for the same hub version");
+        app.on_hub_version("0.0.2".into());
+        assert!(app.modal.is_some(), "asked again when the hub changes");
+        app.modal = None;
+        app.on_follow(true);
+        assert!(app.quit && matches!(&app.next, Some(Next::Follow(v)) if v == "0.0.2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// An app on a hub that isn't there (requests fail in the background), with the runtime
     /// its screens start tasks on.
     fn app() -> (tokio::runtime::Runtime, App) {
@@ -1181,7 +1352,7 @@ mod tests {
         let app = {
             let _guard = rt.enter();
             let (tx, _rx) = mpsc::unbounded_channel();
-            App::new(hubness_client::Client::new("http://127.0.0.1:1", None).unwrap(), tx, None, None)
+            App::new(hubness_client::Client::new("http://127.0.0.1:1", None).unwrap(), tx, None, None, false)
         };
         (rt, app)
     }

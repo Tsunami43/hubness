@@ -36,8 +36,9 @@ curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh |
 ```
 
 One command, `hubness`, lands in `~/.local/bin`: the hub with the web app inside, the
-terminal UI and self-update (`hubness update`). Linux x86_64 and Apple silicon have ready
-builds; elsewhere add `--from-source`.
+terminal UI and self-update (`hubness update`). The same install serves a machine that only
+uses hubs elsewhere: answer "n" to starting the hub. Linux x86_64 and Apple silicon have
+ready builds; elsewhere add `--from-source`.
 
 ## Usage
 

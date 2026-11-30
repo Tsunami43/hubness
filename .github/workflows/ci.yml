@@ -36,7 +36,7 @@ jobs:
       - run: pnpm audit --audit-level high
 
   rust:
-    name: Rust (fmt, clippy, test, contract, client build)
+    name: Rust (fmt, clippy, test, contract)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -52,20 +52,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo clippy -p hubness --no-default-features --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked
       - name: Contract tests against the Rust server
         run: node --disable-warning=ExperimentalWarning --test apps/server/test/contract.test.ts
         env:
           HUBNESS_CONTRACT_SERVER: rust
-      - name: Client build has no server code
-        run: |
-          cargo build --locked -p hubness --no-default-features
-          if cargo tree --locked -p hubness --no-default-features | grep -E 'rusqlite|axum|hubness-server'; then
-            echo "the client build pulls in server crates" >&2
-            exit 1
-          fi
 
   macos:
     name: macOS (build and test)
@@ -75,7 +67,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p hubness-server -p hubness
-      - run: cargo build --locked -p hubness --no-default-features
+      - run: cargo build --locked -p hubness
 
   audit:
     name: Rust dependency audit

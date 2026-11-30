@@ -3,8 +3,9 @@
 Releases are built by `.github/workflows/release.yml` from a `vX.Y.Z` tag. Each one
 publishes, for Linux x86_64 and Apple silicon Macs:
 
-- `hubness-X.Y.Z-<target>-full.tar.gz` — the hub with the web app inside;
-- `hubness-X.Y.Z-<target>-client.tar.gz` — the client build (`tui`, `webapp`, `update`);
+- `hubness-X.Y.Z-<target>-full.tar.gz` — hubness with the web app inside;
+- `hubness-X.Y.Z-<target>-client.tar.gz` — the same binary under the name of the former
+  client build (up to 0.4.9), so its `hubness update` moves it onto the one build;
 - a `.sha256` next to each archive, `SHA256SUMS`, its signature `SHA256SUMS.minisig` and
   `VERSION`.
 
@@ -63,7 +64,7 @@ The workflow fails early when the tag doesn't match the version in `Cargo.toml`.
 ## How installs pick it up
 
 - `install.sh` and `hubness update` read `releases/latest/download/VERSION` (a plain file,
-  no API rate limits) and download the archive of their own target and flavor, checking it
+  no API rate limits) and download the `-full` archive of their own target, checking it
   against the signed `SHA256SUMS` (`hubness update` refuses a release without a valid
   signature, so it can't go back to a release made before signing; `install.sh --version`
   can).

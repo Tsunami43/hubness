@@ -1,10 +1,7 @@
 //! The service settings file `$XDG_CONFIG_HOME/hubness/hub.env` and where things live.
 //!
-//! Both builds read it: the full one manages the service with it (`hubness server ...`), and
-//! `hubness webapp` takes the hub's URL from it.
-
-// the client build only reads the file
-#![cfg_attr(not(feature = "server"), allow(dead_code))]
+//! `hubness server ...` manages the service with it, and `hubness webapp` takes the hub's URL
+//! from it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

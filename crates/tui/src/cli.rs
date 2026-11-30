@@ -1,5 +1,4 @@
-//! Command-line arguments of `hubness tui`, shared by the full and the client build so both
-//! take the same flags and only this file changes when they do.
+//! Command-line arguments of `hubness tui`.
 
 /// Connection settings of the terminal UI.
 #[derive(Debug, Clone, clap::Args)]
@@ -14,8 +13,13 @@ pub struct Args {
 }
 
 impl Args {
-    /// Start a runtime and run the TUI until the user quits.
-    pub fn run(self) -> anyhow::Result<()> {
-        tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::run(self.url.as_deref(), self.user.as_deref()))
+    /// Start a runtime and run the TUI until the user quits (or it quits to match the hub's
+    /// version: `follow` — the binary may be switched to it, see `crate::Outcome`).
+    pub fn run(self, follow: bool) -> anyhow::Result<crate::Outcome> {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::run(
+            self.url.as_deref(),
+            self.user.as_deref(),
+            follow,
+        ))
     }
 }

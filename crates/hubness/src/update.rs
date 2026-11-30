@@ -1,8 +1,10 @@
-//! `hubness update`: replace this binary with a GitHub release of the same target and flavor.
+//! `hubness update`: replace this binary with a GitHub release of the same target.
 //!
 //! Releases live at `$HUBNESS_RELEASE_URL` (default `https://github.com/Tsunami43/hubness/releases`):
 //! - `latest/download/VERSION` — the latest version (a plain file: no API, no rate limit);
-//! - `download/v<version>/hubness-<version>-<target>-<flavor>.tar.gz`;
+//! - `download/v<version>/hubness-<version>-<target>-full.tar.gz` (`-full`: the name from when
+//!   there was also a client build; its `-client` name holds the same binary, so a client
+//!   build's `hubness update` moves to it);
 //! - `download/v<version>/SHA256SUMS` and `SHA256SUMS.minisig`, its minisign signature.
 //!
 //! The release workflow signs `SHA256SUMS` with the hubness release key (RELEASING.md); an
@@ -11,7 +13,7 @@
 //! proves nothing: whoever could replace the archive could replace it too.
 //!
 //! The base may be a `file://` folder with the same layout (tests). The archive holds a
-//! `hubness-<version>-<target>-<flavor>/` folder with the `hubness` binary.
+//! `hubness-<version>-<target>-full/` folder with the `hubness` binary.
 //!
 //! The last known latest version is cached in `$XDG_CACHE_HOME/hubness/update-check`, so
 //! `hubness --version` and `hubness server status` can mention an update without a network
@@ -32,10 +34,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The release signing key(s): `minisign.pub` at the repository root (RELEASING.md), built in.
 /// Every line but comments is a key, so a new key can be added before the old one is retired.
 const RELEASE_KEYS: &str = include_str!("../../../minisign.pub");
-pub const FLAVOR: &str = env!("HUBNESS_FLAVOR");
 pub const TARGET: &str = env!("HUBNESS_TARGET");
 const RELEASES: &str = "https://github.com/Tsunami43/hubness/releases";
-pub const INSTALL_FULL: &str = "curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh";
+pub const INSTALL: &str = "curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh";
 /// Exit code of `hubness update --check` when a newer release exists.
 const EXIT_UPDATE_AVAILABLE: i32 = 10;
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -56,9 +57,9 @@ pub struct Args {
     yes: bool,
 }
 
-/// `hubness 0.2.0 (full) x86_64-unknown-linux-gnu`
+/// `hubness 0.2.0 x86_64-unknown-linux-gnu`
 pub fn long_version() -> String {
-    format!("hubness {VERSION} ({FLAVOR}) {TARGET}")
+    format!("hubness {VERSION} {TARGET}")
 }
 
 pub fn run(args: Args) -> anyhow::Result<()> {
@@ -114,19 +115,54 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    let name = archive_name(&wanted, TARGET, FLAVOR);
-    let url = format!("{base}/download/v{wanted}/{name}");
-    println!("downloading {name}");
-    let sums = signed_sums(&format!("{base}/download/v{wanted}"), &wanted, &release_keys())?;
-    let archive = fetch(&url, None).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
-    verify(&archive, &sums, &name)?;
-    let binary = extract(&archive)?;
-    install(&exe, &binary, &wanted)?;
+    install_release(&base, &wanted, &exe)?;
     save_cache(&wanted);
-    println!("updated hubness {VERSION} → {wanted} ({FLAVOR}): {}", exe.display());
+    println!("updated hubness {VERSION} → {wanted}: {}", exe.display());
     println!("  changes: {link}");
     restart_service(&exe);
     Ok(())
+}
+
+/// Download the signed release `wanted` of this target and put it in place of `exe`.
+fn install_release(base: &str, wanted: &str, exe: &Path) -> anyhow::Result<()> {
+    let name = archive_name(wanted, TARGET);
+    let url = format!("{base}/download/v{wanted}/{name}");
+    println!("downloading {name}");
+    let sums = signed_sums(&format!("{base}/download/v{wanted}"), wanted, &release_keys())?;
+    let archive = fetch(&url, None).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
+    verify(&archive, &sums, &name)?;
+    let binary = extract(&archive)?;
+    install(exe, &binary, wanted)
+}
+
+/// Whether the TUI may switch this binary to a remote hub's version: not when this machine
+/// runs its own hub as a service (it would change that hub along with it), and not a cargo
+/// build (a checkout's `target/…` or `cargo install`).
+pub fn can_follow_hub() -> bool {
+    !crate::service::is_installed()
+        && std::env::current_exe()
+            .ok()
+            .map(|e| e.canonicalize().unwrap_or(e))
+            .is_some_and(|e| !is_cargo_build(&e) && cargo_bin(&e).is_none())
+}
+
+/// The TUI asked (and the user agreed) to match the hub it is connected to: install the
+/// hub's version, newer or older than this one. Returns the binary to start again.
+pub fn follow_hub(version: &str) -> anyhow::Result<PathBuf> {
+    let wanted = version.trim().trim_start_matches('v');
+    Version::parse(wanted).with_context(|| format!("the hub reports no release version: {wanted}"))?;
+    let exe = std::env::current_exe().context("can't find the running hubness binary")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if compare(wanted, VERSION) != Ordering::Equal {
+        install_release(&releases_url(), wanted, &exe)?;
+        println!("switched hubness {VERSION} → {wanted} to match the hub: {}", exe.display());
+    }
+    Ok(exe)
+}
+
+/// `…/target/debug/hubness`, `…/target/release/hubness`, `…/target/<triple>/release/hubness`.
+pub fn is_cargo_build(exe: &Path) -> bool {
+    exe.ancestors().skip(1).take(3).any(|d| d.file_name().is_some_and(|n| n == "target"))
 }
 
 fn releases_url() -> String {
@@ -134,8 +170,8 @@ fn releases_url() -> String {
 }
 
 /// `hubness-0.2.0-x86_64-unknown-linux-gnu-full.tar.gz`
-pub fn archive_name(version: &str, target: &str, flavor: &str) -> String {
-    format!("hubness-{version}-{target}-{flavor}.tar.gz")
+pub fn archive_name(version: &str, target: &str) -> String {
+    format!("hubness-{version}-{target}-full.tar.gz")
 }
 
 fn latest_version(base: &str, timeout: Duration) -> anyhow::Result<String> {
@@ -280,8 +316,7 @@ fn replace_error(exe: &Path, e: std::io::Error) -> anyhow::Error {
         std::io::ErrorKind::CrossesDevices => "the binary is on another file system; re-install it:",
         _ => "re-install it:",
     };
-    let install = if FLAVOR == "client" { format!("{INSTALL_FULL} -s -- --tui-only") } else { INSTALL_FULL.to_string() };
-    anyhow::anyhow!("can't replace {}: {e}\n{hint}\n  {install}", exe.display())
+    anyhow::anyhow!("can't replace {}: {e}\n{hint}\n  {INSTALL}", exe.display())
 }
 
 /// `~/.cargo/bin` (or `$CARGO_HOME/bin`) when the binary lives there.
@@ -311,7 +346,6 @@ fn confirm(yes: bool, question: &str) -> anyhow::Result<bool> {
 
 /// The service runs the replaced binary: restart it with the new one (which also rewrites
 /// the unit if it changed).
-#[cfg(feature = "server")]
 fn restart_service(exe: &Path) {
     if !crate::service::is_active() {
         return;
@@ -322,9 +356,6 @@ fn restart_service(exe: &Path) {
         _ => eprintln!("the service didn't restart: run `hubness server restart`"),
     }
 }
-
-#[cfg(not(feature = "server"))]
-fn restart_service(_exe: &Path) {}
 
 // ---------- cached check ----------
 
@@ -387,7 +418,7 @@ mod tests {
 
     #[test]
     fn archive_names() {
-        assert_eq!(archive_name("0.2.0", "aarch64-apple-darwin", "client"), "hubness-0.2.0-aarch64-apple-darwin-client.tar.gz");
+        assert_eq!(archive_name("0.2.0", "aarch64-apple-darwin"), "hubness-0.2.0-aarch64-apple-darwin-full.tar.gz");
     }
 
     fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {

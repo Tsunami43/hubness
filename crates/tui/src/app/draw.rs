@@ -334,7 +334,9 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
         }
         Modal::Message { title, text } => {
-            let r = centered(area, 80, (text.lines().count() as u16 + 3).min(area.height));
+            // wrapped lines count too (78 columns inside, with slack for word wrapping)
+            let lines = text.lines().map(|l| l.chars().count().div_ceil(72).max(1)).sum::<usize>() as u16;
+            let r = centered(area, 80, (lines + 3).min(area.height));
             f.render_widget(Clear, r);
             f.render_widget(Paragraph::new(text.clone()).wrap(Wrap { trim: false }).block(block(title.clone(), true)), r);
         }
