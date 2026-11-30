@@ -451,6 +451,7 @@ impl Agent for ClaudeCode {
     fn extensions(&self, project: Option<&Path>) -> Layout {
         let base = config_dir();
         let mut l = Layout::standard(&base, ".claude", project, ["skills", "agents", "commands"]);
+        l.plugins_how_to = Some("claude plugin marketplace add <owner/repo>\nclaude plugin install <plugin>@<marketplace>");
         l.rules.push(Rules::new("CLAUDE.md", base.join("CLAUDE.md"), ExtensionScope::User));
         if let Some(pr) = project {
             l.rules.push(Rules::new("CLAUDE.md", pr.join("CLAUDE.md"), ExtensionScope::Project));

@@ -69,6 +69,8 @@ export function opencodeExtensions(project: string | null): ExtensionLayout {
     ],
     agents: both('agent'),
     commands: both('command'),
+    subagentMode: 'subagent',
+    pluginsHowTo: '// opencode.json\n{ "plugin": ["<npm-package>"] }',
     more: fromConfig,
   };
 }

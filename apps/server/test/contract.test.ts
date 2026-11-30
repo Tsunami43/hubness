@@ -3071,6 +3071,79 @@ test('harness extensions: skills, rules, subagents, commands, plugins; rules rea
   assert.equal((await call('GET', '/harness/extensions?project=missing')).status, 404);
 });
 
+test('harness extensions: subagents and commands created, edited and moved into the trash', async () => {
+  const proj = await mcpProject('items-project');
+  const cl = join(agentHome, '.claude');
+  const cx = join(tmp, 'codex-home');
+  const ocDir = join(tmp, 'xdg', 'opencode');
+  const gk = join(agentHome, '.grok');
+  const ext = (kind: string, all: any) => all.agents.find((a: any) => a.kind === kind);
+  mkdirSync(join(ocDir, 'commands'), { recursive: true });
+
+  // where new files go, per agent and scope
+  const listed = (await call('GET', `/harness/extensions?project=${proj.id}`)).json;
+  assert.deepEqual(ext('claude-code', listed).targets, {
+    agents: { user: join(cl, 'agents'), project: join(proj.path, '.claude', 'agents') },
+    commands: { user: join(cl, 'commands'), project: join(proj.path, '.claude', 'commands') },
+  });
+  assert.deepEqual(ext('codex', listed).targets, { agents: { user: null, project: null }, commands: { user: join(cx, 'prompts'), project: null } });
+  assert.equal(ext('opencode', listed).targets.agents.user, join(ocDir, 'agent'), 'the folder that exists');
+  assert.equal(ext('opencode', listed).targets.commands.user, join(ocDir, 'commands'));
+  assert.deepEqual((await call('GET', '/harness/extensions')).json.agents[1].targets.agents, { user: join(cl, 'agents'), project: null });
+  // how plugins are installed: said by the agents that have them
+  assert.match(ext('claude-code', listed).pluginsHowTo, /^claude plugin marketplace add /);
+  assert.match(ext('opencode', listed).pluginsHowTo, /"plugin"/);
+  assert.deepEqual([ext('codex', listed).pluginsHowTo, ext('grok', listed).pluginsHowTo], [null, null]);
+
+  // a subagent: each agent's own frontmatter
+  const sub = { name: 'tester', description: 'Writes tests: unit first', body: 'You write tests.\n\n', scope: 'user', agents: ['claude-code', 'opencode', 'grok'] };
+  const made = await call('POST', '/harness/subagents', sub);
+  assert.equal(made.status, 200);
+  assert.ok(ext('claude-code', made.json).agents.some((a: any) => a.name === 'tester' && a.description === 'Writes tests: unit first'));
+  assert.equal(readFileSync(join(cl, 'agents', 'tester.md'), 'utf8'), '---\nname: tester\ndescription: "Writes tests: unit first"\n---\n\nYou write tests.\n');
+  assert.equal(readFileSync(join(ocDir, 'agent', 'tester.md'), 'utf8'), '---\ndescription: "Writes tests: unit first"\nmode: subagent\n---\n\nYou write tests.\n');
+  assert.ok(existsSync(join(gk, 'agents', 'tester.md')));
+  assert.equal((await call('POST', '/harness/subagents', sub)).status, 409, 'an existing file');
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, body: 'New.', agents: ['claude-code'], replace: true })).status, 200);
+  assert.match(readFileSync(join(cl, 'agents', 'tester.md'), 'utf8'), /\nNew\.\n$/);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, agents: ['codex'] })).status, 400, 'Codex has no subagents');
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'bad name' })).status, 400);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', description: ' ' })).status, 400);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', agents: [] })).status, 400);
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', scope: 'project' })).status, 400, 'a project scope needs a project');
+  assert.equal((await call('POST', '/harness/subagents', { ...sub, name: 'x', agents: ['nope'] })).status, 404);
+  assert.ok(!existsSync(join(cl, 'agents', 'x.md')));
+
+  // a command, in a project; without a description it has no frontmatter
+  const cmd = { name: 'release', description: '', body: 'Cut a release.', scope: 'project', agents: ['claude-code'] };
+  const c1 = await call('POST', `/harness/commands?project=${proj.id}`, cmd);
+  assert.equal(c1.status, 200);
+  const cmdFile = join(proj.path, '.claude', 'commands', 'release.md');
+  assert.equal(readFileSync(cmdFile, 'utf8'), 'Cut a release.\n');
+  assert.deepEqual(ext('claude-code', c1.json).commands.find((c: any) => c.name === 'release'), { name: 'release', description: 'Cut a release.', path: cmdFile, scope: 'project' });
+  assert.equal((await call('POST', `/harness/commands?project=${proj.id}`, { ...cmd, agents: ['codex'] })).status, 400, 'Codex reads prompts only from its user folder');
+  assert.equal((await call('POST', '/harness/commands', { ...cmd, scope: 'user', description: 'Ship it', agents: ['codex'] })).status, 200);
+  assert.equal(readFileSync(join(cx, 'prompts', 'release.md'), 'utf8'), '---\ndescription: Ship it\n---\n\nCut a release.\n');
+
+  // edit and delete: only listed subagent / command markdown files
+  const file = (kind: string, p: string, extra = '') => `/harness/${kind}/file?path=${encodeURIComponent(p)}${extra}`;
+  assert.equal((await call('PUT', file('claude-code', cmdFile, `&project=${proj.id}`), { content: 'Cut it.\n' })).status, 200);
+  assert.equal(readFileSync(cmdFile, 'utf8'), 'Cut it.\n');
+  assert.equal((await call('PUT', file('claude-code', cmdFile), { content: 'x' })).status, 403, 'a project file needs its project');
+  assert.equal((await call('PUT', file('claude-code', join(cl, 'CLAUDE.md')), { content: 'x' })).status, 403);
+  assert.equal((await call('PUT', file('claude-code', join(cl, 'skills', 'pdf', 'SKILL.md')), { content: 'x' })).status, 403, 'skills have their own page');
+  assert.equal((await call('PUT', file('opencode', join(ocDir, 'opencode.json')), { content: '{}' })).status, 403);
+  assert.equal((await call('PUT', file('claude-code', '/etc/passwd'), { content: 'x' })).status, 403);
+  assert.equal((await call('PUT', '/harness/claude-code/file', { content: 'x' })).status, 400);
+  const gone = await call('DELETE', file('claude-code', cmdFile, `&project=${proj.id}`));
+  assert.equal(gone.status, 200);
+  assert.ok(!existsSync(cmdFile));
+  assert.ok(!ext('claude-code', gone.json).commands.some((c: any) => c.name === 'release'));
+  assert.equal((await call('DELETE', file('claude-code', join(cl, 'agents', 'tester.md')))).status, 200);
+  assert.ok(!existsSync(join(cl, 'agents', 'tester.md')));
+  assert.equal((await call('DELETE', file('claude-code', join(cl, 'agents', 'tester.md')))).status, 403, 'no longer listed');
+});
+
 test('harness MCP catalog: popular list, registry search through the hub, errors', async () => {
   const popular = await call('GET', '/harness/mcp/catalog');
   assert.equal(popular.status, 200);

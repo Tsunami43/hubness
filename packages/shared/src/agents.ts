@@ -286,6 +286,30 @@ export interface HarnessExtensions {
   agents: SubagentInfo[];
   commands: CommandInfo[];
   plugins: PluginInfo[];
+  /** How plugins of this agent are installed (commands or a config snippet); null — the hub reads none. */
+  pluginsHowTo: string | null;
+  /** The folders a new subagent / command of this agent is written to. */
+  targets: { agents: ExtensionTargets; commands: ExtensionTargets };
+}
+
+/** Where a new file goes per scope; null — the agent reads none there (Codex has no subagents). */
+export interface ExtensionTargets {
+  user: string | null;
+  /** Null also without a project picked. */
+  project: string | null;
+}
+
+/** POST /api/harness/subagents or /api/harness/commands: a markdown file in each picked agent's folder. */
+export interface ExtensionCreateInput {
+  name: string;
+  description: string;
+  /** The subagent's instructions, or the command's prompt. */
+  body: string;
+  /** `project` needs `?project=`. */
+  scope: 'user' | 'project';
+  agents: AgentKind[];
+  /** Replace an existing file of that name (the old one goes to the hub trash). */
+  replace?: boolean;
 }
 
 export interface RulesFileContent {
