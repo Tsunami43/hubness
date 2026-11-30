@@ -6,7 +6,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { GitFile, GitStatus } from '@hubness/shared';
+import type { GitCommit, GitFile, GitStatus } from '@hubness/shared';
+import { layoutGraph } from '../../web/src/lib/gitGraph.ts';
 import type { Group, Layout, Tab, TabRef } from '../../web/src/lib/layout.ts';
 import { tabKey } from '../../web/src/lib/layout.ts';
 import {
@@ -247,4 +248,30 @@ test('git logins: labels, a clone’s own pick, per-host bindings', async () => 
   assert.equal(authorLine({ authorName: 'Me', authorEmail: 'me@x.io' }), 'Me <me@x.io>');
   assert.equal(authorLine({ authorName: 'Me', authorEmail: '' }), 'Me');
   assert.equal(authorLine({ authorName: '', authorEmail: '' }), '');
+});
+
+// ---------- History commit graph (lib/gitGraph) ----------
+
+test('layoutGraph: a feature branch merged with --no-ff gets its own lane between the merge and the fork', () => {
+  const c = (hash: string, ...parents: string[]): GitCommit => ({ hash, short: hash, parents, subject: hash, author: 'a', date: '', refs: [] });
+  // M merges F into D; F forks from B; D is on the main line after B
+  const { rows, width } = layoutGraph([c('M', 'D', 'F'), c('F', 'B'), c('D', 'B'), c('B', 'A'), c('A')]);
+  assert.equal(width, 2);
+  const [m, f, d, b, a] = rows;
+  assert.deepEqual([m!.col, m!.merge, m!.tip, m!.parentCols], [0, true, true, [0, 1]]);
+  assert.deepEqual([f!.col, f!.tip, f!.childCols], [1, false, [1]]);
+  assert.deepEqual([d!.col, d!.below], [0, ['B', 'B']]);
+  // both lanes end in the fork point, which goes on alone
+  assert.deepEqual([b!.col, b!.childCols, b!.below], [0, [0, 1], ['A']]);
+  assert.deepEqual([a!.parentCols, a!.below], [[], []]);
+});
+
+test('layoutGraph: a linear history stays in one lane', () => {
+  const c = (hash: string, ...parents: string[]): GitCommit => ({ hash, short: hash, parents, subject: hash, author: 'a', date: '', refs: [] });
+  const { rows, width } = layoutGraph([c('C', 'B'), c('B', 'A'), c('A')]);
+  assert.equal(width, 1);
+  assert.deepEqual(
+    rows.map((r) => r.col),
+    [0, 0, 0],
+  );
 });
