@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use edtui::clipboard::InternalClipboard;
-use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Index2, LineNumbers, Lines, SyntaxHighlighter};
+use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Index2, LineNumbers, Lines};
 use hubness_client::Method;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{Opener, enc};
 use crate::core::{Action, Ctx, Handled, Hit, Msg, Reply, Screen};
 use crate::screens::kit::{click_list, clicked_row};
+use crate::ui::icons::file_icon_span;
 use crate::ui::{Theme, block, code};
 
 /// One entry of `GET /projects/:id/tree`.
@@ -93,7 +94,7 @@ struct Editor {
     state: EditorState,
     handler: EditorEventHandler,
     original: String,
-    ext: String,
+    path: String,
 }
 
 impl Editor {
@@ -102,8 +103,7 @@ impl Editor {
         state.set_clipboard(InternalClipboard::default());
         // like Vim: open in NORMAL (i / a / o to insert, Esc back, :w :q :wq :q!)
         state.mode = EditorMode::Normal;
-        let ext = path.rsplit('.').next().unwrap_or_default().to_string();
-        Self { state, handler: EditorEventHandler::vim_mode(), original: content.to_string(), ext }
+        Self { state, handler: EditorEventHandler::vim_mode(), original: content.to_string(), path: path.to_string() }
     }
 
     fn text(&self) -> String {
@@ -678,7 +678,12 @@ impl FilesTab {
                 } else {
                     Span::styled(r.entry.name.clone(), style)
                 };
-                ListItem::new(Line::from(vec![Span::raw("  ".repeat(r.depth)), Span::styled(icon, t.muted_style()), name]))
+                ListItem::new(Line::from(vec![
+                    Span::raw("  ".repeat(r.depth)),
+                    Span::styled(icon, t.muted_style()),
+                    file_icon_span(&r.entry.name, r.entry.dir, r.open),
+                    name,
+                ]))
             })
             .collect();
         let focused = self.focus == Focus::Tree;
@@ -736,7 +741,7 @@ impl FilesTab {
                 .theme(theme)
                 .line_numbers(LineNumbers::Absolute)
                 .wrap(false)
-                .syntax_highlighter(SyntaxHighlighter::new("base16-ocean.dark", &ed.ext).ok());
+                .syntax_highlighter(code::editor_highlighter(&ed.path));
             f.render_widget(view, body);
             return;
         }

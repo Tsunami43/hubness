@@ -5,7 +5,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::clipboard::InternalClipboard;
-use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, LineNumbers, Lines, SyntaxHighlighter};
+use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, LineNumbers, Lines};
 use hubness_core::{ExtensionScope, HarnessExtensions, RulesFileContent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -362,7 +362,7 @@ impl ExtView {
                 .theme(theme)
                 .line_numbers(LineNumbers::Absolute)
                 .wrap(true)
-                .syntax_highlighter(SyntaxHighlighter::new("base16-ocean.dark", "md").ok());
+                .syntax_highlighter(crate::ui::code::editor_highlighter("md"));
             f.render_widget(view, area);
             return;
         }

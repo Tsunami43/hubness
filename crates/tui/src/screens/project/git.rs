@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::{Opener, enc};
 use crate::core::{Action, Ctx, Handled, Screen};
+use crate::ui::icons::file_icon_span;
 use crate::ui::{Theme, block, code};
 
 /// Changed files split like the web app: rows to stage (worktree changes, untracked,
@@ -410,6 +411,7 @@ impl GitTab {
                         Span::styled(x, Style::default().fg(if f["conflicted"] == true { t.danger } else { t.ok })),
                         Span::styled(y, Style::default().fg(t.danger)),
                         Span::raw(" "),
+                        file_icon_span(&name, false, false),
                         Span::styled(dir, t.muted_style()),
                         Span::styled(name, if staged { Style::default().fg(t.ok) } else { Style::default() }),
                     ]))
