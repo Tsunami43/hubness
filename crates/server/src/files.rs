@@ -67,6 +67,8 @@ fn git_ignored(cwd: &Path, names: &[String]) -> Option<HashSet<String>> {
         .arg("-C")
         .arg(cwd)
         .args(["check-ignore", "--stdin"])
+        .env_clear()
+        .envs(crate::config::child_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -311,6 +313,8 @@ pub fn list_files(root: &Path, limit: usize) -> ApiResult<Vec<String>> {
         .arg("-C")
         .arg(&root_real)
         .args(["ls-files", "-co", "--exclude-standard"])
+        .env_clear()
+        .envs(crate::config::child_env())
         .stderr(Stdio::null())
         .output();
     if let Ok(o) = out
