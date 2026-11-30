@@ -5,8 +5,9 @@ name: Release
 # `hubness update` download:
 #   hubness-<version>-<target>-full.tar.gz    the hub with the web app inside (+ .sha256)
 #   hubness-<version>-<target>-client.tar.gz  the client build: tui, webapp, update (+ .sha256)
-#   SHA256SUMS, VERSION
-# See RELEASING.md.
+#   SHA256SUMS, SHA256SUMS.minisig (signed with the MINISIGN_SECRET_KEY secret), VERSION
+# `hubness update` installs an archive only when SHA256SUMS carries a valid signature by the
+# key in minisign.pub (built into update.rs and install.sh). See RELEASING.md.
 on:
   push:
     tags: ["v*.*.*"]
@@ -118,6 +119,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # minisign.pub: the signature is checked against the key the binaries are built with
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: minisign.pub
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v5
         with:
           pattern: dist-*
@@ -128,7 +134,23 @@ jobs:
           cd dist
           cat ./*.sha256 > SHA256SUMS
           echo "${{ needs.version.outputs.version }}" > VERSION
-          ls -l
+      - name: Sign the checksums
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "the MINISIGN_SECRET_KEY secret is not set: releases must be signed (RELEASING.md)" >&2
+            exit 1
+          fi
+          sudo apt-get install -y -qq minisign >/dev/null
+          key="$RUNNER_TEMP/minisign.key"
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          minisign -S -s "$key" -m dist/SHA256SUMS -t "hubness $VERSION" </dev/null
+          rm -f "$key"
+          # a key that doesn't match minisign.pub would leave this release uninstallable by `hubness update`
+          minisign -V -p minisign.pub -m dist/SHA256SUMS
+          ls -l dist
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}

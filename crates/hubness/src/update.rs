@@ -2,7 +2,13 @@
 //!
 //! Releases live at `$HUBNESS_RELEASE_URL` (default `https://github.com/Tsunami43/hubness/releases`):
 //! - `latest/download/VERSION` — the latest version (a plain file: no API, no rate limit);
-//! - `download/v<version>/hubness-<version>-<target>-<flavor>.tar.gz` and its `.sha256`.
+//! - `download/v<version>/hubness-<version>-<target>-<flavor>.tar.gz`;
+//! - `download/v<version>/SHA256SUMS` and `SHA256SUMS.minisig`, its minisign signature.
+//!
+//! The release workflow signs `SHA256SUMS` with the hubness release key (RELEASING.md); an
+//! archive is installed only when that signature checks out with a key built in here
+//! (`RELEASE_KEYS`) and the archive matches its line. A checksum next to the archive alone
+//! proves nothing: whoever could replace the archive could replace it too.
 //!
 //! The base may be a `file://` folder with the same layout (tests). The archive holds a
 //! `hubness-<version>-<target>-<flavor>/` folder with the `hubness` binary.
@@ -17,11 +23,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use hubness_core::version::{Version, compare};
 use sha2::{Digest, Sha256};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The release signing key(s): `minisign.pub` at the repository root (RELEASING.md), built in.
+/// Every line but comments is a key, so a new key can be added before the old one is retired.
+const RELEASE_KEYS: &str = include_str!("../../../minisign.pub");
 pub const FLAVOR: &str = env!("HUBNESS_FLAVOR");
 pub const TARGET: &str = env!("HUBNESS_TARGET");
 const RELEASES: &str = "https://github.com/Tsunami43/hubness/releases";
@@ -107,9 +117,9 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let name = archive_name(&wanted, TARGET, FLAVOR);
     let url = format!("{base}/download/v{wanted}/{name}");
     println!("downloading {name}");
+    let sums = signed_sums(&format!("{base}/download/v{wanted}"), &wanted, &release_keys())?;
     let archive = fetch(&url, None).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
-    let sums = fetch(&format!("{url}.sha256"), Some(Duration::from_secs(30))).context("can't download the checksum")?;
-    verify(&archive, &String::from_utf8_lossy(&sums))?;
+    verify(&archive, &sums, &name)?;
     let binary = extract(&archive)?;
     install(&exe, &binary, &wanted)?;
     save_cache(&wanted);
@@ -163,9 +173,48 @@ fn fetch(url: &str, timeout: Option<Duration>) -> anyhow::Result<Vec<u8>> {
     })
 }
 
-/// The archive matches the first hash of its `.sha256` file (`<hex>  <name>`).
-fn verify(archive: &[u8], sums: &str) -> anyhow::Result<()> {
-    let want = sums.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+fn built_in_keys() -> Vec<String> {
+    RELEASE_KEYS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("comment:")).map(String::from).collect()
+}
+
+/// The built-in keys, or `HUBNESS_RELEASE_PUBKEY` instead (tests, a mirror signed with its own key).
+fn release_keys() -> Vec<String> {
+    match std::env::var("HUBNESS_RELEASE_PUBKEY") {
+        Ok(k) if !k.trim().is_empty() => vec![k.trim().to_string()],
+        _ => built_in_keys(),
+    }
+}
+
+/// The `SHA256SUMS` of the release folder `dir`, once its signature checks out.
+fn signed_sums(dir: &str, version: &str, keys: &[String]) -> anyhow::Result<String> {
+    let timeout = Some(Duration::from_secs(30));
+    let sums = fetch(&format!("{dir}/SHA256SUMS"), timeout).context("can't download SHA256SUMS")?;
+    let sig = fetch(&format!("{dir}/SHA256SUMS.minisig"), timeout).with_context(|| {
+        format!("hubness {version} has no signature (SHA256SUMS.minisig): releases made before signing can't be installed by `hubness update` (use install.sh --version)")
+    })?;
+    check_signature(&sums, &String::from_utf8_lossy(&sig), keys)?;
+    String::from_utf8(sums).context("SHA256SUMS is not text")
+}
+
+/// `data` is signed (minisign, prehashed) with one of `keys`.
+fn check_signature(data: &[u8], signature: &str, keys: &[String]) -> anyhow::Result<()> {
+    let signature =
+        minisign_verify::Signature::decode(signature).map_err(|e| anyhow!("broken signature file: {e}; nothing was changed"))?;
+    let ok = keys.iter().filter_map(|k| minisign_verify::PublicKey::from_base64(k).ok()).any(|k| k.verify(data, &signature, false).is_ok());
+    if !ok {
+        bail!("the signature of SHA256SUMS doesn't match the hubness release key; nothing was changed");
+    }
+    Ok(())
+}
+
+/// The archive matches its line of `SHA256SUMS` (`<hex>  <name>`).
+fn verify(archive: &[u8], sums: &str, name: &str) -> anyhow::Result<()> {
+    let want = sums
+        .lines()
+        .filter_map(|l| l.split_once(char::is_whitespace))
+        .find(|(_, file)| file.trim_start().trim_start_matches('*') == name)
+        .map(|(hex, _)| hex.to_ascii_lowercase())
+        .with_context(|| format!("{name} is not listed in SHA256SUMS; nothing was changed"))?;
     let got: String = Sha256::digest(archive).iter().map(|b| format!("{b:02x}")).collect();
     if want != got {
         bail!("checksum mismatch: expected {want}, got {got}; nothing was changed");
@@ -360,8 +409,54 @@ mod tests {
         assert_eq!(extract(&archive).unwrap(), b"#!/bin/sh\n");
         assert!(extract(&tar_gz(&[("x/README.md", b"r")])).is_err());
         let sum: String = Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
-        assert!(verify(&archive, &format!("{sum}  hubness.tar.gz\n")).is_ok());
-        assert!(verify(&archive, &format!("{}  hubness.tar.gz\n", "0".repeat(64))).is_err());
+        let sums = format!("{}  other.tar.gz\n{sum}  hubness.tar.gz\n", "1".repeat(64));
+        assert!(verify(&archive, &sums, "hubness.tar.gz").is_ok());
+        assert!(verify(&archive, &sums, "other.tar.gz").is_err(), "another file's line");
+        assert!(verify(&archive, &sums, "missing.tar.gz").is_err());
+        assert!(verify(&archive, &format!("{}  hubness.tar.gz\n", "0".repeat(64)), "hubness.tar.gz").is_err());
+    }
+
+    // made by test/fixtures/minisign.ts (a throwaway key, signed like `minisign -S`)
+    const TEST_KEY: &str = "RWQpbcAkCRlpTgfrp5wjqI469o6A2SMDFE+q2nWJpJL24iqh37/QrLnL";
+    const TEST_SIG: &str = "untrusted comment: signature from a test key\nRUQpbcAkCRlpTl7ZX9dacdfsAbm+iTf7oBrivqio1hfRlIEbQy+PWuMc/Xh/xJrvpSN9ULbDpkVjgS0haIN9DqZnM+BYDhEkEwI=\ntrusted comment: hubness test\nYSVIVC8ItDkrQxDL+iJX/gOTBdFByhbmQsifzqlk0euLjlnpSGKMFkq5nPGbffxMgTakQOKbeNMzwJI3oRKsDA==\n";
+
+    #[test]
+    fn checksums_are_trusted_only_with_a_release_signature() {
+        let data = b"abc  hubness.tar.gz\n";
+        let key = vec![TEST_KEY.to_string()];
+        check_signature(data, TEST_SIG, &key).unwrap();
+        assert!(check_signature(b"abd  hubness.tar.gz\n", TEST_SIG, &key).is_err(), "changed checksums");
+        assert!(check_signature(data, &TEST_SIG.replace("hubness test", "hubness evil"), &key).is_err(), "changed trusted comment");
+        assert!(check_signature(data, "not a signature", &key).is_err());
+        assert!(check_signature(data, TEST_SIG, &[]).is_err(), "no key");
+        let other = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        assert!(check_signature(data, TEST_SIG, &[other.to_string()]).is_err(), "another key");
+        assert!(check_signature(data, TEST_SIG, &[other.to_string(), TEST_KEY.to_string()]).is_ok(), "any of the keys");
+    }
+
+    #[test]
+    fn a_release_folder_needs_its_signature() {
+        let dir = std::env::temp_dir().join(format!("hubness-signed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("file://{}", dir.display());
+        let key = vec![TEST_KEY.to_string()];
+        std::fs::write(dir.join("SHA256SUMS"), "abc  hubness.tar.gz\n").unwrap();
+        let unsigned = signed_sums(&url, "9.9.9", &key).unwrap_err().to_string();
+        assert!(unsigned.contains("has no signature"), "{unsigned}");
+        std::fs::write(dir.join("SHA256SUMS.minisig"), TEST_SIG).unwrap();
+        assert_eq!(signed_sums(&url, "9.9.9", &key).unwrap(), "abc  hubness.tar.gz\n");
+        std::fs::write(dir.join("SHA256SUMS"), "abd  hubness.tar.gz\n").unwrap();
+        assert!(signed_sums(&url, "9.9.9", &key).is_err(), "replaced checksums");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_built_in_release_keys_parse() {
+        let keys = built_in_keys();
+        assert!(!keys.is_empty(), "minisign.pub holds the release key");
+        for k in keys {
+            assert!(minisign_verify::PublicKey::from_base64(&k).is_ok(), "{k}");
+        }
     }
 
     #[test]

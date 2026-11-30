@@ -23,6 +23,7 @@ flate2.workspace = true
 hubness-core.workspace = true
 hubness-server = { workspace = true, optional = true }
 hubness-tui.workspace = true
+minisign-verify.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 tar.workspace = true
