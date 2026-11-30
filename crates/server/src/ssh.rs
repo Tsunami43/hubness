@@ -694,9 +694,10 @@ pub fn start(plan: Plan) -> Result<SessionSsh, String> {
     let io = |e: std::io::Error| e.to_string();
     let private = |p: &Path| std::fs::DirBuilder::new().mode(0o700).create(p);
 
-    let short: String = plan.session_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    let short: String = plan.session_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     // one folder per turn: a lingering previous turn of the session cleans up only its own;
-    // short, the agent socket path has a length limit
+    // short, the agent socket path has a length limit (104 bytes on macOS, whose temp folder
+    // alone takes ~50): `<8 of the session>-<6 hex>`
     let turn = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let dir = runtime_base(&plan.data_dir).map_err(io)?.join(format!("{}-{turn}", if short.is_empty() { "session" } else { &short }));
     private(&dir).map_err(io)?;
@@ -1155,9 +1156,12 @@ mod tests {
         let s = session_setup(&db, &cfg, &owner, "sess-0001-abcd-efgh").unwrap().expect("a setup");
         let env: HashMap<_, _> = s.env.iter().cloned().collect();
         assert!(s.sock.len() < 100, "a unix socket path must be short: {}", s.sock);
+        // macOS: 104 bytes with the NUL, and the base under its temp folder takes ~74
+        // (`/var/folders/xx/<28>/T/hubness-ssh-501/<hash8>`): the rest gets at most 29
+        assert!(s.sock.len() - base.0.as_os_str().len() <= 29, "the per-turn part fits the macOS socket limit: {}", s.sock);
         assert!(!env.contains_key("SSH_AUTH_SOCK"), "the user's own agent is not hidden");
         assert!(s.failed.is_empty());
-        let turn_dir = s.mount.strip_prefix(&format!("{}/sess0001abcd-", base.0.display())).expect("named after the session");
+        let turn_dir = s.mount.strip_prefix(&format!("{}/sess0001-", base.0.display())).expect("named after the session");
         assert_eq!(turn_dir.len(), 6, "a short per-turn suffix: {}", s.mount);
         assert!(env["PATH"].starts_with(&format!("{}/bin:", s.mount)));
         assert_eq!(env["GIT_SSH_COMMAND"], format!("'{}/bin/ssh'", s.mount));

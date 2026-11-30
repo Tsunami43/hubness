@@ -490,8 +490,9 @@ export function sessionSetup(owners: Owner[], sessionId: string): SessionSsh | n
   const keys = bound.map((b) => privateKey(b.connection.id));
 
   // one folder per turn: a lingering previous turn of the session cleans up only its own;
-  // short, the agent socket path has a length limit
-  const dir = join(runtimeBase(), `${sessionId.replace(/[^A-Za-z0-9]/g, '').slice(0, 12) || 'session'}-${randomUUID().slice(0, 6)}`);
+  // short, the agent socket path has a length limit (104 bytes on macOS, whose temp folder
+  // alone takes ~50): `<8 of the session>-<6 hex>`
+  const dir = join(runtimeBase(), `${sessionId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'session'}-${randomUUID().slice(0, 6)}`);
   mkdirSync(dir, { mode: 0o700 });
   const sock = join(dir, 'agent.sock');
   let agent: ChildProcess | null = null;

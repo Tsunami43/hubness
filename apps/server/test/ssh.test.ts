@@ -123,6 +123,9 @@ test('ssh: an agent turn gets an ssh-agent with the keys, aliases and wrappers; 
     assert.equal(s.env.SSH_AUTH_SOCK, undefined, 'the user’s own agent is not hidden');
     assert.deepEqual(s.failed, []);
     assert.ok(Buffer.byteLength(sock) < 100, `a unix socket path must be short: ${sock}`);
+    // macOS: 104 bytes with the NUL, and the base under its temp folder takes ~74
+    // (`/var/folders/xx/<28>/T/hubness-ssh-501/<hash8>`): the rest gets at most 29
+    assert.ok(sock.length - runtimeBase().length <= 29, `the per-turn part fits the macOS socket limit: ${sock}`);
     assert.ok(s.env.PATH!.startsWith(join(s.mount, 'bin') + ':'));
     assert.equal(s.env.GIT_SSH_COMMAND, `'${join(s.mount, 'bin', 'ssh')}'`);
     assert.equal(statSync(s.mount).mode & 0o077, 0, 'the folder is private');
