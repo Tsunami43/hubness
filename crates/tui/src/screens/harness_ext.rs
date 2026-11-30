@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::clipboard::InternalClipboard;
 use edtui::{EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, LineNumbers, Lines, SyntaxHighlighter};
 use hubness_client::Method;
+use hubness_core::{ExtensionScope, HarnessExtensions, RulesFileContent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::kit::{Nav, click_items, click_select, clicked_row, s};
 use super::session::enc;
-use crate::core::{Action, Ctx, Handled};
+use crate::core::{Action, Ctx, Handled, decode};
 use crate::ui::{Theme, block};
 
 /// The sections after the overview, with their keys in the extensions response.
@@ -55,9 +56,49 @@ pub fn tilde(path: &str) -> String {
     }
 }
 
+/// One listed item of any section, as the list and the details show it.
+#[derive(Clone, Default)]
+struct Item {
+    /// The name (a rules file: its label).
+    name: String,
+    description: String,
+    path: String,
+    scope: &'static str,
+    model: Option<String>,
+    version: Option<String>,
+    /// Rules files: whether it exists and its size.
+    exists: bool,
+    size: u64,
+    /// Plugins: turned on.
+    enabled: bool,
+}
+
+impl Item {
+    fn new(name: &str, description: &str, path: &str, scope: ExtensionScope) -> Self {
+        Item { name: name.into(), description: description.into(), path: path.into(), scope: scope.as_str(), ..Default::default() }
+    }
+}
+
+/// The items of section `section` (an index of SECTIONS).
+fn items_of(ext: &HarnessExtensions, section: usize) -> Vec<Item> {
+    match SECTIONS.get(section).map_or("skills", |(_, k)| *k) {
+        "rules" => ext.rules.iter().map(|r| Item { exists: r.exists, size: r.size, ..Item::new(&r.label, "", &r.path, r.scope) }).collect(),
+        "agents" => {
+            ext.agents.iter().map(|a| Item { model: a.model.clone(), ..Item::new(&a.name, &a.description, &a.path, a.scope) }).collect()
+        }
+        "commands" => ext.commands.iter().map(|c| Item::new(&c.name, &c.description, &c.path, c.scope)).collect(),
+        "plugins" => ext
+            .plugins
+            .iter()
+            .map(|p| Item { version: p.version.clone(), enabled: p.enabled, ..Item::new(&p.name, "", &p.path, p.scope) })
+            .collect(),
+        _ => ext.skills.iter().map(|s| Item::new(&s.name, &s.description, &s.path, s.scope)).collect(),
+    }
+}
+
 pub struct ExtView {
     kind: String,
-    data: Value,
+    data: Option<HarnessExtensions>,
     error: Option<String>,
     nav: Nav,
     project: Option<(String, String)>,
@@ -67,7 +108,7 @@ pub struct ExtView {
 
 impl ExtView {
     pub fn new(kind: &str) -> Self {
-        Self { kind: kind.to_string(), data: Value::Null, error: None, nav: Nav::default(), project: None, editor: None, loaded: false }
+        Self { kind: kind.to_string(), data: None, error: None, nav: Nav::default(), project: None, editor: None, loaded: false }
     }
 
     fn project_query(&self, first: bool) -> String {
@@ -83,24 +124,19 @@ impl ExtView {
         self.editor.is_some()
     }
 
-    fn items(&self, section: usize) -> Vec<Value> {
-        let key = SECTIONS.get(section).map(|(_, k)| *k).unwrap_or("skills");
-        self.data[key].as_array().cloned().unwrap_or_default()
+    fn items(&self, section: usize) -> Vec<Item> {
+        self.data.as_ref().map(|d| items_of(d, section)).unwrap_or_default()
     }
 
     /// Counts for the section pills.
     pub fn count(&self, section: usize) -> Option<usize> {
-        if self.data.is_null() {
-            return None;
-        }
-        let items = self.items(section);
-        Some(if SECTIONS[section].1 == "rules" { items.iter().filter(|r| r["exists"] == true).count() } else { items.len() })
+        let data = self.data.as_ref()?;
+        Some(if SECTIONS[section].1 == "rules" { data.rules.iter().filter(|r| r.exists).count() } else { items_of(data, section).len() })
     }
 
     fn open_rules(&self, ctx: &mut Ctx) {
         let Some(r) = self.nav.selected().and_then(|i| self.items(1).get(i).cloned()) else { return };
-        let path = s(&r["path"], "");
-        ctx.get("rules-open", format!("/harness/{}/rules?path={}{}", self.kind, enc(path), self.project_query(false)));
+        ctx.get("rules-open", format!("/harness/{}/rules?path={}{}", self.kind, enc(&r.path), self.project_query(false)));
     }
 
     fn save(&self, ctx: &mut Ctx) {
@@ -119,18 +155,18 @@ impl ExtView {
             return self.open_rules(ctx);
         }
         let mut text = String::new();
-        if let Some(d) = it["description"].as_str().filter(|d| !d.is_empty()) {
-            text.push_str(d);
+        if !it.description.is_empty() {
+            text.push_str(&it.description);
             text.push_str("\n\n");
         }
-        if let Some(m) = it["model"].as_str() {
+        if let Some(m) = &it.model {
             text.push_str(&format!("model: {m}\n"));
         }
-        if let Some(v) = it["version"].as_str() {
+        if let Some(v) = &it.version {
             text.push_str(&format!("version: {v}\n"));
         }
-        text.push_str(&format!("scope: {}\n{}", s(&it["scope"], ""), tilde(s(&it["path"], ""))));
-        ctx.message(s(&it["name"], "").to_string(), text);
+        text.push_str(&format!("scope: {}\n{}", it.scope, tilde(&it.path)));
+        ctx.message(it.name, text);
     }
 
     pub fn actions(&self, section: usize) -> Vec<Action> {
@@ -258,9 +294,9 @@ impl ExtView {
     /// A task of this view; `true` when it was one.
     pub fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) -> bool {
         match key {
-            "ext" => match result {
+            "ext" => match decode::<HarnessExtensions>(result) {
                 Ok(v) => {
-                    self.data = v;
+                    self.data = Some(v);
                     self.error = None;
                 }
                 Err(e) => self.error = Some(e.to_string()),
@@ -273,8 +309,8 @@ impl ExtView {
                 }
             }
             "rules-open" => {
-                if let Some(v) = ctx.ok(result) {
-                    self.editor = Some(RulesEditor::new(s(&v["path"], ""), s(&v["content"], "")));
+                if let Some(v) = ctx.parse::<RulesFileContent>(result) {
+                    self.editor = Some(RulesEditor::new(&v.path, &v.content));
                     ctx.info("i / a / o type · Esc stops typing · :w or Ctrl+S saves · :q closes");
                 }
             }
@@ -339,7 +375,7 @@ impl ExtView {
         let project = self.project.as_ref().map(|(_, n)| format!(" · project {n}")).unwrap_or_default();
         let hint = if key == "rules" { "Enter / e edit · P project" } else { "Enter details · P project" };
         let title = format!("{label}{project} — {hint}");
-        if self.data.is_null() {
+        if self.data.is_none() {
             let msg = self.error.clone().unwrap_or_else(|| "Loading…".into());
             f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }).block(block(title, true)), area);
             return;
@@ -364,26 +400,25 @@ impl ExtView {
         let list: Vec<ListItem> = items
             .iter()
             .map(|it| {
-                let scope = s(&it["scope"], "");
+                let scope = it.scope;
                 let scope_style = match scope {
                     "project" => t.accent_style(),
                     "plugin" => Style::default().fg(t.warn),
                     _ => t.muted_style(),
                 };
                 let (name, sub) = if key == "rules" {
-                    let state = if it["exists"] == true { format!("{} B", it["size"]) } else { "not created yet".into() };
-                    (s(&it["label"], "").to_string(), format!("{state} · {}", tilde(s(&it["path"], ""))))
+                    let state = if it.exists { format!("{} B", it.size) } else { "not created yet".into() };
+                    (it.name.clone(), format!("{state} · {}", tilde(&it.path)))
                 } else if key == "plugins" {
-                    let on = if it["enabled"] == true { "enabled" } else { "disabled" };
-                    let ver = it["version"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
-                    (format!("{}{ver}", s(&it["name"], "")), format!("{on} · {}", tilde(s(&it["path"], ""))))
+                    let on = if it.enabled { "enabled" } else { "disabled" };
+                    let ver = it.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+                    (format!("{}{ver}", it.name), format!("{on} · {}", tilde(&it.path)))
                 } else {
                     let prefix = if key == "commands" { "/" } else { "" };
-                    let model = it["model"].as_str().map(|m| format!("  [{m}]")).unwrap_or_default();
-                    let desc = s(&it["description"], "");
+                    let model = it.model.as_deref().map(|m| format!("  [{m}]")).unwrap_or_default();
                     (
-                        format!("{prefix}{}{model}", s(&it["name"], "")),
-                        if desc.is_empty() { tilde(s(&it["path"], "")) } else { desc.to_string() },
+                        format!("{prefix}{}{model}", it.name),
+                        if it.description.is_empty() { tilde(&it.path) } else { it.description.clone() },
                     )
                 };
                 ListItem::new(Text::from(vec![

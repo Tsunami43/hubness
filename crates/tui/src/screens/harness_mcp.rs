@@ -12,13 +12,19 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
-use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+use hubness_core::{
+    McpAgentInfo, McpAgentScope, McpCatalogEntry, McpCatalogResponse, McpCatalogVar, McpInstallKind, McpInstallOption, McpResponse,
+    McpServerInfo, McpServerInput, McpTransport,
+};
+use serde_json::Value;
 
 use super::harness_ext::tilde;
 use super::kit::{MultiPick, Nav, click_items, click_select, clicked_row, s};
 use super::session::enc;
 use crate::core::Modal;
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Screen, decode};
 use crate::ui::theme::icon;
 use crate::ui::{Theme, block};
 
@@ -26,10 +32,10 @@ use crate::ui::{Theme, block};
 #[derive(Default, Clone)]
 struct Draft {
     name: String,
-    transport: String,
+    transport: Option<McpTransport>,
     command: String,
     args: Vec<String>,
-    pairs: Map<String, Value>,
+    pairs: BTreeMap<String, String>,
     url: String,
 }
 
@@ -37,13 +43,43 @@ struct Draft {
 #[derive(Default, Clone)]
 struct Install {
     name: String,
-    option: Value,
+    option: Option<McpInstallOption>,
     args: Vec<String>,
     url: String,
     /// The variables (env for a local command, headers for a remote) and the next one to ask.
-    vars: Vec<Value>,
+    vars: Vec<McpCatalogVar>,
     next: usize,
-    values: Map<String, Value>,
+    values: BTreeMap<String, String>,
+}
+
+impl Install {
+    fn transport(&self) -> McpTransport {
+        self.option.as_ref().map_or(McpTransport::Stdio, |o| o.transport)
+    }
+}
+
+/// The body of `POST /harness/mcp`.
+fn input(
+    name: String,
+    transport: McpTransport,
+    command: Option<String>,
+    args: Vec<String>,
+    url: String,
+    pairs: BTreeMap<String, String>,
+    agents: Vec<String>,
+) -> Value {
+    let stdio = transport == McpTransport::Stdio;
+    let input = McpServerInput {
+        name,
+        transport,
+        command: command.filter(|_| stdio),
+        args: stdio.then_some(args),
+        env: stdio.then(|| pairs.clone()),
+        url: (!stdio).then_some(url),
+        headers: (!stdio).then_some(pairs),
+        agents,
+    };
+    serde_json::to_value(input).unwrap_or_default()
 }
 
 /// What the tab is, in plain words (the line under the tab bar).
@@ -51,7 +87,7 @@ pub const MCP_HELP: &str = "Tools and data sources the agent calls itself (brows
 
 #[derive(Default)]
 pub struct McpTab {
-    data: Value,
+    data: Option<McpResponse>,
     error: Option<String>,
     nav: Nav,
     /// The agent column under the cursor.
@@ -61,7 +97,7 @@ pub struct McpTab {
     draft: Draft,
     /// The catalog: the last search, its entries and the next page.
     query: String,
-    catalog: Vec<Value>,
+    catalog: Vec<McpCatalogEntry>,
     cursor: Option<String>,
     install: Install,
     pick_agents: MultiPick,
@@ -83,15 +119,15 @@ impl McpTab {
         ctx.get("mcp", format!("/harness/mcp{}", self.query()));
     }
 
-    fn servers(&self) -> Vec<Value> {
-        self.data["servers"].as_array().cloned().unwrap_or_default()
+    fn servers(&self) -> &[McpServerInfo] {
+        self.data.as_ref().map_or(&[], |d| &d.servers)
     }
 
-    fn agents(&self) -> Vec<Value> {
-        self.data["agents"].as_array().cloned().unwrap_or_default()
+    fn agents(&self) -> &[McpAgentInfo] {
+        self.data.as_ref().map_or(&[], |d| &d.agents)
     }
 
-    fn selected(&self) -> Option<Value> {
+    fn selected(&self) -> Option<McpServerInfo> {
         self.nav.selected().and_then(|i| self.servers().get(i).cloned())
     }
 
@@ -105,21 +141,14 @@ impl McpTab {
     /// Connect or disconnect the server under the cursor in the agent column under the cursor.
     fn toggle(&mut self, ctx: &mut Ctx) {
         let (Some(server), Some(agent)) = (self.selected(), self.agents().get(self.col).cloned()) else { return };
-        let (name, kind) = (s(&server["name"], ""), s(&agent["kind"], ""));
-        let label = s(&agent["label"], kind);
-        match server["agents"][kind].as_str() {
-            Some("builtin") => ctx.info("the hub attaches its built-in server to every hub session by itself"),
-            Some("project") => {
-                let src = server["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e["agent"] == kind)
-                    .map(|e| s(&e["source"], ""))
-                    .unwrap_or("");
+        let (name, kind, label) = (server.name.as_str(), agent.kind.as_str(), agent.label.as_str());
+        match server.agents.get(kind).copied().flatten() {
+            Some(McpAgentScope::Builtin) => ctx.info("the hub attaches its built-in server to every hub session by itself"),
+            Some(McpAgentScope::Project) => {
+                let src = server.entries.iter().find(|e| e.agent == kind).map(|e| e.source.as_str()).unwrap_or("");
                 ctx.info(format!("{name} comes from the project config {src} — edit that file"));
             }
-            Some(_) => {
+            Some(McpAgentScope::User) => {
                 ctx.info(format!("disconnecting {name} from {label}…"));
                 ctx.send(
                     "changed",
@@ -129,8 +158,8 @@ impl McpTab {
                 );
             }
             None => {
-                if let Some(e) = agent["error"].as_str() {
-                    return ctx.error(e.to_string());
+                if let Some(e) = &agent.error {
+                    return ctx.error(e.clone());
                 }
                 ctx.info(format!("connecting {name} to {label}…"));
                 ctx.send("changed", Method::PUT, format!("/harness/mcp/{}/agents/{}{}", enc(name), enc(kind), self.query()), Value::Null);
@@ -140,12 +169,9 @@ impl McpTab {
 
     fn submit(&mut self, kinds: Vec<String>, ctx: &mut Ctx) {
         let d = std::mem::take(&mut self.draft);
-        let body = if d.transport == "stdio" {
-            json!({ "name": d.name, "transport": "stdio", "command": d.command, "args": d.args, "env": d.pairs, "agents": kinds })
-        } else {
-            json!({ "name": d.name, "transport": d.transport, "url": d.url, "headers": d.pairs, "agents": kinds })
-        };
         ctx.info(format!("adding {}…", d.name));
+        let transport = d.transport.unwrap_or(McpTransport::Stdio);
+        let body = input(d.name, transport, Some(d.command), d.args, d.url, d.pairs, kinds);
         ctx.send("changed", Method::POST, format!("/harness/mcp{}", self.query()), body);
     }
 
@@ -170,10 +196,9 @@ impl McpTab {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let n = e["options"].as_array().map(Vec::len).unwrap_or(0);
-                let how = if n == 0 { "  (no install option)" } else { "" };
-                let desc: String = s(&e["description"], "").chars().take(70).collect();
-                (i.to_string(), format!("{} — {desc}{how}", s(&e["title"], "")))
+                let how = if e.options.is_empty() { "  (no install option)" } else { "" };
+                let desc: String = e.description.chars().take(70).collect();
+                (i.to_string(), format!("{} — {desc}{how}", e.title))
             })
             .collect();
         if self.cursor.is_some() {
@@ -187,27 +212,30 @@ impl McpTab {
         ctx.pick("cat-entry", title, items);
     }
 
-    fn option_label(o: &Value) -> String {
-        match s(&o["kind"], "") {
-            "remote" => format!("remote {} · {}", s(&o["transport"], "").to_uppercase(), s(&o["url"], "")),
-            kind => {
-                let mut parts = vec![s(&o["command"], "").to_string()];
-                parts.extend(o["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)));
-                format!("{kind} · {}", parts.join(" "))
+    fn option_label(o: &McpInstallOption) -> String {
+        let kind = match o.kind {
+            McpInstallKind::Remote => {
+                return format!("remote {} · {}", o.transport.as_str().to_uppercase(), o.url.as_deref().unwrap_or_default());
             }
-        }
+            McpInstallKind::Npm => "npm",
+            McpInstallKind::Pypi => "pypi",
+            McpInstallKind::Docker => "docker",
+        };
+        let mut parts = vec![o.command.clone().unwrap_or_default()];
+        parts.extend(o.args.iter().cloned());
+        format!("{kind} · {}", parts.join(" "))
     }
 
-    fn choose_option(&mut self, entry: &Value, option: Value, ctx: &mut Ctx) {
-        let remote = option["transport"] != "stdio";
+    fn choose_option(&mut self, entry: &McpCatalogEntry, option: McpInstallOption, ctx: &mut Ctx) {
+        let remote = option.transport != McpTransport::Stdio;
         self.install = Install {
-            args: option["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
-            url: s(&option["url"], "").to_string(),
-            vars: option[if remote { "headers" } else { "env" }].as_array().cloned().unwrap_or_default(),
-            option,
+            args: option.args.clone(),
+            url: option.url.clone().unwrap_or_default(),
+            vars: if remote { option.headers.clone() } else { option.env.clone() },
+            option: Some(option),
             ..Default::default()
         };
-        ctx.prompt("cat-name", "MCP server name (letters, digits, - and _)", s(&entry["suggestedName"], ""));
+        ctx.prompt("cat-name", "MCP server name (letters, digits, - and _)", entry.suggested_name.clone());
     }
 
     /// The next question of the install: placeholders in the command or URL, then each variable,
@@ -217,53 +245,49 @@ impl McpTab {
         if self.install.next == 0 {
             self.install.next = 1;
             let inst = &self.install;
-            if inst.option["transport"] == "stdio" && inst.args.iter().any(|a| placeholder(a)) {
-                let cmd = s(&inst.option["command"], "");
+            let stdio = inst.transport() == McpTransport::Stdio;
+            if stdio && inst.args.iter().any(|a| placeholder(a)) {
+                let cmd = inst.option.as_ref().and_then(|o| o.command.clone()).unwrap_or_default();
                 return ctx.prompt(
                     "cat-args",
                     format!("Arguments for {cmd}: replace the <…> parts (split on spaces)"),
                     inst.args.join(" "),
                 );
             }
-            if inst.option["transport"] != "stdio" && placeholder(&inst.url) {
+            if !stdio && placeholder(&inst.url) {
                 return ctx.prompt("cat-url", "URL: replace the {…} parts", inst.url.clone());
             }
         }
         let i = self.install.next - 1;
         if let Some(v) = self.install.vars.get(i) {
-            let what = if self.install.option["transport"] == "stdio" { "env" } else { "header" };
+            let what = if self.install.transport() == McpTransport::Stdio { "env" } else { "header" };
             let mut notes = vec![];
-            if v["required"] == true {
+            if v.required {
                 notes.push("required");
             }
-            if v["secret"] == true {
+            if v.secret {
                 notes.push("secret");
             }
-            if v["required"] != true {
+            if !v.required {
                 notes.push("optional");
             }
-            let desc = s(&v["description"], "");
-            let title = format!(
-                "{what} {} ({}){}",
-                s(&v["name"], ""),
-                notes.join(", "),
-                if desc.is_empty() { String::new() } else { format!(": {desc}") }
-            );
-            let value = s(&v["value"], "").to_string();
-            return ctx.modal(Modal::Input { title, value, key: "cat-var".into(), secret: v["secret"] == true, multiline: false });
+            let desc = &v.description;
+            let title =
+                format!("{what} {} ({}){}", v.name, notes.join(", "), if desc.is_empty() { String::new() } else { format!(": {desc}") });
+            let value = v.value.clone().unwrap_or_default();
+            return ctx.modal(Modal::Input { title, value, key: "cat-var".into(), secret: v.secret, multiline: false });
         }
-        let transport = s(&self.install.option["transport"], "stdio").to_string();
+        let transport = self.install.transport();
         let mut chosen = vec![];
         let items: Vec<(String, String)> = self
             .agents()
             .iter()
             .map(|a| {
-                let (kind, label) = (s(&a["kind"], ""), s(&a["label"], ""));
-                let fits = a["transports"].as_array().is_some_and(|t| t.iter().any(|x| x == transport.as_str()));
-                if a["supported"] != true || !a["error"].is_null() {
-                    (format!("!{kind}"), format!("{label} — {}", s(&a["error"], "not supported")))
-                } else if !fits {
-                    (format!("!{kind}"), format!("{label} — no {} MCP servers", transport.to_uppercase()))
+                let (kind, label) = (a.kind.as_str(), a.label.as_str());
+                if !a.supported || a.error.is_some() {
+                    (format!("!{kind}"), format!("{label} — {}", a.error.as_deref().unwrap_or("not supported")))
+                } else if !a.transports.contains(&transport) {
+                    (format!("!{kind}"), format!("{label} — no {} MCP servers", transport.as_str().to_uppercase()))
                 } else {
                     chosen.push(kind.to_string());
                     (kind.to_string(), label.to_string())
@@ -280,78 +304,65 @@ impl McpTab {
         if kinds.is_empty() {
             return ctx.error("pick at least one agent");
         }
-        let o = &inst.option;
-        let body = if o["transport"] == "stdio" {
-            json!({ "name": inst.name, "transport": "stdio", "command": o["command"], "args": inst.args, "env": inst.values, "agents": kinds })
-        } else {
-            json!({ "name": inst.name, "transport": o["transport"], "url": inst.url, "headers": inst.values, "agents": kinds })
-        };
+        let Some(o) = inst.option else { return };
         ctx.info(format!("installing {}…", inst.name));
+        let body = input(inst.name, o.transport, o.command, inst.args, inst.url, inst.values, kinds);
         ctx.send("changed", Method::POST, format!("/harness/mcp{}", self.query()), body);
     }
 
     /// `KEY=value` / `Name: value` pairs separated by `;`.
-    fn pairs(text: &str, sep: char) -> Result<Map<String, Value>, String> {
-        let mut out = Map::new();
+    fn pairs(text: &str, sep: char) -> Result<BTreeMap<String, String>, String> {
+        let mut out = BTreeMap::new();
         for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
             let (k, v) = part.split_once(sep).ok_or_else(|| format!("not a pair: {part}"))?;
-            out.insert(k.trim().to_string(), json!(v.trim()));
+            out.insert(k.trim().to_string(), v.trim().to_string());
         }
         Ok(out)
     }
 
-    fn cell(&self, server: &Value, agent: &Value) -> (String, Style) {
+    fn cell(&self, server: &McpServerInfo, agent: &McpAgentInfo) -> (String, Style) {
         let t = Theme::get();
-        let kind = s(&agent["kind"], "");
-        let entry = server["entries"].as_array().into_iter().flatten().find(|e| e["agent"] == kind);
-        match server["agents"][kind].as_str() {
-            Some("builtin") => (format!("{} built in", icon("\u{f0e7}", "*")), t.muted_style()),
-            Some("project") => (format!("{} project", icon("\u{f07b}", "+")), t.accent_style()),
-            Some(_) if entry.is_some_and(|e| e["enabled"] == false) => {
-                (format!("{} off", icon("\u{f205}", "[x]")), Style::default().fg(t.warn))
-            }
+        let entry = server.entries.iter().find(|e| e.agent == agent.kind);
+        match server.agents.get(&agent.kind).copied().flatten() {
+            Some(McpAgentScope::Builtin) => (format!("{} built in", icon("\u{f0e7}", "*")), t.muted_style()),
+            Some(McpAgentScope::Project) => (format!("{} project", icon("\u{f07b}", "+")), t.accent_style()),
+            Some(_) if entry.is_some_and(|e| !e.enabled) => (format!("{} off", icon("\u{f205}", "[x]")), Style::default().fg(t.warn)),
             Some(_) => (format!("{} on", icon("\u{f205}", "[x]")), Style::default().fg(t.ok)),
-            None if !agent["transports"].as_array().is_some_and(|t| t.contains(&server["transport"])) => ("  n/a".into(), t.muted_style()),
+            None if !agent.transports.contains(&server.transport) => ("  n/a".into(), t.muted_style()),
             None => (format!("{} ·", icon("\u{f204}", "[ ]")), t.muted_style()),
         }
     }
 
-    fn details(&self, server: &Value) -> Vec<Line<'static>> {
+    fn details(&self, server: &McpServerInfo) -> Vec<Line<'static>> {
         let t = Theme::get();
         let mut l = vec![];
-        if server["builtIn"] == true {
+        if server.built_in {
             l.push(Line::raw(" The hub's own server (open_pane, close_pane), attached to every hub session by the hub."));
             return l;
         }
-        let target = if server["transport"] == "stdio" {
-            let mut parts = vec![s(&server["command"], "").to_string()];
-            parts.extend(server["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)));
+        let stdio = server.transport == McpTransport::Stdio;
+        let target = if stdio {
+            let mut parts = vec![server.command.clone().unwrap_or_default()];
+            parts.extend(server.args.iter().cloned());
             parts.join(" ")
         } else {
-            s(&server["url"], "").to_string()
+            server.url.clone().unwrap_or_default()
         };
         l.push(Line::from(vec![
-            Span::styled(format!(" {} ", s(&server["transport"], "").to_uppercase()), t.muted_style()),
+            Span::styled(format!(" {} ", server.transport.as_str().to_uppercase()), t.muted_style()),
             Span::raw(target),
         ]));
-        let keys_of = |k: &str| server[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
-        let keys = if server["transport"] == "stdio" { keys_of("env") } else { keys_of("headers") };
+        let keys = if stdio { &server.env } else { &server.headers };
         if !keys.is_empty() {
             l.push(Line::styled(
-                format!(
-                    " {}: {} (values stay on the server)",
-                    if server["transport"] == "stdio" { "env" } else { "headers" },
-                    keys.join(", ")
-                ),
+                format!(" {}: {} (values stay on the server)", if stdio { "env" } else { "headers" }, keys.join(", ")),
                 t.muted_style(),
             ));
         }
-        for e in server["entries"].as_array().into_iter().flatten() {
-            let off = if e["enabled"] == false { "  (turned off)" } else { "" };
-            l.push(Line::styled(
-                format!(" {:<12} {:<8} {}{off}", s(&e["agent"], ""), s(&e["scope"], ""), tilde(s(&e["source"], ""))),
-                t.muted_style(),
-            ));
+        for e in &server.entries {
+            let off = if e.enabled { "" } else { "  (turned off)" };
+            let scope = if e.scope == hubness_core::McpScope::User { "user" } else { "project" };
+            l.push(Line::styled(format!(" {:<12} {:<8} {}{off}", e.agent, scope, tilde(&e.source)), t.muted_style()));
         }
         l
     }
@@ -379,7 +390,7 @@ impl Screen for McpTab {
             Action::new("[", "Previous agent column"),
             Action::new("]", "Next agent column"),
         ];
-        if self.selected().is_some_and(|s| s["builtIn"] != true) {
+        if self.selected().is_some_and(|s| !s.built_in) {
             a.insert(1, Action::new("x", "Remove the server from every agent"));
         }
         a
@@ -394,8 +405,8 @@ impl Screen for McpTab {
             "c" => ctx.prompt("cat-query", "Search the MCP Registry (empty: popular servers)", self.query.clone()),
             "r" => self.load(ctx),
             "x" => {
-                if let Some(srv) = self.selected().filter(|s| s["builtIn"] != true) {
-                    let name = s(&srv["name"], "").to_string();
+                if let Some(srv) = self.selected().filter(|s| !s.built_in) {
+                    let name = srv.name;
                     ctx.confirm(
                         &format!("delete:{name}"),
                         "Remove MCP server",
@@ -456,16 +467,16 @@ impl Screen for McpTab {
 
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
         match key {
-            "mcp" => match result {
+            "mcp" => match decode::<McpResponse>(result) {
                 Ok(v) => {
-                    self.data = v;
+                    self.data = Some(v);
                     self.error = None;
                 }
                 Err(e) => self.error = Some(e.to_string()),
             },
             "changed" => {
-                if let Some(v) = ctx.ok(result) {
-                    self.data = v;
+                if let Some(v) = ctx.parse::<McpResponse>(result) {
+                    self.data = Some(v);
                     ctx.info("saved to the agents' config files");
                 }
             }
@@ -487,14 +498,13 @@ impl Screen for McpTab {
                 self.search(None, ctx);
             }
             "catalog" | "catalog-more" => {
-                let Some(v) = ctx.ok(result) else { return };
-                let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                let Some(v) = ctx.parse::<McpCatalogResponse>(result) else { return };
                 if key == "catalog" {
-                    self.catalog = entries;
+                    self.catalog = v.entries;
                 } else {
-                    self.catalog.extend(entries);
+                    self.catalog.extend(v.entries);
                 }
-                self.cursor = v["nextCursor"].as_str().map(String::from);
+                self.cursor = v.next_cursor;
                 if self.catalog.is_empty() {
                     return ctx.info(format!("nothing found for “{}”", self.query));
                 }
@@ -508,17 +518,16 @@ impl Screen for McpTab {
                     return self.search(c.as_deref(), ctx);
                 }
                 let Some(entry) = id.parse::<usize>().ok().and_then(|i| self.catalog.get(i).cloned()) else { return };
-                let options = entry["options"].as_array().cloned().unwrap_or_default();
-                match options.len() {
+                match entry.options.len() {
                     0 => ctx.error(format!(
                         "{} has no install option the hub knows — see {}",
-                        s(&entry["title"], ""),
-                        s(&entry["repository"], s(&entry["website"], "its page"))
+                        entry.title,
+                        entry.repository.as_deref().or(entry.website.as_deref()).unwrap_or("its page")
                     )),
-                    1 => self.choose_option(&entry, options[0].clone(), ctx),
+                    1 => self.choose_option(&entry, entry.options[0].clone(), ctx),
                     _ => {
-                        let items = options.iter().enumerate().map(|(i, o)| (format!("{id}:{i}"), Self::option_label(o))).collect();
-                        ctx.pick("cat-option", format!("{}: how to run it", s(&entry["title"], "")), items);
+                        let items = entry.options.iter().enumerate().map(|(i, o)| (format!("{id}:{i}"), Self::option_label(o))).collect();
+                        ctx.pick("cat-option", format!("{}: how to run it", entry.title), items);
                     }
                 }
             }
@@ -528,7 +537,7 @@ impl Screen for McpTab {
                     return;
                 };
                 let Some(entry) = self.catalog.get(e).cloned() else { return };
-                if let Some(option) = entry["options"].get(o).cloned() {
+                if let Some(option) = entry.options.get(o).cloned() {
                     self.choose_option(&entry, option, ctx);
                 }
             }
@@ -557,11 +566,11 @@ impl Screen for McpTab {
                 let i = self.install.next.saturating_sub(1);
                 let Some(v) = self.install.vars.get(i).cloned() else { return };
                 let value = value.trim().to_string();
-                if value.is_empty() && v["required"] == true {
-                    ctx.error(format!("{} is required", s(&v["name"], "")));
+                if value.is_empty() && v.required {
+                    ctx.error(format!("{} is required", v.name));
                 } else {
                     if !value.is_empty() {
-                        self.install.values.insert(s(&v["name"], "").to_string(), json!(value));
+                        self.install.values.insert(v.name, value);
                     }
                     self.install.next += 1;
                 }
@@ -588,8 +597,9 @@ impl Screen for McpTab {
             }
             "add-transport" => {
                 let Ok(Value::String(tr)) = result else { return };
-                self.draft.transport = tr.clone();
-                if tr == "stdio" {
+                let transport = McpTransport::ALL.into_iter().find(|t| t.as_str() == tr).unwrap_or(McpTransport::Stdio);
+                self.draft.transport = Some(transport);
+                if transport == McpTransport::Stdio {
                     ctx.prompt("add-command", "Command and arguments (split on spaces)", "");
                 } else {
                     ctx.prompt("add-url", "URL (https://…)", "");
@@ -609,19 +619,16 @@ impl Screen for McpTab {
             }
             "add-pairs" => {
                 let Ok(Value::String(text)) = result else { return };
-                match Self::pairs(&text, if self.draft.transport == "stdio" { '=' } else { ':' }) {
+                let transport = self.draft.transport.unwrap_or(McpTransport::Stdio);
+                match Self::pairs(&text, if transport == McpTransport::Stdio { '=' } else { ':' }) {
                     Ok(p) => self.draft.pairs = p,
                     Err(e) => return ctx.error(e),
                 }
                 let usable: Vec<String> = self
                     .agents()
                     .iter()
-                    .filter(|a| {
-                        a["supported"] == true
-                            && a["error"].is_null()
-                            && a["transports"].as_array().is_some_and(|t| t.iter().any(|x| x == self.draft.transport.as_str()))
-                    })
-                    .map(|a| s(&a["kind"], "").to_string())
+                    .filter(|a| a.supported && a.error.is_none() && a.transports.contains(&transport))
+                    .map(|a| a.kind.clone())
                     .collect();
                 ctx.prompt("add-agents", "Add to agents (comma-separated)", usable.join(", "));
             }
@@ -636,13 +643,13 @@ impl Screen for McpTab {
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         let t = Theme::get();
-        let servers = self.servers();
-        let agents = self.agents();
+        let servers = self.servers().to_vec();
+        let agents = self.agents().to_vec();
         let [hint, head, body, detail] =
             Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(4), Constraint::Length(10)]).areas(area);
         let project = self.project.as_ref().map(|(_, n)| format!("   project: {n}")).unwrap_or_default();
         f.render_widget(Paragraph::new(Line::styled(format!(" {MCP_HELP}{project}"), t.muted_style())).wrap(Wrap { trim: false }), hint);
-        if self.data.is_null() {
+        if self.data.is_none() {
             let msg = self.error.clone().unwrap_or_else(|| "Loading…".into());
             f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }).block(block("MCP servers", true)), body);
             return;
@@ -652,10 +659,10 @@ impl Screen for McpTab {
         let mut spans = vec![Span::raw(format!(" {:<NAME_W$}", "server"))];
         let mut x = head.x + 1 + NAME_W as u16;
         for (i, a) in agents.iter().enumerate() {
-            let label: String = s(&a["label"], "").chars().take(CELL_W - 1).collect();
+            let label: String = a.label.chars().take(CELL_W - 1).collect();
             let style = if i == self.col {
                 t.key_style()
-            } else if a["error"].is_null() {
+            } else if a.error.is_none() {
                 t.dim_style()
             } else {
                 Style::default().fg(t.danger)
@@ -676,7 +683,7 @@ impl Screen for McpTab {
             .iter()
             .enumerate()
             .map(|(r, srv)| {
-                let name = if srv["builtIn"] == true { "hubness (built in)".to_string() } else { s(&srv["name"], "").to_string() };
+                let name = if srv.built_in { "hubness (built in)".to_string() } else { srv.name.clone() };
                 let name: String = name.chars().take(NAME_W - 1).collect();
                 let mut spans = vec![Span::styled(format!("{name:<NAME_W$}"), t.bold())];
                 for (c, a) in agents.iter().enumerate() {
@@ -710,12 +717,12 @@ impl Screen for McpTab {
 
         let mut lines = selected.and_then(|i| servers.get(i)).map(|srv| self.details(srv)).unwrap_or_default();
         for a in &agents {
-            if let Some(e) = a["error"].as_str() {
-                lines.push(Line::styled(format!(" {}: {e}", s(&a["label"], "")), Style::default().fg(t.danger)));
+            if let Some(e) = &a.error {
+                lines.push(Line::styled(format!(" {}: {e}", a.label), Style::default().fg(t.danger)));
             }
         }
         if let Some(a) = agents.get(self.col) {
-            lines.push(Line::styled(format!(" {} config: {}", s(&a["label"], ""), tilde(s(&a["configPath"], "—"))), t.muted_style()));
+            lines.push(Line::styled(format!(" {} config: {}", a.label, tilde(a.config_path.as_deref().unwrap_or("—"))), t.muted_style()));
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block("details", false)), detail);
     }
@@ -732,5 +739,18 @@ mod tests {
         assert_eq!(m["B"], "two");
         assert!(McpTab::pairs("", ':').expect("empty").is_empty());
         assert!(McpTab::pairs("nope", ':').is_err());
+    }
+
+    #[test]
+    fn add_bodies() {
+        let pairs = McpTab::pairs("K=v", '=').expect("pairs");
+        let stdio =
+            input("gh".into(), McpTransport::Stdio, Some("gh-mcp".into()), vec!["-x".into()], String::new(), pairs, vec!["codex".into()]);
+        assert_eq!(
+            stdio,
+            serde_json::json!({ "name": "gh", "transport": "stdio", "command": "gh-mcp", "args": ["-x"], "env": { "K": "v" }, "agents": ["codex"] })
+        );
+        let http = input("d".into(), McpTransport::Http, Some(String::new()), vec![], "https://d".into(), BTreeMap::new(), vec![]);
+        assert_eq!(http, serde_json::json!({ "name": "d", "transport": "http", "url": "https://d", "headers": {}, "agents": [] }));
     }
 }
