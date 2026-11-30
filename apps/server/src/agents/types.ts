@@ -142,12 +142,6 @@ export interface ExtensionLayout {
   rules: RulesSpec[];
   agents: ExtensionDir[];
   commands: ExtensionDir[];
-  /**
-   * How a new subagent file names itself: by default `name` and `description` in its
-   * frontmatter; with a mode (OpenCode), the file name is the name and the frontmatter
-   * carries `mode: <subagentMode>`.
-   */
-  subagentMode?: string;
   /** What the agent's config lists itself (plugins, plugin skills, agents in its JSON). */
   more?(): { skills?: ExtensionDir[]; agents?: SubagentInfo[]; plugins?: PluginInfo[] };
 }
