@@ -99,12 +99,50 @@ async fn network_args(cwd: &Path) -> Vec<String> {
     args
 }
 
-/// Fetch / pull / push: with the stored logins of the remotes' hosts; an access refusal is recognised.
-async fn network_op(s: &AppState, cwd: &Path, args: &[&str]) -> crate::error::ApiResult<GitOpResult> {
+/// Hosts of all remotes (https and ssh), each once.
+pub async fn remote_hosts(cwd: &Path) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for h in remote_urls(cwd).await.iter().filter_map(|u| parse_remote(u).map(|r| r.host)) {
+        if !h.is_empty() && !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// The commit author of the login the project pushes `origin` with (see `author_for`),
+/// written to the repository's own config when it differs: commits from the Git panel, the
+/// agent and the terminal all carry it. Without such a login (or with an empty author)
+/// nothing is touched.
+pub async fn sync_author(s: &AppState, cwd: impl AsRef<Path>, project_id: Option<&str>) {
+    let cwd = cwd.as_ref();
+    let r = git(cwd, &["config", "--get-regexp", r"^remote\..*\.url$"]).await;
+    let lines: Vec<&str> = r.stdout.split('\n').filter(|l| !l.is_empty()).collect();
+    let Some(origin) = lines.iter().find(|l| l.starts_with("remote.origin.url ")).or(lines.first()) else { return };
+    let url = origin.find(' ').map(|i| &origin[i + 1..]).unwrap_or("").trim();
+    let Some(host) = parse_remote(url).map(|r| r.host) else { return };
+    let author = {
+        let Ok(db) = s.db() else { return };
+        git_auth::author_for(&db, project_id.map(git_auth::Owner::Project), &host).ok().flatten()
+    };
+    let Some((name, email)) = author else { return };
+    for (key, value) in [("user.name", name), ("user.email", email)] {
+        if value.is_empty() {
+            continue;
+        }
+        let now = git(cwd, &["config", "--local", "--get", key]).await.stdout.trim().to_string();
+        if now != value {
+            git(cwd, &["config", "--local", key, &value]).await;
+        }
+    }
+}
+
+/// Fetch / pull / push: with the logins the project uses for the remotes' hosts; an access refusal is recognised.
+async fn network_op(s: &AppState, cwd: &Path, args: &[&str], project_id: Option<&str>) -> crate::error::ApiResult<GitOpResult> {
     let urls = remote_urls(cwd).await;
     let auth: GitAuth = {
         let db = s.db()?;
-        git_auth::git_auth_for(&db, &s.config.data_dir, &urls)?
+        git_auth::git_auth_for(&db, &s.config.data_dir, &urls, git_auth::Pick::Owner(project_id.map(git_auth::Owner::Project)))?
     };
     let net = network_args(cwd).await;
     let full: Vec<&str> = net.iter().chain(&auth.args).map(String::as_str).chain(args.iter().copied()).collect();
@@ -363,27 +401,28 @@ pub mod ops {
     use super::*;
     use crate::error::ApiResult;
 
-    pub async fn fetch(s: &AppState, cwd: &Path) -> ApiResult<GitOpResult> {
-        network_op(s, cwd, &["fetch", "--all", "--prune"]).await
+    pub async fn fetch(s: &AppState, cwd: &Path, project_id: Option<&str>) -> ApiResult<GitOpResult> {
+        network_op(s, cwd, &["fetch", "--all", "--prune"], project_id).await
     }
 
-    pub async fn pull(s: &AppState, cwd: &Path) -> ApiResult<GitOpResult> {
-        network_op(s, cwd, &["pull", "--ff-only"]).await
+    pub async fn pull(s: &AppState, cwd: &Path, project_id: Option<&str>) -> ApiResult<GitOpResult> {
+        network_op(s, cwd, &["pull", "--ff-only"], project_id).await
     }
 
-    pub async fn push(s: &AppState, cwd: &Path) -> ApiResult<GitOpResult> {
+    pub async fn push(s: &AppState, cwd: &Path, project_id: Option<&str>) -> ApiResult<GitOpResult> {
         let st = status(cwd).await;
         let Some(branch) = st.branch else { return Ok(GitOpResult::fail("Detached HEAD — nothing to push")) };
         if st.upstream.is_some() {
-            return network_op(s, cwd, &["push"]).await;
+            return network_op(s, cwd, &["push"], project_id).await;
         }
-        network_op(s, cwd, &["push", "-u", "origin", &branch]).await
+        network_op(s, cwd, &["push", "-u", "origin", &branch], project_id).await
     }
 
-    pub async fn commit(cwd: &Path, message: &str, all: bool) -> GitOpResult {
+    pub async fn commit(s: &AppState, cwd: &Path, message: &str, all: bool, project_id: Option<&str>) -> GitOpResult {
         if crate::git_providers::js_trim(message).is_empty() {
             return GitOpResult::fail("Empty commit message");
         }
+        sync_author(s, cwd, project_id).await;
         if all {
             let a = git(cwd, &["add", "-A"]).await;
             if a.code != 0 {
@@ -745,10 +784,10 @@ async fn op_route(
     let b = parse_op_body(lenient_body(&headers, &body))?;
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
     let res = match name.as_str() {
-        "fetch" => ops::fetch(&s, &cwd).await?,
-        "pull" => ops::pull(&s, &cwd).await?,
-        "push" => ops::push(&s, &cwd).await?,
-        "commit" => ops::commit(&cwd, &text(&b.message), b.all.unwrap_or(true)).await,
+        "fetch" => ops::fetch(&s, &cwd, Some(&id)).await?,
+        "pull" => ops::pull(&s, &cwd, Some(&id)).await?,
+        "push" => ops::push(&s, &cwd, Some(&id)).await?,
+        "commit" => ops::commit(&s, &cwd, &text(&b.message), b.all.unwrap_or(true), Some(&id)).await,
         "stage" => ops::stage(&cwd, &need_paths(b.paths)?).await,
         "unstage" => ops::unstage(&cwd, &need_paths(b.paths)?).await,
         "checkout" => {

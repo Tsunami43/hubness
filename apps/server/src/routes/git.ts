@@ -60,17 +60,18 @@ gitRoutes.get('/projects/:id/git/stashes', async (c) => c.json(await git.stashes
 
 gitRoutes.post('/projects/:id/git/:op', async (c) => {
   const cwd = rootPath(c);
+  const pid = c.req.param('id');
   const op = c.req.param('op');
   const b = await parseBody(c, GitOp, { lenient: true });
   switch (op) {
     case 'fetch':
-      return c.json(await git.ops.fetch(cwd));
+      return c.json(await git.ops.fetch(cwd, pid));
     case 'pull':
-      return c.json(await git.ops.pull(cwd));
+      return c.json(await git.ops.pull(cwd, pid));
     case 'push':
-      return c.json(await git.ops.push(cwd));
+      return c.json(await git.ops.push(cwd, pid));
     case 'commit':
-      return c.json(await git.ops.commit(cwd, b.message ?? '', b.all ?? true));
+      return c.json(await git.ops.commit(cwd, b.message ?? '', b.all ?? true, pid));
     case 'stage':
       return c.json(await git.ops.stage(cwd, need(Paths, b.paths, 'paths')));
     case 'unstage':

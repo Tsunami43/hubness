@@ -341,17 +341,34 @@ fn off_the_async_threads<T>(f: impl FnOnce() -> T) -> T {
 /// Start a turn: record the user message, launch the agent, return the updated session.
 pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments: Vec<hubness_core::Attachment>) -> ApiResult<Session> {
     let (parts, starting) = gather_turn(state, session_id, text, &attachments)?;
-    let TurnParts { session, prompt, cwd, scope, mut env, ssh_plan, ssh_untested, hub_instructions, seq } = parts;
+    let TurnParts { session, prompt, cwd, scope, mut env, ssh_plan, ssh_untested, git_access, hub_instructions, seq } = parts;
 
     let ssh = turn_ssh(ssh_plan, &ssh_untested);
-    let scope_ctx = match (&ssh.session, scope.context) {
-        (Some(s), Some(c)) => Some(format!("{c}\n\n{}", s.context)),
-        (Some(s), None) => Some(s.context.clone()),
-        (None, c) => c,
-    };
+    // the bound author signs the agent's commits (written before the agent starts)
+    let repos: Vec<(String, String)> = scope.project.iter().chain(scope.members.iter()).map(|p| (p.path.clone(), p.id.clone())).collect();
+    let st = state.clone();
+    off_the_async_threads(move || {
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                rt.block_on(async {
+                    for (path, id) in &repos {
+                        crate::git::sync_author(&st, path, Some(id)).await;
+                    }
+                });
+            }
+        })
+        .join();
+    });
+    let parts_ctx: Vec<String> = [scope.context, ssh.session.as_ref().map(|s| s.context.clone()), Some(git_access.context)]
+        .into_iter()
+        .flatten()
+        .filter(|c| !c.is_empty())
+        .collect();
+    let scope_ctx = if parts_ctx.is_empty() { None } else { Some(parts_ctx.join("\n\n")) };
     if let Some(s) = &ssh.session {
         env.extend(s.env.iter().cloned());
     }
+    env.extend(git_access.env);
     let turn = Arc::new(Turn {
         state: state.clone(),
         session: Mutex::new(session.clone()),
@@ -402,6 +419,8 @@ struct TurnParts {
     ssh_plan: Result<Option<crate::ssh::Plan>, String>,
     /// Bound but not tested yet: not for the agent — the person is told.
     ssh_untested: Vec<String>,
+    /// The git logins of the bindings marked for agents.
+    git_access: crate::git_auth::AgentAccess,
     hub_instructions: String,
     seq: i64,
 }
@@ -438,6 +457,14 @@ fn gather_turn(
     let owners = scope.owners();
     let ssh_plan = crate::ssh::plan(&db, cfg, &owners, session_id).map_err(|e| e.message);
     let ssh_untested = crate::ssh::untested(&db, &owners).unwrap_or_default();
+    let git_owners: Vec<crate::git_auth::Owner> = owners
+        .iter()
+        .map(|o| match o {
+            crate::ssh::Owner::Project(id) => crate::git_auth::Owner::Project(id),
+            crate::ssh::Owner::Group(id) => crate::git_auth::Owner::Group(id),
+        })
+        .collect();
+    let git_access = crate::git_auth::agent_git_access(&db, &cfg.data_dir, &git_owners).unwrap_or_default();
     let prompt = match handoff {
         Some(h) => format!("{h}\n{text}"),
         None => text.to_string(),
@@ -449,6 +476,7 @@ fn gather_turn(
         env,
         ssh_plan,
         ssh_untested,
+        git_access,
         hub_instructions: catalog::settings(&db, cfg)?.session_instructions,
         seq: repo::next_seq(&db, session_id)?,
         scope,

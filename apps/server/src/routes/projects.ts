@@ -14,6 +14,7 @@ import {
   groupAgentContext,
   groupDetail,
   groupOr404,
+  groupProjects,
   importProjects,
   listProjects,
   projectDetail,
@@ -30,8 +31,9 @@ import {
 import { createManifest, manifestResponse } from '../manifest.ts';
 import { stopProjectProcesses } from '../runs.ts';
 import { stopContainer } from '../environments.ts';
-import { deleteGitCredential, ghLogin, listGitCredentials, setGitCredential } from '../git-auth.ts';
-import { checkGitCredential, gitCredentialAvatar } from '../git-login-check.ts';
+import { createGitLogin, deleteGitLogin, ghLogin, gitLoginInfo, gitLoginsOf, listGitLogins, setGitLoginBindings, updateGitLogin } from '../git-auth.ts';
+import { checkGitLogin, gitLoginAvatar } from '../git-login-check.ts';
+import { remoteHosts, syncAuthor } from '../git.ts';
 import { createSsh, deleteSsh, listSsh, setSshBindings, SshBindings, sshBindings, SshCreate, SshPatch, testSsh, updateSsh } from '../ssh.ts';
 import { HttpError } from '../errors.ts';
 import { isActive, stopSession } from '../runtime.ts';
@@ -45,7 +47,7 @@ const Settings = z
   .object({ defaultPermission: PermissionModeSchema.optional(), defaultInstructions: z.string().optional(), sessionInstructions: z.string().optional() })
   .refine((b) => b.defaultPermission !== undefined || b.defaultInstructions !== undefined || b.sessionInstructions !== undefined, 'Nothing to save');
 const NewRepo = z.object({ name: shortText().optional(), groupId: z.string().optional() });
-const Clone = TermSizeSchema.extend({ url: z.string().max(2000), name: shortText().optional(), groupId: z.string().optional() });
+const Clone = TermSizeSchema.extend({ url: z.string().max(2000), name: shortText().optional(), groupId: z.string().optional(), loginId: z.string().nullable().optional() });
 // lengths and folder rules are checked by the catalog with specific messages
 const GroupFields = z.object({
   name: z.string().optional(),
@@ -55,7 +57,21 @@ const GroupFields = z.object({
   projectIds: z.array(z.string()).optional(),
 });
 const ProjectPatch = z.object({ name: z.string().optional(), description: z.string().optional(), instructions: z.string().optional() });
-const GitCredential = z.object({ username: z.string(), kind: z.enum(['token', 'password'], { error: 'kind must be token or password' }), secret: z.string() });
+// lengths and line rules are checked by git-auth with specific messages
+const GitLoginKind = z.enum(['token', 'password'], { error: 'kind must be token or password' });
+const GitLoginNew = z.object({
+  host: z.string(),
+  name: z.string().optional(),
+  username: z.string(),
+  kind: GitLoginKind,
+  secret: z.string(),
+  authorName: z.string().optional(),
+  authorEmail: z.string().optional(),
+  isDefault: z.boolean().optional(),
+});
+const GitLoginPatch = GitLoginNew.partial();
+const GitLoginBindings = z.object({ bindings: z.array(z.object({ loginId: z.string(), agents: z.boolean().optional() })).max(100) });
+const GhLogin = TermSizeSchema.extend({ host: z.string(), loginId: z.string().optional() });
 
 // ---------- projects ----------
 
@@ -132,15 +148,25 @@ projectRoutes.post('/projects/:id/manifest', async (c) => {
   return c.json(await manifestResponse(p), 201);
 });
 
-// ---------- git logins per host (System → Git access) ----------
+// ---------- git logins (System → Git access) and their project / group bindings ----------
 
-projectRoutes.get('/git-credentials', (c) => c.json(listGitCredentials()));
-projectRoutes.put('/git-credentials/:host', async (c) => c.json(setGitCredential(c.req.param('host'), await parseBody(c, GitCredential))));
-projectRoutes.delete('/git-credentials/:host', (c) => c.json(deleteGitCredential(c.req.param('host'))));
+/** Hosts of the member repositories' remotes. */
+async function groupRemoteHosts(groupId: string): Promise<string[]> {
+  const g = groupOr404(groupId);
+  return [...new Set((await Promise.all(groupProjects(g).map((p) => remoteHosts(p.path).catch(() => [])))).flat())];
+}
+
+projectRoutes.get('/git-logins', (c) => c.json(listGitLogins()));
+projectRoutes.post('/git-logins', async (c) => c.json(createGitLogin(await parseBody(c, GitLoginNew)), 201));
+/** Sign in to a GitHub host with the GitHub CLI: a terminal job; the token renews `loginId` or the account's login, else is a new one. */
+projectRoutes.post('/git-logins/gh-login', async (c) => c.json(ghLogin(await parseBody(c, GhLogin)), 201));
+projectRoutes.get('/git-logins/:id', (c) => c.json(gitLoginInfo(c.req.param('id'))));
+projectRoutes.patch('/git-logins/:id', async (c) => c.json(updateGitLogin(c.req.param('id'), await parseBody(c, GitLoginPatch))));
+projectRoutes.delete('/git-logins/:id', (c) => c.json(deleteGitLogin(c.req.param('id'))));
 /** Ask the host whether it still accepts the login; refreshes the account name and picture. */
-projectRoutes.post('/git-credentials/:host/check', async (c) => c.json(await checkGitCredential(c.req.param('host'))));
-projectRoutes.get('/git-credentials/:host/avatar', (c) => {
-  const a = gitCredentialAvatar(c.req.param('host'));
+projectRoutes.post('/git-logins/:id/check', async (c) => c.json(await checkGitLogin(c.req.param('id'))));
+projectRoutes.get('/git-logins/:id/avatar', (c) => {
+  const a = gitLoginAvatar(c.req.param('id'));
   // an image and nothing else, whatever the host sent
   return c.body(a.data as Uint8Array<ArrayBuffer>, 200, {
     'content-type': a.type,
@@ -149,6 +175,27 @@ projectRoutes.get('/git-credentials/:host/avatar', (c) => {
     'content-security-policy': "default-src 'none'; sandbox",
   });
 });
+projectRoutes.get('/projects/:id/git-logins', async (c) => {
+  const p = projectOr404(c.req.param('id'));
+  return c.json(gitLoginsOf({ project: p.id }, await remoteHosts(p.path)));
+});
+projectRoutes.put('/projects/:id/git-logins', async (c) => {
+  const p = projectOr404(c.req.param('id'));
+  setGitLoginBindings({ project: p.id }, (await parseBody(c, GitLoginBindings)).bindings);
+  await syncAuthor(p.path, p.id);
+  return c.json(gitLoginsOf({ project: p.id }, await remoteHosts(p.path)));
+});
+projectRoutes.get('/groups/:id/git-logins', async (c) => {
+  const g = groupOr404(c.req.param('id'));
+  return c.json(gitLoginsOf({ group: g.id }, await groupRemoteHosts(g.id)));
+});
+projectRoutes.put('/groups/:id/git-logins', async (c) => {
+  const g = groupOr404(c.req.param('id'));
+  setGitLoginBindings({ group: g.id }, (await parseBody(c, GitLoginBindings)).bindings);
+  for (const p of groupProjects(g)) await syncAuthor(p.path, p.id);
+  return c.json(gitLoginsOf({ group: g.id }, await groupRemoteHosts(g.id)));
+});
+
 // ---------- SSH connections (Settings → SSH) and their project / group bindings ----------
 
 projectRoutes.get('/ssh', (c) => c.json(listSsh()));
@@ -176,4 +223,3 @@ projectRoutes.put('/groups/:id/ssh', async (c) => {
   return c.json(setSshBindings({ group: c.req.param('id') }, await parseBody(c, SshBindings)));
 });
 
-projectRoutes.post('/git-credentials/:host/gh-login', async (c) => c.json(ghLogin(c.req.param('host'), await parseBody(c, TermSizeSchema, { lenient: true })), 201));

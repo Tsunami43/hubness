@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router';
-import { Boxes, FolderGit2, MessagesSquare, Plus, Server, Settings2, SquareTerminal, Trash2 } from 'lucide-react';
+import { Boxes, FolderGit2, KeySquare, MessagesSquare, Plus, Server, Settings2, SquareTerminal, Trash2 } from 'lucide-react';
 import type { GroupDetail, Project } from '@hubness/shared';
 import { api } from '../lib/api';
 import { useAction, useApi } from '../lib/query';
@@ -14,6 +14,7 @@ import { NewProject } from '../components/NewProject';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { ShellPanel } from '../components/project/shell';
 import { SshBindingsPanel } from '../components/project/ssh';
+import { GitLoginsPanel } from '../components/project/gitLogins';
 import { useHubSettings } from '../lib/hubSettings';
 import { GroupFolderField, ProjectPicker } from './ProjectsPage';
 import { Section } from './ProjectPage';
@@ -55,6 +56,7 @@ export function GroupPage() {
     { id: 'sessions', label: t('tab.sessions'), icon: MessagesSquare, render: () => <SessionsTool scope={{ groupId: group.id }} root={group.workspace.path} title={group.name} /> },
     { id: 'shell', label: t('shell.title'), icon: SquareTerminal, render: () => <ShellPanel scope={{ groupId: group.id }} /> },
     { id: 'ssh', label: 'SSH', icon: Server, render: () => <SshBindingsPanel scope={{ groupId: group.id }} /> },
+    { id: 'git-access', label: t('gitauth.title'), icon: KeySquare, render: () => <GitLoginsPanel scope={{ groupId: group.id }} /> },
     {
       id: 'settings',
       label: t('ws.settings'),

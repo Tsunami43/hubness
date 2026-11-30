@@ -13,7 +13,7 @@ import { Button, Empty, ErrorLine, inputCls, Spinner } from '../components/ui';
 import { confirmDialog } from '../components/Confirm';
 import { DiffView } from '../components/DiffView';
 import { FileIcon } from '../components/FileIcon';
-import { GitAuthNotice, GitLoginSheet } from '../components/GitLogin';
+import { GitAuthNotice, GitAuthSheet } from '../components/GitLogin';
 import { Select } from '../components/Select';
 import { t } from '../i18n';
 import { discard, switchBranch } from './git/actions';
@@ -253,12 +253,12 @@ export function GitPage() {
         </Section>
       ) : null}
 
-      <GitLoginSheet
+      <GitAuthSheet
         open={login !== null}
-        host={login ?? undefined}
-        saveLabel={t('gitauth.saveRetry')}
+        projectId={repo.id}
+        host={login ?? ''}
         onClose={() => setLogin(null)}
-        onSaved={() => {
+        onDone={() => {
           setLogin(null);
           result?.retry();
         }}

@@ -6,6 +6,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { gitHttpServer } from './git-http-server.ts';
 
 /**
  * HTTP contract tests: black-box checks of the API that every server implementation must
@@ -1542,59 +1543,110 @@ test('group context preview refreshes repository info', async () => {
   await call('DELETE', `/groups/${g.id}`);
 });
 
-test('git logins per host: the secret never leaves the server', async () => {
-  assert.deepEqual((await call('GET', '/git-credentials')).json, []);
-  const body = { username: ' me ', kind: 'token', secret: 'glpat-s3cr3t' };
-  assert.equal((await call('PUT', '/git-credentials/bad_host', body)).status, 400);
-  assert.equal((await call('PUT', '/git-credentials/gitlab.example.com', { ...body, kind: 'ssh' })).status, 400);
-  assert.equal((await call('PUT', '/git-credentials/gitlab.example.com', { ...body, username: '  ' })).status, 400);
-  assert.equal((await call('PUT', '/git-credentials/gitlab.example.com', { ...body, secret: '' })).status, 400);
-  assert.equal((await call('PUT', '/git-credentials/gitlab.example.com', { ...body, secret: 'a\nb' })).status, 400);
-  assert.equal((await call('PUT', '/git-credentials/gitlab.example.com', { kind: 'token', secret: 'x' })).status, 400);
+test('git logins: several per host, one of them the default; the secret never leaves the server', async () => {
+  assert.deepEqual((await call('GET', '/git-logins')).json, []);
+  const body = { host: 'GitLab.Example.com', username: ' me ', kind: 'token', secret: 'glpat-s3cr3t' };
+  assert.equal((await call('POST', '/git-logins', { ...body, host: 'bad_host' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { ...body, kind: 'ssh' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { ...body, username: '  ' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { ...body, secret: '' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { ...body, secret: 'a\nb' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { ...body, authorEmail: 'nobody' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { ...body, authorName: 'a\nb' })).status, 400);
+  assert.equal((await call('POST', '/git-logins', { kind: 'token', secret: 'x' })).status, 400);
 
-  const saved = await call('PUT', '/git-credentials/GitLab.Example.com', body);
-  assert.equal(saved.status, 200);
-  assert.equal(saved.json.length, 1);
-  const [c] = saved.json;
+  const saved = await call('POST', '/git-logins', body);
+  assert.equal(saved.status, 201);
+  const c = saved.json;
   assert.deepEqual(
-    { ...c, updatedAt: undefined },
-    { host: 'gitlab.example.com', username: 'me', kind: 'token', updatedAt: undefined, status: 'unknown', checkedAt: null, account: '', error: '', avatar: false },
-    'a new login has not been checked yet',
+    { ...c, id: undefined, createdAt: undefined, updatedAt: undefined },
+    {
+      id: undefined,
+      host: 'gitlab.example.com',
+      name: '',
+      username: 'me',
+      kind: 'token',
+      isDefault: true,
+      authorName: '',
+      authorEmail: '',
+      createdAt: undefined,
+      updatedAt: undefined,
+      status: 'unknown',
+      checkedAt: null,
+      account: '',
+      error: '',
+      avatar: false,
+    },
+    'the first login of a host is its default; a new login has not been checked yet',
   );
+  assert.match(c.id, /^\S+$/);
   assert.match(c.updatedAt, /^\d{4}-\d\d-\d\dT/);
   assert.ok(!JSON.stringify(saved.json).includes('s3cr3t'));
-  await call('PUT', '/git-credentials/codeberg.org', { username: 'u', kind: 'password', secret: 'pw' });
-  const listed = (await call('GET', '/git-credentials')).json;
-  assert.deepEqual(listed.map((x: any) => [x.host, x.kind]), [['codeberg.org', 'password'], ['gitlab.example.com', 'token']]);
+  assert.deepEqual((await call('GET', `/git-logins/${c.id}`)).json, c);
+  assert.equal((await call('GET', '/git-logins/missing')).status, 404);
+
+  // a second login for the same host: not the default unless asked
+  const work = (await call('POST', '/git-logins', { host: 'gitlab.example.com', name: ' Work ', username: 'me-work', kind: 'password', secret: 'pw', authorName: 'Me At Work', authorEmail: 'me@work.example' })).json;
+  assert.deepEqual([work.name, work.isDefault, work.authorName, work.authorEmail], ['Work', false, 'Me At Work', 'me@work.example']);
+  const cb = (await call('POST', '/git-logins', { host: 'codeberg.org', username: 'u', kind: 'password', secret: 'pw' })).json;
+  const listed = (await call('GET', '/git-logins')).json;
+  assert.deepEqual(listed.map((x: any) => [x.host, x.username, x.isDefault]), [['codeberg.org', 'u', true], ['gitlab.example.com', 'me', true], ['gitlab.example.com', 'me-work', false]]);
   assert.ok(!JSON.stringify(listed).includes('s3cr3t') && !JSON.stringify(listed).includes('"pw"'));
 
-  assert.deepEqual((await call('DELETE', '/git-credentials/gitlab.example.com')).json.map((x: any) => x.host), ['codeberg.org']);
-  assert.equal((await call('DELETE', '/git-credentials/bad_host')).status, 200, 'an invalid host deletes nothing');
-  assert.deepEqual((await call('DELETE', '/git-credentials/codeberg.org')).json, []);
+  // name and author change without the secret; the check stays. Another username or kind needs it.
+  const renamed = await call('PATCH', `/git-logins/${c.id}`, { name: 'Home', authorName: 'Me', authorEmail: 'me@home.example' });
+  assert.equal(renamed.status, 200);
+  assert.deepEqual([renamed.json.name, renamed.json.authorName, renamed.json.authorEmail, renamed.json.updatedAt], ['Home', 'Me', 'me@home.example', c.updatedAt]);
+  assert.equal((await call('PATCH', `/git-logins/${c.id}`, { username: 'other' })).status, 400, 'a new username needs its secret');
+  assert.equal((await call('PATCH', `/git-logins/${c.id}`, { kind: 'password' })).status, 400);
+  assert.equal((await call('PATCH', `/git-logins/${c.id}`, { host: 'github.com' })).status, 400, 'the host never changes');
+  assert.equal((await call('PATCH', `/git-logins/${c.id}`, { isDefault: false })).status, 400, 'a host keeps a default');
+  assert.equal((await call('PATCH', '/git-logins/missing', { name: 'x' })).status, 404);
+  const relogged = (await call('PATCH', `/git-logins/${c.id}`, { username: 'other', secret: 'glpat-2' })).json;
+  assert.equal(relogged.username, 'other');
+  assert.notEqual(relogged.updatedAt, c.updatedAt);
+
+  // the default moves to another login of the host; deleting it hands it on
+  assert.equal((await call('PATCH', `/git-logins/${work.id}`, { isDefault: true })).json.isDefault, true);
+  assert.equal((await call('GET', `/git-logins/${c.id}`)).json.isDefault, false);
+  const left = (await call('DELETE', `/git-logins/${work.id}`)).json;
+  assert.deepEqual(left.map((x: any) => [x.username, x.isDefault]), [['u', true], ['other', true]]);
+  assert.equal((await call('DELETE', '/git-logins/missing')).status, 200, 'nothing to delete');
+  await call('DELETE', `/git-logins/${c.id}`);
+  assert.deepEqual((await call('DELETE', `/git-logins/${cb.id}`)).json, []);
 });
 
 test('git logins: a check asks the host who the login is, and keeps the account picture in the hub', async () => {
   const json = (o: object) => ({ status: 200, body: JSON.stringify(o) });
-  const login = async (host: string) => (await call('GET', '/git-credentials')).json.find((x: any) => x.host === host);
-  const check = async (host: string) => {
-    const r = await call('POST', `/git-credentials/${host}/check`, {});
-    assert.equal(r.status, 200, JSON.stringify(r.json));
-    return r.json.find((x: any) => x.host === host);
+  // one login per host here: saving again replaces its login (as the sign-in sheet does)
+  const ids: Record<string, string> = {};
+  const save = async (host: string, b: object) => {
+    const r = ids[host] ? await call('PATCH', `/git-logins/${ids[host]}`, b) : await call('POST', '/git-logins', { host, ...b });
+    assert.ok(r.status === 200 || r.status === 201, JSON.stringify(r.json));
+    ids[host] = r.json.id;
   };
-  const avatar = (host: string) => raw(`/api/git-credentials/${host}/avatar`);
+  const login = async (host: string) => (await call('GET', `/git-logins/${ids[host]}`)).json;
+  const check = async (host: string) => {
+    const r = await call('POST', `/git-logins/${ids[host]}/check`, {});
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json;
+  };
+  const avatar = (host: string) => raw(`/api/git-logins/${ids[host] ?? 'missing'}/avatar`);
   try {
-    assert.equal((await call('POST', '/git-credentials/github.com/check', {})).status, 404, 'no login for the host');
+    assert.equal((await call('POST', '/git-logins/missing/check', {})).status, 404, 'no such login');
     assert.equal((await avatar('github.com')).status, 404);
 
     // GitHub: the public API host, a bearer token, the picture from another host — without the token
-    gitApi.routes['/api.github.com/user'] = (auth) => (auth === 'Bearer gho_good' ? json({ login: 'octocat', name: 'The Octocat', avatar_url: `${gitApiBase}/avatars.example/u/1.png` }) : { status: 401, body: '{"message":"Bad credentials"}' });
+    gitApi.routes['/api.github.com/user'] = (auth) => (auth === 'Bearer gho_good' ? json({ login: 'octocat', id: 583231, name: 'The Octocat', email: null, avatar_url: `${gitApiBase}/avatars.example/u/1.png` }) : { status: 401, body: '{"message":"Bad credentials"}' });
     gitApi.routes['/avatars.example/u/1.png'] = () => ({ status: 200, type: 'image/png', body: PNG });
-    await call('PUT', '/git-credentials/github.com', { username: 'someone', kind: 'token', secret: 'gho_good' });
+    await save('github.com', { username: 'someone', kind: 'token', secret: 'gho_good' });
     gitApi.seen.length = 0;
     const gh = await check('github.com');
     assert.deepEqual([gh.status, gh.account, gh.error, gh.avatar], ['ok', 'octocat', '', true]);
     assert.match(gh.checkedAt, /^\d{4}-\d\d-\d\dT/);
     assert.equal(gh.username, 'someone', 'the name git signs in with is not rewritten');
+    // the commit author comes from the account: its name, and the private no-reply address GitHub gives it
+    assert.deepEqual([gh.authorName, gh.authorEmail], ['The Octocat', '583231+octocat@users.noreply.github.com']);
     assert.deepEqual(gitApi.seen, [
       { path: '/api.github.com/user', auth: 'Bearer gho_good' },
       { path: '/avatars.example/u/1.png', auth: '' },
@@ -1612,20 +1664,24 @@ test('git logins: a check asks the host who the login is, and keeps the account 
     assert.deepEqual([revoked.status, revoked.account, revoked.avatar], ['failed', 'octocat', true]);
     assert.equal(revoked.error, 'github.com refused the login (401): the token is wrong, expired or revoked.');
     // a new login starts clean
-    await call('PUT', '/git-credentials/github.com', { username: 'someone', kind: 'token', secret: 'gho_new' });
+    await save('github.com', { username: 'someone', kind: 'token', secret: 'gho_new' });
     assert.deepEqual(await login('github.com').then((x) => [x.status, x.checkedAt, x.account, x.error, x.avatar]), ['unknown', null, '', '', false]);
     assert.equal((await avatar('github.com')).status, 404);
 
     // a GitLab of one's own: an uploaded picture is a path on the host, served only with the login
     gitApi.routes['/gitlab.corp.example/api/v4/user'] = (auth) => (auth === 'Bearer glpat-1' ? json({ username: 'r.denis', name: 'Denis', avatar_url: '/gitlab.corp.example/uploads/user/avatar/7/a.png' }) : { status: 401, body: '{}' });
     gitApi.routes['/gitlab.corp.example/uploads/user/avatar/7/a.png'] = (auth) => (auth === 'Bearer glpat-1' ? { status: 200, type: 'image/png', body: PNG } : { status: 302, body: '', headers: { location: '/users/sign_in' } });
-    await call('PUT', '/git-credentials/gitlab.corp.example', { username: 'r.denis', kind: 'token', secret: 'glpat-1' });
+    await save('gitlab.corp.example', { username: 'r.denis', kind: 'token', secret: 'glpat-1' });
     const gl = await check('gitlab.corp.example');
     assert.deepEqual([gl.status, gl.account, gl.avatar], ['ok', 'r.denis', true]);
+    assert.deepEqual([gl.authorName, gl.authorEmail], ['Denis', ''], 'no e-mail given: only the name');
+    // an author the person set is theirs: a check leaves it
+    await call('PATCH', `/git-logins/${ids['gitlab.corp.example']}`, { authorName: 'R. Denis', authorEmail: 'rd@corp.example' });
+    assert.deepEqual(await check('gitlab.corp.example').then((x) => [x.authorName, x.authorEmail]), ['R. Denis', 'rd@corp.example']);
     assert.equal((await avatar('gitlab.corp.example')).status, 200);
 
     // …and a password there: git may take it, the API doesn't — nothing is claimed either way
-    await call('PUT', '/git-credentials/gitlab.corp.example', { username: 'r.denis', kind: 'password', secret: 'hunter2' });
+    await save('gitlab.corp.example', { username: 'r.denis', kind: 'password', secret: 'hunter2' });
     const pw = await check('gitlab.corp.example');
     assert.equal(pw.status, 'unknown');
     assert.equal(pw.error, 'gitlab.corp.example doesn’t check passwords through its API: the login is checked by the first fetch or push.');
@@ -1633,7 +1689,7 @@ test('git logins: a check asks the host who the login is, and keeps the account 
     // a host by another name: GitLab's API is tried, then Gitea's (name and password there)
     gitApi.routes['/git.acme.example/api/v1/user'] = (auth) => (auth === `Basic ${Buffer.from('ann:pw1').toString('base64')}` ? json({ login: 'ann', avatar_url: `${gitApiBase}/git.acme.example/avatars/x` }) : { status: 401, body: '{}' });
     gitApi.routes['/git.acme.example/avatars/x'] = () => ({ status: 200, type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>' });
-    await call('PUT', '/git-credentials/git.acme.example', { username: 'ann', kind: 'password', secret: 'pw1' });
+    await save('git.acme.example', { username: 'ann', kind: 'password', secret: 'pw1' });
     gitApi.seen.length = 0;
     const gitea = await check('git.acme.example');
     assert.deepEqual([gitea.status, gitea.account, gitea.avatar], ['ok', 'ann', false], 'an SVG is not kept: it would be a document served from the hub');
@@ -1641,11 +1697,11 @@ test('git logins: a check asks the host who the login is, and keeps the account 
 
     // Bitbucket: the app password with the name
     gitApi.routes['/api.bitbucket.org/2.0/user'] = (auth) => (auth === `Basic ${Buffer.from('bb:app').toString('base64')}` ? json({ username: 'bb-user', display_name: 'B B', links: { avatar: { href: `${gitApiBase}/avatars.example/u/1.png` } } }) : { status: 401, body: '{}' });
-    await call('PUT', '/git-credentials/bitbucket.org', { username: 'bb', kind: 'password', secret: 'app' });
+    await save('bitbucket.org', { username: 'bb', kind: 'password', secret: 'app' });
     assert.deepEqual(await check('bitbucket.org').then((x) => [x.status, x.account, x.avatar]), ['ok', 'bb-user', true]);
 
     // nothing the hub knows answers there: said so, not called a failure
-    await call('PUT', '/git-credentials/plain.example', { username: 'u', kind: 'token', secret: 't' });
+    await save('plain.example', { username: 'u', kind: 'token', secret: 't' });
     const plain = await check('plain.example');
     assert.equal(plain.status, 'unknown');
     assert.equal(plain.error, 'plain.example has no API hubness knows: the login is checked by the first fetch or push.');
@@ -1658,7 +1714,175 @@ test('git logins: a check asks the host who the login is, and keeps the account 
     assert.deepEqual(await check('github.com').then((x) => [x.status, x.avatar]), ['ok', false]);
   } finally {
     for (const k of Object.keys(gitApi.routes)) delete gitApi.routes[k];
-    for (const h of ['github.com', 'gitlab.corp.example', 'git.acme.example', 'bitbucket.org', 'plain.example']) await call('DELETE', `/git-credentials/${h}`);
+    for (const id of Object.values(ids)) await call('DELETE', `/git-logins/${id}`);
+  }
+});
+
+function sh(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+}
+
+/** The project a clone job adds once git is done (a moment after the job's exit). */
+async function waitForProject(path: string): Promise<any> {
+  for (let i = 0; i < 200; i++) {
+    const p = (await call('GET', '/projects')).json.find((x: any) => x.path === path);
+    if (p) return p;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`no project at ${path}`);
+}
+
+test('git logins of projects and groups: per host, the project’s own → its group’s → the default; the author follows', async () => {
+  const project = (await call('POST', '/projects/new-repo', { name: 'login-pick' })).json;
+  sh(project.path, 'remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  sh(project.path, 'remote', 'add', 'mirror', 'git@gitlab.com:acme/app.git');
+  const group = (await call('POST', '/groups', { name: 'Acme logins', projectIds: [project.id] })).json;
+  const add = async (b: object) => (await call('POST', '/git-logins', { kind: 'token', secret: 't', ...b })).json;
+  const home = await add({ host: 'github.com', username: 'me', name: 'Home' });
+  const work = await add({ host: 'github.com', username: 'me-acme', name: 'Work', authorName: 'Me Acme', authorEmail: 'me@acme.example' });
+  const lab = await add({ host: 'gitlab.com', username: 'me' });
+  const url = `/projects/${project.id}/git-logins`;
+  try {
+    assert.deepEqual((await call('GET', url)).json, {
+      bindings: [],
+      effective: [
+        { host: 'github.com', loginId: home.id, agents: false, source: 'default', groupId: null },
+        { host: 'gitlab.com', loginId: lab.id, agents: false, source: 'default', groupId: null },
+      ],
+    });
+    assert.equal((await call('GET', '/projects/missing/git-logins')).status, 404);
+    assert.equal((await call('PUT', url, { bindings: [{ loginId: 'missing' }] })).status, 400);
+    assert.equal((await call('PUT', url, { bindings: [{ loginId: home.id }, { loginId: work.id }] })).status, 400, 'one login per host');
+    assert.equal((await call('PUT', url, { bindings: 'x' })).status, 400);
+
+    // the group's login is the project's, until the project picks its own
+    const g = await call('PUT', `/groups/${group.id}/git-logins`, { bindings: [{ loginId: work.id, agents: true }] });
+    assert.equal(g.status, 200);
+    assert.deepEqual(g.json.bindings, [{ host: 'github.com', loginId: work.id, agents: true }]);
+    assert.deepEqual(g.json.effective, [
+      { host: 'github.com', loginId: work.id, agents: true, source: 'group', groupId: group.id },
+      { host: 'gitlab.com', loginId: lab.id, agents: false, source: 'default', groupId: null },
+    ]);
+    assert.deepEqual((await call('GET', url)).json.effective[0], { host: 'github.com', loginId: work.id, agents: true, source: 'group', groupId: group.id });
+    // its author signs the commits of the repository from now on
+    assert.equal(sh(project.path, 'config', '--local', 'user.name'), 'Me Acme');
+    assert.equal(sh(project.path, 'config', '--local', 'user.email'), 'me@acme.example');
+
+    const own = await call('PUT', url, { bindings: [{ loginId: home.id }] });
+    assert.deepEqual(own.json.bindings, [{ host: 'github.com', loginId: home.id, agents: false }]);
+    assert.deepEqual(own.json.effective[0], { host: 'github.com', loginId: home.id, agents: false, source: 'project', groupId: null });
+    assert.equal(sh(project.path, 'config', '--local', 'user.name'), 'Me Acme', 'a login without an author leaves it as it is');
+
+    // a deleted login leaves its bindings: back to the group's, then the default
+    await call('DELETE', `/git-logins/${home.id}`);
+    assert.deepEqual((await call('GET', url)).json.bindings, []);
+    assert.equal((await call('GET', url)).json.effective[0].source, 'group');
+    await call('DELETE', `/git-logins/${work.id}`);
+    assert.deepEqual((await call('GET', url)).json.effective, [
+      { host: 'gitlab.com', loginId: lab.id, agents: false, source: 'default', groupId: null },
+      { host: 'github.com', loginId: null, agents: false, source: 'none', groupId: null },
+    ].sort((a, b) => a.host.localeCompare(b.host)));
+    assert.equal((await call('GET', '/groups/missing/git-logins')).status, 404);
+  } finally {
+    for (const l of (await call('GET', '/git-logins')).json) await call('DELETE', `/git-logins/${l.id}`);
+    await call('DELETE', `/groups/${group.id}`);
+  }
+});
+
+test('clone with a chosen git login: it clones, it stays the project’s login, pushes go with it and its author', async () => {
+  const root = join(tmp, 'git-http-clone');
+  const seed = join(tmp, 'git-http-seed');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', join(root, 'team.git')]);
+  makeRepo(seed, join(root, 'team.git'));
+  sh(seed, 'config', 'user.email', 's@example.com');
+  sh(seed, 'config', 'user.name', 'S');
+  writeFileSync(join(seed, 'README.md'), 'hi\n');
+  sh(seed, 'add', '-A');
+  sh(seed, 'commit', '-qm', 'first');
+  sh(seed, 'push', '-q', 'origin', 'main');
+  const { server, port } = await gitHttpServer(root, 'alice', 's3cret');
+  const remote = `http://127.0.0.1:${port}/team.git`;
+  const add = async (b: object) => (await call('POST', '/git-logins', { host: '127.0.0.1', kind: 'token', ...b })).json;
+  try {
+    const wrong = await add({ username: 'alice', secret: 'old', name: 'Old' });
+    const right = await add({ username: 'alice', secret: 's3cret', name: 'Alice', authorName: 'Alice Doe', authorEmail: 'alice@example.com' });
+    const other = (await call('POST', '/git-logins', { host: 'github.com', username: 'x', kind: 'token', secret: 'x' })).json;
+    assert.equal((await call('POST', '/projects/clone', { url: remote, loginId: 'missing' })).status, 404);
+    assert.equal((await call('POST', '/projects/clone', { url: remote, loginId: other.id })).status, 400, 'a login of another host');
+
+    // without a choice the host's default goes: refused
+    const refused = await call('POST', '/projects/clone', { url: remote, name: 'team-default' });
+    assert.equal((await readJob(refused.json.id, undefined, 30_000)).exit?.code !== 0, true);
+
+    const job = await call('POST', '/projects/clone', { url: remote, name: 'team-alice', loginId: right.id, cols: 100, rows: 30 });
+    assert.equal(job.status, 201);
+    const { exit, output } = await readJob(job.json.id, undefined, 30_000);
+    assert.equal(exit?.code, 0, output);
+    assert.ok(!output.includes('s3cret'));
+    const project = await waitForProject(join(projectsRoot, 'team-alice'));
+    const logins = (await call('GET', `/projects/${project.id}/git-logins`)).json;
+    assert.deepEqual(logins.bindings, [{ host: '127.0.0.1', loginId: right.id, agents: false }]);
+    assert.ok(!readFileSync(join(project.path, '.git/config'), 'utf8').includes('s3cret'), 'the secret is not in the repository');
+    for (let i = 0; i < 100 && !readFileSync(join(project.path, '.git/config'), 'utf8').includes('Alice Doe'); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sh(project.path, 'config', '--local', 'user.email'), 'alice@example.com');
+
+    // the Git panel commits as the login's author and pushes with the project's login, not the default
+    writeFileSync(join(project.path, 'b.txt'), 'b\n');
+    const committed = await call('POST', `/projects/${project.id}/git/commit`, { message: 'second', all: true });
+    assert.equal(committed.json.ok, true, committed.json.output);
+    assert.equal(sh(project.path, 'log', '-1', '--format=%an <%ae>'), 'Alice Doe <alice@example.com>');
+    const pushed = await call('POST', `/projects/${project.id}/git/push`, {});
+    assert.equal(pushed.json.ok, true, pushed.json.output);
+    assert.equal(sh(join(root, 'team.git'), 'log', '-1', '--format=%s', 'main'), 'second');
+    // the project's own login gone: the default (refused) — said so
+    await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [] });
+    const denied = await call('POST', `/projects/${project.id}/git/fetch`, {});
+    assert.deepEqual([denied.json.ok, denied.json.auth], [false, { host: '127.0.0.1', protocol: 'https', reason: 'rejected' }]);
+    await call('DELETE', `/git-logins/${wrong.id}`);
+  } finally {
+    server.close();
+    for (const l of (await call('GET', '/git-logins')).json) await call('DELETE', `/git-logins/${l.id}`);
+  }
+});
+
+test('git logins in a turn: only a binding marked for agents reaches the agent, for its host alone', async () => {
+  useFixture('claude-tool-turn.jsonl');
+  const project = (await call('POST', '/projects/new-repo', { name: 'login-turn' })).json;
+  assert.equal((await call('PUT', `/projects/${project.id}/environment`, { sandbox: false })).status, 200);
+  sh(project.path, 'remote', 'add', 'origin', 'https://gitlab.com/acme/turn.git');
+  const lastEnv = () => Object.fromEntries(readFileSync(join(tmp, 'claude-last-env'), 'utf8').split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  const turn = async () => {
+    const s = (await call('POST', '/sessions', { projectId: project.id, agent: { kind: 'claude-code' } })).json;
+    assert.equal((await call('POST', `/sessions/${s.id}/messages`, { text: 'hello' })).status, 200);
+    await waitFor(s.id, (x) => x.status === 'idle' && x.agentSessionId, 'the turn to finish');
+  };
+  const login = (await call('POST', '/git-logins', { host: 'gitlab.com', username: 'bot', kind: 'token', secret: 'glpat-agent', authorName: 'Bot', authorEmail: 'bot@acme.example' })).json;
+  try {
+    // the host's default is the hub's, not the agent's
+    await turn();
+    assert.equal(lastEnv().HUB_GIT_PASS_0, undefined);
+    assert.ok(!readFileSync(join(tmp, 'claude-last-env'), 'utf8').includes('glpat-agent'));
+    // the author is written before the agent starts
+    assert.equal(sh(project.path, 'config', '--local', 'user.name'), 'Bot');
+
+    await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [{ loginId: login.id, agents: false }] });
+    await turn();
+    assert.equal(lastEnv().HUB_GIT_PASS_0, undefined, 'bound, but not for agents');
+
+    await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [{ loginId: login.id, agents: true }] });
+    await turn();
+    const env = lastEnv();
+    assert.deepEqual([env.HUB_GIT_USER_0, env.HUB_GIT_PASS_0], ['bot', 'glpat-agent']);
+    const n = Number(env.GIT_CONFIG_COUNT);
+    const keys = Array.from({ length: n }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]).filter(([k]) => k?.startsWith('credential.'));
+    assert.deepEqual(keys.map(([k]) => k), ['credential.https://gitlab.com.helper', 'credential.https://gitlab.com.helper']);
+    assert.equal(keys[0]![1], '', 'the user’s own helpers for that host are cleared first');
+    assert.ok(!keys[1]![1]!.includes('glpat-agent'), 'the helper reads the secret from the environment');
+    const args = readFileSync(join(tmp, 'claude-last-args'), 'utf8');
+    assert.ok(args.includes('## Git logins') && args.includes('- gitlab.com — as `bot`'), 'the agent is told');
+    assert.ok(!args.includes('glpat-agent'), 'never in the arguments');
+  } finally {
+    await call('DELETE', `/git-logins/${login.id}`);
   }
 });
 
@@ -2050,22 +2274,36 @@ test('SSH connections: generated and imported keys, bindings, the private key st
 });
 
 test('git logins: sign-in with the GitHub CLI saves its token and drops its config', async () => {
-  assert.equal((await call('POST', '/git-credentials/bad_host/gh-login', {})).status, 400);
-  const started = await call('POST', '/git-credentials/github.com/gh-login', { cols: 80, rows: 24 });
-  assert.equal(started.status, 201);
-  const { output, exit } = await readJob(started.json.id);
-  assert.equal(exit?.code, 0);
+  assert.equal((await call('POST', '/git-logins/gh-login', { host: 'bad_host' })).status, 400);
+  const signIn = async (body: object = {}) => {
+    const started = await call('POST', '/git-logins/gh-login', { host: 'github.com', cols: 80, rows: 24, ...body });
+    assert.equal(started.status, 201);
+    const job = await readJob(started.json.id);
+    assert.equal(job.exit?.code, 0);
+    return job.output;
+  };
+  const output = await signIn();
   assert.match(output, /ABCD-1234/);
   assert.match(output, /github\.com\/login\/device/);
   const args = readFileSync(join(voiceBin, 'gh-args'), 'utf8');
   assert.match(args, /--hostname github\.com/);
   assert.match(args, /--insecure-storage/, 'the token stays out of the system keyring');
   assert.match(args, /--git-protocol ssh --skip-ssh-key/, 'gh keeps away from the git config');
-  const list = (await call('GET', '/git-credentials')).json;
-  assert.deepEqual(list.map((c: any) => [c.host, c.username, c.kind]), [['github.com', 'octocat', 'token']]);
+  const list = (await call('GET', '/git-logins')).json;
+  assert.deepEqual(list.map((c: any) => [c.host, c.username, c.kind, c.isDefault]), [['github.com', 'octocat', 'token', true]]);
   assert.ok(!existsSync(join(tmp, 'data', 'gh', 'config')), 'the throwaway gh config is removed');
   assert.ok(!output.includes('gho_fake'), 'the token never shows in the output');
-  await call('DELETE', '/git-credentials/github.com');
+  // the same account again renews its login instead of adding one
+  await call('PATCH', `/git-logins/${list[0].id}`, { name: 'Mine' });
+  await signIn();
+  const again = (await call('GET', '/git-logins')).json;
+  assert.deepEqual(again.map((c: any) => [c.id, c.name]), [[list[0].id, 'Mine']]);
+  assert.notEqual(again[0].updatedAt, list[0].updatedAt);
+  // …and the login asked for is the one renewed, whatever its name
+  const other = (await call('POST', '/git-logins', { host: 'github.com', username: 'someone-else', kind: 'token', secret: 'x' })).json;
+  await signIn({ loginId: other.id });
+  assert.equal((await call('GET', `/git-logins/${other.id}`)).json.username, 'octocat');
+  for (const c of (await call('GET', '/git-logins')).json) await call('DELETE', `/git-logins/${c.id}`);
 });
 
 test('new empty repository in the projects folder or a group folder', async () => {

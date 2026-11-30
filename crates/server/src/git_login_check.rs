@@ -15,7 +15,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use hubness_core::{GitCredentialInfo, GitCredentialKind};
+use hubness_core::{GitLoginInfo, GitLoginKind};
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -23,14 +23,14 @@ use serde_json::Value;
 use crate::AppState;
 use crate::db::now;
 use crate::error::{ApiResult, HttpError};
-use crate::git_auth::{self, normalize_host};
+use crate::git_auth;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_AVATAR: usize = 512 * 1024;
 
 pub struct Login {
     pub username: String,
-    pub kind: GitCredentialKind,
+    pub kind: GitLoginKind,
     pub secret: String,
 }
 
@@ -102,7 +102,7 @@ fn probes_with(base: Option<&str>, host: &str, l: &Login) -> Vec<Probe> {
     let gitea = Probe {
         api: Api::Gitea,
         url: format!("{}/api/v1/user", root(host)),
-        headers: vec![("authorization", if l.kind == GitCredentialKind::Token { format!("token {}", l.secret) } else { basic(l) })],
+        headers: vec![("authorization", if l.kind == GitLoginKind::Token { format!("token {}", l.secret) } else { basic(l) })],
     };
     if host == "github.com" {
         return vec![github(root("api.github.com"))];
@@ -126,9 +126,22 @@ fn probes_with(base: Option<&str>, host: &str, l: &Login) -> Vec<Probe> {
     vec![gitlab, gitea, github(format!("{}/api/v3", root(host)))]
 }
 
-/// The account in a "who am I" answer: its name on the host and its picture.
-pub fn account(api: Api, body: &Value) -> Option<(String, String)> {
-    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+/// The account in a "who am I" answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// Its name on the host.
+    pub name: String,
+    pub avatar_url: String,
+    /// The commit author it suggests: its display name and e-mail (on GitHub the private
+    /// no-reply address when the e-mail is hidden).
+    pub author_name: String,
+    pub author_email: String,
+}
+
+/// The account in a "who am I" answer: its name on the host, its picture and the author it
+/// suggests (the same as `account` in git-login-check.ts).
+pub fn account(api: Api, body: &Value, host: &str) -> Option<Account> {
+    let s = |v: &Value| crate::git_providers::js_trim(v.as_str().unwrap_or("")).to_string();
     let first = |keys: &[&str]| keys.iter().map(|k| s(&body[*k])).find(|v| !v.is_empty()).unwrap_or_default();
     if !body.is_object() {
         return None;
@@ -141,8 +154,45 @@ pub fn account(api: Api, body: &Value) -> Option<(String, String)> {
     if name.is_empty() {
         return None;
     }
-    let avatar = if api == Api::Bitbucket { s(&body["links"]["avatar"]["href"]) } else { s(&body["avatar_url"]) };
-    Some((name.chars().take(200).collect(), avatar))
+    let (author_name, author_email) = match api {
+        Api::Github => {
+            let email = s(&body["email"]);
+            let id = body["id"].as_i64().map(|i| i.to_string()).or_else(|| body["id"].as_f64().map(|f| f.to_string()));
+            let email = match (email.is_empty(), id) {
+                (false, _) => email,
+                (true, Some(id)) if !host.is_empty() => format!("{id}+{name}@users.noreply.{host}"),
+                _ => String::new(),
+            };
+            (s(&body["name"]), email)
+        }
+        Api::Gitlab => (s(&body["name"]), first(&["commit_email", "public_email", "email"])),
+        Api::Gitea => (s(&body["full_name"]), s(&body["email"])),
+        Api::Bitbucket => (s(&body["display_name"]), String::new()),
+    };
+    let one = |v: String, max: usize| -> String { if v.contains(['\r', '\n', '\0']) { String::new() } else { take16(&v, max) } };
+    let email = one(author_email, 254);
+    let author_name = one(if author_name.is_empty() { name.clone() } else { author_name }, 200);
+    let avatar_url = if api == Api::Bitbucket { s(&body["links"]["avatar"]["href"]) } else { s(&body["avatar_url"]) };
+    Some(Account {
+        name: take16(&name, 200),
+        avatar_url,
+        author_name,
+        author_email: if git_auth::email_shape(&email) { email } else { String::new() },
+    })
+}
+
+/// The first `max` UTF-16 units (JS `slice(0, max)`), never splitting a character.
+fn take16(s: &str, max: usize) -> String {
+    let mut n = 0;
+    let mut out = String::new();
+    for c in s.chars() {
+        n += c.len_utf16();
+        if n > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A picture the hub keeps: an image type (no SVG — a document that can carry scripts, and it
@@ -164,6 +214,8 @@ pub struct CheckResult {
     pub error: String,
     pub account: String,
     pub avatar: Option<Option<Avatar>>,
+    /// The account's own name and e-mail: the commit author when the login has none yet.
+    pub author: Option<(String, String)>,
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -211,7 +263,7 @@ async fn avatar(client: &reqwest::Client, base: Option<&str>, host: &str, probe:
 pub async fn check_login(host: &str, l: &Login) -> CheckResult {
     let base = hook();
     let base = base.as_deref();
-    let none = |status, error: String| CheckResult { status, error, account: String::new(), avatar: None };
+    let none = |status, error: String| CheckResult { status, error, account: String::new(), avatar: None, author: None };
     let client = match client() {
         Ok(c) => c,
         Err(e) => return none("unknown", format!("Can’t reach {host}: {e}")),
@@ -241,14 +293,20 @@ pub async fn check_login(host: &str, l: &Login) -> CheckResult {
             continue;
         }
         let Ok(body) = res.json::<Value>().await else { continue };
-        let Some((name, avatar_url)) = account(probe.api, &body) else { continue };
-        let picture = if avatar_url.is_empty() { None } else { avatar(&client, base, host, &probe, &avatar_url).await };
-        return CheckResult { status: "ok", error: String::new(), account: name, avatar: Some(picture) };
+        let Some(who) = account(probe.api, &body, host) else { continue };
+        let picture = if who.avatar_url.is_empty() { None } else { avatar(&client, base, host, &probe, &who.avatar_url).await };
+        return CheckResult {
+            status: "ok",
+            error: String::new(),
+            account: who.name,
+            avatar: Some(picture),
+            author: Some((who.author_name, who.author_email)),
+        };
     }
     // a refusal keeps the picture: it is still that account, it only has to sign in again
     if refused != 0 {
         // the APIs take tokens; a password that git itself accepts can't be checked this way
-        if l.kind == GitCredentialKind::Password {
+        if l.kind == GitLoginKind::Password {
             return none(
                 "unknown",
                 format!("{host} doesn’t check passwords through its API: the login is checked by the first fetch or push."),
@@ -264,50 +322,55 @@ pub async fn check_login(host: &str, l: &Login) -> CheckResult {
 
 /// Remember a check. Who it is stays known when the host refuses or can't be asked: it is
 /// still that account.
-fn store(db: &Connection, host: &str, r: &CheckResult) -> rusqlite::Result<()> {
+fn store(db: &Connection, id: &str, r: &CheckResult) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE git_credentials SET check_status = ?, checked_at = ?, check_error = ?, account = CASE WHEN ? != '' THEN ? ELSE account END WHERE host = ?",
-        params![r.status, now(), r.error, r.account, r.account, host],
+        "UPDATE git_logins SET check_status = ?, checked_at = ?, check_error = ?, account = CASE WHEN ? != '' THEN ? ELSE account END WHERE id = ?",
+        params![r.status, now(), r.error, r.account, r.account, id],
     )?;
     if let Some(avatar) = &r.avatar {
         let (data, kind) = match avatar {
             Some(a) => (Some(a.data.as_slice()), a.content_type.as_str()),
             None => (None, ""),
         };
-        db.execute("UPDATE git_credentials SET avatar = ?, avatar_type = ? WHERE host = ?", params![data, kind, host])?;
+        db.execute("UPDATE git_logins SET avatar = ?, avatar_type = ? WHERE id = ?", params![data, kind, id])?;
+    }
+    // the author is the person's to set: only an empty one is filled
+    if let Some((name, email)) = &r.author
+        && (!name.is_empty() || !email.is_empty())
+    {
+        db.execute(
+            "UPDATE git_logins SET author_name = ?, author_email = ? WHERE id = ? AND author_name = '' AND author_email = ''",
+            params![name, email, id],
+        )?;
     }
     Ok(())
 }
 
-/// `POST /git-credentials/:host/check`: check the stored login and remember the answer.
-pub async fn check_route(State(s): State<AppState>, UrlPath(host): UrlPath<String>) -> ApiResult<Json<Vec<GitCredentialInfo>>> {
-    let missing = || HttpError::not_found("No login for this host");
-    let host = normalize_host(&host).ok_or_else(missing)?;
+/// `POST /git-logins/:id/check`: check the stored login and remember the answer.
+pub async fn check_route(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Json<GitLoginInfo>> {
     // the database is not held while the host is asked
-    let (login, updated_at) = {
+    let (host, login, updated_at) = {
         let db = s.db()?;
-        let row = git_auth::rows(&db)?.into_iter().find(|r| r.host == host).ok_or_else(missing)?;
+        let row = git_auth::login_or_404(&db, &id)?;
         let secret = git_auth::secret_of(&s.config().data_dir, &row)?
             .ok_or_else(|| HttpError::new(409, "The stored login can’t be decrypted (the secret key changed): save it again"))?;
-        (Login { username: row.username, kind: git_auth::kind_of(&row.kind), secret }, row.updated_at)
+        (row.host, Login { username: row.username, kind: git_auth::kind_of(&row.kind), secret }, row.updated_at)
     };
     let result = check_login(&host, &login).await;
     let db = s.db()?;
     // the login may have been replaced or removed while the host was thinking
-    if git_auth::rows(&db)?.iter().any(|r| r.host == host && r.updated_at == updated_at) {
-        store(&db, &host, &result)?;
+    if git_auth::get(&db, &id)?.is_some_and(|r| r.updated_at == updated_at) {
+        store(&db, &id, &result)?;
     }
-    Ok(Json(git_auth::list(&db)?))
+    Ok(Json(git_auth::login_info(&db, &id)?))
 }
 
-/// `GET /git-credentials/:host/avatar`: an image and nothing else, whatever the host sent.
-pub async fn avatar_route(State(s): State<AppState>, UrlPath(host): UrlPath<String>) -> ApiResult<Response> {
+/// `GET /git-logins/:id/avatar`: an image and nothing else, whatever the host sent.
+pub async fn avatar_route(State(s): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
     let missing = || HttpError::not_found("No picture");
-    let host = normalize_host(&host).ok_or_else(missing)?;
     let found: Option<(Option<Vec<u8>>, String)> = {
         let db = s.db()?;
-        db.query_row("SELECT avatar, avatar_type FROM git_credentials WHERE host = ?", [&host], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?
+        db.query_row("SELECT avatar, avatar_type FROM git_logins WHERE id = ?", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
     };
     let Some((Some(data), kind)) = found else { return Err(missing()) };
     let content_type = HeaderValue::from_str(&kind).map_err(|_| missing())?;
@@ -328,12 +391,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn login(kind: GitCredentialKind) -> Login {
+    fn login(kind: GitLoginKind) -> Login {
         Login { username: "ann".into(), kind, secret: "s3".into() }
     }
 
     fn urls(base: Option<&str>, host: &str) -> Vec<(Api, String)> {
-        probes_with(base, host, &login(GitCredentialKind::Token)).into_iter().map(|p| (p.api, p.url)).collect()
+        probes_with(base, host, &login(GitLoginKind::Token)).into_iter().map(|p| (p.api, p.url)).collect()
     }
 
     #[test]
@@ -363,30 +426,48 @@ mod tests {
     fn the_login_is_sent_the_way_each_api_takes_it() {
         let auth = |host: &str, kind| probes_with(None, host, &login(kind)).into_iter().map(|p| p.headers[0].1.clone()).collect::<Vec<_>>();
         let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("ann:s3"));
-        assert_eq!(auth("github.com", GitCredentialKind::Token), ["Bearer s3"]);
-        assert_eq!(auth("gitlab.com", GitCredentialKind::Password), ["Bearer s3"], "GitLab's API takes tokens only");
-        assert_eq!(auth("codeberg.org", GitCredentialKind::Token), ["token s3"]);
-        assert_eq!(auth("codeberg.org", GitCredentialKind::Password), std::slice::from_ref(&basic));
-        assert_eq!(auth("bitbucket.org", GitCredentialKind::Password), std::slice::from_ref(&basic));
-        assert_eq!(auth("git.acme.example", GitCredentialKind::Password), ["Bearer s3".to_string(), basic, "Bearer s3".to_string()]);
+        assert_eq!(auth("github.com", GitLoginKind::Token), ["Bearer s3"]);
+        assert_eq!(auth("gitlab.com", GitLoginKind::Password), ["Bearer s3"], "GitLab's API takes tokens only");
+        assert_eq!(auth("codeberg.org", GitLoginKind::Token), ["token s3"]);
+        assert_eq!(auth("codeberg.org", GitLoginKind::Password), std::slice::from_ref(&basic));
+        assert_eq!(auth("bitbucket.org", GitLoginKind::Password), std::slice::from_ref(&basic));
+        assert_eq!(auth("git.acme.example", GitLoginKind::Password), ["Bearer s3".to_string(), basic, "Bearer s3".to_string()]);
     }
 
     #[test]
     fn the_account_is_read_from_each_apis_answer() {
+        let pair = |a: Option<Account>| a.map(|a| (a.name, a.avatar_url));
         let gh = json!({ "login": "octocat", "name": "The Octocat", "avatar_url": "https://a/1.png" });
-        assert_eq!(account(Api::Github, &gh), Some(("octocat".into(), "https://a/1.png".into())));
+        assert_eq!(pair(account(Api::Github, &gh, "")), Some(("octocat".into(), "https://a/1.png".into())));
         assert_eq!(
-            account(Api::Gitlab, &json!({ "username": "r.denis", "avatar_url": "/uploads/a.png" })),
+            pair(account(Api::Gitlab, &json!({ "username": "r.denis", "avatar_url": "/uploads/a.png" }), "")),
             Some(("r.denis".into(), "/uploads/a.png".into()))
         );
-        assert_eq!(account(Api::Gitlab, &gh), None, "GitLab names the account `username`");
-        assert_eq!(account(Api::Gitea, &json!({ "username": "ann" })), Some(("ann".into(), String::new())));
+        assert_eq!(account(Api::Gitlab, &gh, ""), None, "GitLab names the account `username`");
+        assert_eq!(pair(account(Api::Gitea, &json!({ "username": "ann" }), "")), Some(("ann".into(), String::new())));
         let bb = json!({ "display_name": "B B", "nickname": "bb", "links": { "avatar": { "href": "https://b/a" } } });
-        assert_eq!(account(Api::Bitbucket, &bb), Some(("bb".into(), "https://b/a".into())));
+        assert_eq!(pair(account(Api::Bitbucket, &bb, "")), Some(("bb".into(), "https://b/a".into())));
         for junk in [json!(null), json!([]), json!("x"), json!({}), json!({ "login": 5 }), json!({ "login": "" })] {
-            assert_eq!(account(Api::Github, &junk), None, "{junk}");
+            assert_eq!(account(Api::Github, &junk, ""), None, "{junk}");
         }
-        assert_eq!(account(Api::Github, &json!({ "login": "é".repeat(300) })).unwrap().0.chars().count(), 200);
+        assert_eq!(account(Api::Github, &json!({ "login": "é".repeat(300) }), "").unwrap().name.chars().count(), 200);
+    }
+
+    #[test]
+    fn the_account_suggests_a_commit_author() {
+        let author = |api, body: Value, host| account(api, &body, host).map(|a| (a.author_name, a.author_email)).unwrap();
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            author(Api::Github, json!({ "login": "octocat", "id": 583231, "name": "The Octocat", "email": null }), "github.com"),
+            s("The Octocat", "583231+octocat@users.noreply.github.com")
+        );
+        assert_eq!(author(Api::Github, json!({ "login": "o", "id": 1, "email": "o@x.io" }), "github.com"), s("o", "o@x.io"));
+        assert_eq!(
+            author(Api::Gitlab, json!({ "username": "d", "name": "Denis", "public_email": "", "commit_email": "d@c.io" }), "gl"),
+            s("Denis", "d@c.io")
+        );
+        assert_eq!(author(Api::Gitea, json!({ "login": "ann", "full_name": "Ann", "email": "not mail" }), "g"), s("Ann", ""));
+        assert_eq!(author(Api::Bitbucket, json!({ "username": "bb", "display_name": "B B" }), "b"), s("B B", ""));
     }
 
     #[test]

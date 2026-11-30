@@ -10,7 +10,7 @@ import { t } from '../i18n';
 import { DiffView } from './DiffView';
 import { FileIcon } from './FileIcon';
 import { FileViewer } from './FileViewer';
-import { GitAuthNotice, GitLoginSheet } from './GitLogin';
+import { GitAuthNotice, GitAuthSheet } from './GitLogin';
 import type { Tool } from './RepoWorkspace';
 import { SessionsTool } from './SessionsTool';
 import { Button, ErrorLine, Spinner, TopBar } from './ui';
@@ -313,11 +313,12 @@ function RepoChanges({
           <p className="px-4 py-6 text-center text-sm text-muted">{t('mobile.noGit')}</p>
         )}
       </div>
-      <GitLoginSheet
-        open={login}
-        host={auth?.host}
+      <GitAuthSheet
+        open={login && Boolean(auth?.host)}
+        projectId={repo.id}
+        host={auth?.host ?? ''}
         onClose={() => setLogin(false)}
-        onSaved={() => {
+        onDone={() => {
           setLogin(false);
           setAuth(null);
         }}

@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { agentWrap, runtimeOf } from './environments.ts';
 import { secretEnv } from './secrets.ts';
 import { sessionSetup, untestedSsh, type Owner, type SessionSsh } from './ssh.ts';
+import { agentGitAccess } from './git-auth.ts';
+import { syncAuthorSync } from './git.ts';
 
 /**
  * A running agent process. `answered`: the agent has finished its turn (a `result`) but the
@@ -116,6 +118,10 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
   const turn: ActiveTurn = { handle: null as unknown as RunHandle, answered: false, retired: false };
   const feed = turnFeed(sessionId, turn);
   const ssh = turnSsh(scope.owners, sessionId);
+  // the logins of the project's bindings marked for agents; the bound author signs the agent's commits
+  const gitAccess = agentGitAccess(scope.owners);
+  for (const p of scope.project ? [scope.project] : scope.members) syncAuthorSync(p.path, p.id);
+  const context = [scope.context, ssh.session?.context, gitAccess.context].filter(Boolean).join('\n\n') || null;
   const ctx: RunContext = {
     session,
     cwd,
@@ -124,9 +130,9 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
     attachments,
     // a group session sees exactly the member repositories (real paths, not symlinks)
     extraDirs: scope.group ? scope.members.map((p) => p.path) : [],
-    systemPrompt: sessionSystemPrompt(sessionInstructions(), ssh.session ? [scope.context, ssh.session.context].filter(Boolean).join('\n\n') : scope.context),
+    systemPrompt: sessionSystemPrompt(sessionInstructions(), context),
     mcpServers: [hubMcp(sessionId)],
-    env: { ...(scope.project && runtimeOf(scope.project).shareSecretsWithAgents ? secretEnv(scope.project.id) : {}), ...(ssh.session?.env ?? {}) },
+    env: { ...(scope.project && runtimeOf(scope.project).shareSecretsWithAgents ? secretEnv(scope.project.id) : {}), ...(ssh.session?.env ?? {}), ...gitAccess.env },
     wrap: sshWrap(scope.wrap, ssh.session),
     ...feed,
     setAgentSessionId(id) {

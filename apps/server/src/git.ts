@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GitBranch, GitCommit, GitFile, GitLogResponse, GitOpResult, GitRepoState, GitStash, GitStatus } from '@hubness/shared';
 import { childEnv } from './config.ts';
-import { authProblem, gitAuthFor } from './git-auth.ts';
+import { authorFor, authProblem, gitAuthFor } from './git-auth.ts';
 import { parseRemote } from './git-providers.ts';
 import { shq } from './proc.ts';
 
@@ -68,10 +68,43 @@ async function networkArgs(cwd: string): Promise<string[]> {
   return [...args, '-c', `core.sshCommand=${ssh || (process.env.GIT_SSH ? shq(process.env.GIT_SSH) : 'ssh')}`];
 }
 
-/** Fetch / pull / push: with the stored logins of the remotes' hosts; an access refusal is recognised. */
-async function networkOp(cwd: string, args: string[]): Promise<GitOpResult> {
+/** Hosts of all remotes (https and ssh), each once. */
+export async function remoteHosts(cwd: string): Promise<string[]> {
+  return [...new Set((await remoteUrls(cwd)).map((u) => parseRemote(u)?.host).filter((h): h is string => Boolean(h)))];
+}
+
+/**
+ * The commit author of the login the project pushes `origin` with (see authorFor), written to
+ * the repository's own config when it differs: commits from the Git panel, the agent and the
+ * terminal all carry it. Without such a login (or with an empty author) nothing is touched.
+ */
+export async function syncAuthor(cwd: string, projectId: string | null): Promise<void> {
+  syncAuthorSync(cwd, projectId);
+}
+
+/** syncAuthor for a start that can't wait (an agent turn): a few quick `git config` calls. */
+export function syncAuthorSync(cwd: string, projectId: string | null): void {
+  const run = (args: string[]) => {
+    try {
+      return execFileSync('git', [...SAFE_GIT_ARGS, ...args], { cwd, env: { ...childEnv(), LC_ALL: 'C' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 });
+    } catch {
+      return '';
+    }
+  };
+  const urls = run(['config', '--get-regexp', '^remote\\..*\\.url$']).split('\n').filter(Boolean);
+  const origin = urls.find((l) => l.startsWith('remote.origin.url ')) ?? urls[0];
+  const host = origin ? parseRemote(origin.slice(origin.indexOf(' ') + 1).trim())?.host : null;
+  const author = host ? authorFor(projectId ? { project: projectId } : null, host) : null;
+  if (!author) return;
+  for (const [key, value] of [['user.name', author.name], ['user.email', author.email]] as const) {
+    if (value && run(['config', '--local', '--get', key]).trim() !== value) run(['config', '--local', key, value]);
+  }
+}
+
+/** Fetch / pull / push: with the logins the project uses for the remotes' hosts; an access refusal is recognised. */
+async function networkOp(cwd: string, args: string[], projectId: string | null): Promise<GitOpResult> {
   const urls = await remoteUrls(cwd);
-  const auth = gitAuthFor(urls);
+  const auth = gitAuthFor(urls, projectId ? { project: projectId } : null);
   const res = op(await git(cwd, [...(await networkArgs(cwd)), ...auth.args, ...args], 120_000, auth.env));
   if (res.ok) return res;
   const hosts = [...new Set(urls.map((u) => parseRemote(u)?.host).filter((h): h is string => Boolean(h)))];
@@ -233,16 +266,17 @@ const bad = (what: string): GitOpResult => ({ ok: false, output: `Invalid ${what
 const CONTINUE: Record<GitRepoState, string> = { merge: 'merge', rebase: 'rebase', 'cherry-pick': 'cherry-pick', revert: 'revert' };
 
 export const ops = {
-  fetch: (cwd: string) => networkOp(cwd, ['fetch', '--all', '--prune']),
-  pull: (cwd: string) => networkOp(cwd, ['pull', '--ff-only']),
-  async push(cwd: string) {
+  fetch: (cwd: string, projectId: string | null = null) => networkOp(cwd, ['fetch', '--all', '--prune'], projectId),
+  pull: (cwd: string, projectId: string | null = null) => networkOp(cwd, ['pull', '--ff-only'], projectId),
+  async push(cwd: string, projectId: string | null = null) {
     const st = await status(cwd);
     if (!st.branch) return { ok: false, output: 'Detached HEAD — nothing to push' };
-    if (st.upstream) return networkOp(cwd, ['push']);
-    return networkOp(cwd, ['push', '-u', 'origin', st.branch]);
+    if (st.upstream) return networkOp(cwd, ['push'], projectId);
+    return networkOp(cwd, ['push', '-u', 'origin', st.branch], projectId);
   },
-  async commit(cwd: string, message: string, all: boolean) {
+  async commit(cwd: string, message: string, all: boolean, projectId: string | null = null) {
     if (!message.trim()) return { ok: false, output: 'Empty commit message' };
+    await syncAuthor(cwd, projectId);
     if (all) {
       const a = await git(cwd, ['add', '-A']);
       if (a.code !== 0) return op(a);

@@ -79,7 +79,7 @@ v4): it is a development server, and its sandbox does not keep an agent away fro
 | Manifest | `GET/POST /projects/:id/manifest`, manifest section of the agent context | done |
 | Projects | `GET /projects/:id` (repo info, provider links, languages), `POST /projects/new-repo`, `GET /groups/:id/context`, background repo-meta refresh on `GET /projects` | done |
 | Projects | `POST /projects/clone` (a terminal job with the stored host login; the project appears after a successful clone) | done |
-| Git logins | `GET /git-credentials`, `PUT/DELETE /git-credentials/:host` (same encrypted rows as TS), credential helper `hubness git-credential-helper` for fetch/pull/push | done |
+| Git logins | `GET/POST /git-logins`, `GET/PATCH/DELETE /git-logins/:id`, `…/check`, `…/avatar`, `POST /git-logins/gh-login`, `GET/PUT /projects/:id/git-logins` and `/groups/:id/git-logins` (several logins per host, one default; same encrypted rows as TS), credential helper `hubness git-credential-helper` for fetch/pull/push/clone, agent access through `GIT_CONFIG_*` for bindings marked `agents`, the bound login's commit author written to the repository | done |
 | Sessions | list, create (no prompt), detail, patch, delete, archive/restore, empty archive, events, pane, stop, `GET /sessions/:id/stream`, `GET /stream` | done |
 | Runtime | messages, prompt on create, approvals, stop, title from the first message, run logs, restart recovery | done |
 | Sandbox | bubblewrap wrap for project/group agent runs (same hidden paths as TS) | done |
