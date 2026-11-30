@@ -1,6 +1,6 @@
 import { appendFileSync, createWriteStream, mkdirSync, type WriteStream } from 'node:fs';
 import { join } from 'node:path';
-import type { ApprovalDecision, Attachment, HubEvent, Session, SessionStatus } from '@hubness/shared';
+import type { ApprovalDecision, Attachment, HubEvent, Project, ProjectGroup, Session, SessionStatus } from '@hubness/shared';
 import { bus } from './bus.ts';
 import { HttpError } from './errors.ts';
 import { config } from './config.ts';
@@ -99,44 +99,193 @@ function hubMcp(sessionId: string): McpServerSpec {
   };
 }
 
+/** Start a turn: record the user message, launch the agent, return the updated session. */
 export function sendMessage(sessionId: string, text: string, attachments: Attachment[] = []): Session {
-  let session = sessions.get(sessionId);
+  let session = acceptMessage(sessionId, text, attachments);
+  session = titled(session, text, attachments);
+  if (session.projectId) projects.touch(session.projectId);
+  if (session.groupId) groups.touch(session.groupId);
+
+  const cwd = sessionCwd(session);
+  const scope = turnScope(session, cwd);
+  // after a chat is moved into a project, the agent gets a conversation summary (once)
+  const handoff = sessions.getHandoff(sessionId);
+  if (handoff) sessions.setHandoff(sessionId, null);
+  const log = openTurnLog(sessionId);
+  // this turn's place among the running ones (the handle comes once the agent starts)
+  const turn: ActiveTurn = { handle: null as unknown as RunHandle, answered: false, retired: false };
+  const feed = turnFeed(sessionId, turn);
+  const ssh = turnSsh(scope.owners, sessionId);
+  const ctx: RunContext = {
+    session,
+    cwd,
+    // the agent is told where attached files are; images also go to the model directly (adapters)
+    prompt: (handoff ? `${handoff}\n${text}` : text) + attachmentsNote(attachments),
+    attachments,
+    // a group session sees exactly the member repositories (real paths, not symlinks)
+    extraDirs: scope.group ? scope.members.map((p) => p.path) : [],
+    systemPrompt: sessionSystemPrompt(sessionInstructions(), ssh.session ? [scope.context, ssh.session.context].filter(Boolean).join('\n\n') : scope.context),
+    mcpServers: [hubMcp(sessionId)],
+    env: { ...(scope.project && runtimeOf(scope.project).shareSecretsWithAgents ? secretEnv(scope.project.id) : {}), ...(ssh.session?.env ?? {}) },
+    wrap: sshWrap(scope.wrap, ssh.session),
+    ...feed,
+    setAgentSessionId(id) {
+      if (turn.retired || session.agentSessionId === id) return;
+      session = sessions.update(sessionId, { agentSessionId: id })!;
+    },
+    history: () => events.list(sessionId),
+    raw: log.raw,
+  };
+
+  feed.put(`u:${Date.now()}`, { kind: 'user', text, ...(attachments.length ? { attachments } : {}) });
+  log.raw(JSON.stringify({ hub: 'user', ts: new Date().toISOString(), text, attachments: attachments.map((a) => a.path) }));
+  for (const [tag, level, notice] of ssh.notices) feed.put(`${tag}:${Date.now()}`, { kind: 'notice', level, text: notice });
+  setSessionStatus(sessionId, 'running');
+
+  return launch(sessionId, session.agent.kind, ctx, turn, () => {
+    log.close();
+    // the process is gone: its ssh-agent and config go away
+    ssh.session?.dispose();
+  });
+}
+
+/** The session exists, is not busy and the message is not empty; a lingering previous turn is retired. */
+function acceptMessage(sessionId: string, text: string, attachments: Attachment[]): Session {
+  const session = sessions.get(sessionId);
   if (!session) throw new HttpError(404, 'Session not found');
   if (isActive(sessionId)) throw new HttpError(409, 'The agent is still working — wait for it or stop it');
   if (!text.trim() && !attachments.length) throw new HttpError(400, 'Empty message');
   // the previous turn's process still waits for its background tasks: the new turn replaces it
   retire(sessionId);
+  return session;
+}
 
-  if (!session.title || DEFAULT_TITLES.has(session.title)) {
-    const t = (text.trim() || attachments.map((a) => a.name).join(', ')).replace(/\s+/g, ' ');
-    session = sessions.update(sessionId, { title: t.length > 60 ? t.slice(0, 57) + '…' : t })!;
-  }
-  if (session.projectId) projects.touch(session.projectId);
-  if (session.groupId) groups.touch(session.groupId);
+/** A session with a default title is named after its first message. */
+function titled(session: Session, text: string, attachments: Attachment[]): Session {
+  if (session.title && !DEFAULT_TITLES.has(session.title)) return session;
+  const t = (text.trim() || attachments.map((a) => a.name).join(', ')).replace(/\s+/g, ' ');
+  return sessions.update(session.id, { title: t.length > 60 ? t.slice(0, 57) + '…' : t })!;
+}
 
-  const cwd = sessionCwd(session);
+/** What the session belongs to: its project or group, and what follows from it for the agent. */
+interface TurnScope {
+  project: Project | undefined;
+  group: ProjectGroup | undefined;
+  /** The group's repositories (empty for a project or a chat). */
+  members: Project[];
+  /** Whose SSH connections the turn gets (a group: its own and its repositories'). */
+  owners: Owner[];
+  /** The project manifest / group context for the system prompt. */
+  context: string | null;
+  /** The sandbox launcher, if the scope runs sandboxed. */
+  wrap: RunContext['wrap'];
+}
+
+function turnScope(session: Session, cwd: string): TurnScope {
   const project = session.projectId ? projects.get(session.projectId) : undefined;
   const group = session.groupId ? groups.get(session.groupId) : undefined;
-  // after a chat is moved into a project, the agent gets a conversation summary (once)
-  const handoff = sessions.getHandoff(sessionId);
-  if (handoff) sessions.setHandoff(sessionId, null);
-  let seq = events.nextSeq(sessionId);
-  const cache = new Map<string, HubEvent>();
-  // raw agent output: an append stream for the whole turn (a sync write per line would block the event loop)
+  const members = group ? groupProjects(group) : [];
+  if (project)
+    return { project, group, members, owners: [{ project: project.id }], context: projectContext(project), wrap: agentWrap({ kind: 'project', project }) };
+  if (group)
+    return {
+      project,
+      group,
+      members,
+      owners: [{ group: group.id }, ...members.map((p) => ({ project: p.id }))],
+      context: groupAgentContext(group),
+      wrap: agentWrap({ kind: 'group', group, projects: members, cwd }),
+    };
+  return { project, group, members, owners: [], context: null, wrap: agentWrap(null) };
+}
+
+/** The turn's SSH: its session (ssh-agent, config, wrappers) and the notices for the feed. */
+interface TurnSsh {
+  session: SessionSsh | null;
+  /** [uid prefix, level, text] of each notice. */
+  notices: [string, 'error' | 'info', string][];
+}
+
+/** Set up the SSH connections of the owners for one turn. A broken setup (an unreadable key,
+ * no runtime folder) costs the turn its SSH, not the turn. */
+function turnSsh(owners: Owner[], sessionId: string): TurnSsh {
+  let session: SessionSsh | null = null;
+  let problem: string | null = null;
+  let untested: string[] = [];
+  try {
+    untested = untestedSsh(owners);
+    session = sessionSetup(owners, sessionId);
+    if (session?.failed.length) problem = `SSH: the key of ${session.failed.join(', ')} could not be loaded — not available in this turn.`;
+  } catch (e) {
+    problem = `SSH connections are not available in this turn: ${(e as Error).message}`;
+  }
+  const notices: TurnSsh['notices'] = [];
+  if (problem) notices.push(['ssh', 'error', problem]);
+  if (untested.length) {
+    const many = untested.length > 1;
+    notices.push([
+      'ssh-untested',
+      'info',
+      `SSH: ${untested.join(', ')} ${many ? 'are' : 'is'} not tested yet — press Test in System → SSH to let the agent use ${many ? 'them' : 'it'}.`,
+    ]);
+  }
+  return { session, notices };
+}
+
+/** The sandbox hides the hub's folders: show it the session's ssh folder, read-only. */
+function sshWrap(wrap: RunContext['wrap'], ssh: SessionSsh | null): RunContext['wrap'] {
+  if (!wrap || !ssh) return wrap;
+  return (cmd, args) => {
+    const [bin, full] = wrap(cmd, args);
+    const at = full.indexOf('--');
+    return [bin, [...full.slice(0, at), '--ro-bind', ssh.mount, ssh.mount, ...full.slice(at)]];
+  };
+}
+
+/** The raw agent output of a turn, appended to the session's log file. */
+interface TurnLog {
+  raw(line: string): void;
+  /** The turn is over: close the stream (a straggler line is still appended). */
+  close(): void;
+}
+
+function openTurnLog(sessionId: string): TurnLog {
+  // an append stream for the whole turn (a sync write per line would block the event loop)
   const logFile = join(config.logsDir, `${sessionId}.jsonl`);
   let log: WriteStream | null = null;
-  let turnOver = false;
-  const closeLog = () => {
-    turnOver = true;
-    log?.end();
-    log = null;
+  let over = false;
+  return {
+    raw(line) {
+      if (over) {
+        // a straggler after the turn ended (rare): append directly, don't reopen a stream nobody closes
+        try {
+          appendFileSync(logFile, line + '\n');
+        } catch {}
+        return;
+      }
+      if (!log) {
+        log = createWriteStream(logFile, { flags: 'a' });
+        // a failed log write must never break the turn
+        log.on('error', () => {});
+      }
+      log.write(line + '\n');
+    },
+    close() {
+      over = true;
+      log?.end();
+      log = null;
+    },
   };
+}
 
-  // this turn's place among the running ones (the handle comes once the agent starts)
-  const turn: ActiveTurn = { handle: null as unknown as RunHandle, answered: false, retired: false };
+/** The turn's events and status: persisted, broadcast, and nothing at all once the turn is retired. */
+function turnFeed(sessionId: string, turn: ActiveTurn): Pick<RunContext, 'put' | 'patch' | 'get' | 'setStatus'> {
+  let seq = events.nextSeq(sessionId);
+  const cache = new Map<string, HubEvent>();
+  const get = (uid: string) => cache.get(uid) ?? events.get(sessionId, uid);
   const put = (uid: string, body: EventBody, opts?: { persist?: boolean }) => {
     if (turn.retired) return;
-    const prev = cache.get(uid) ?? events.get(sessionId, uid);
+    const prev = get(uid);
     const ev = { ...body, uid, seq: prev?.seq ?? seq++, ts: prev?.ts ?? new Date().toISOString() } as HubEvent;
     cache.set(uid, ev);
     if (opts?.persist !== false) events.put(sessionId, ev);
@@ -152,107 +301,44 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
       setSessionStatus(sessionId, 'running');
     }
   };
-
-  // SSH connections of the project (a group: its own and its repositories'), for this turn
-  const owners: Owner[] = project ? [{ project: project.id }] : group ? [{ group: group.id }, ...groupProjects(group).map((p) => ({ project: p.id }))] : [];
-  // a broken setup (an unreadable key, no runtime folder) costs the turn its SSH, not the turn
-  let ssh: SessionSsh | null = null;
-  let sshProblem: string | null = null;
-  let sshUntested: string[] = [];
-  try {
-    sshUntested = untestedSsh(owners);
-    ssh = sessionSetup(owners, sessionId);
-    if (ssh?.failed.length) sshProblem = `SSH: the key of ${ssh.failed.join(', ')} could not be loaded — not available in this turn.`;
-  } catch (e) {
-    sshProblem = `SSH connections are not available in this turn: ${(e as Error).message}`;
-  }
-  const scopeContext = project ? projectContext(project) : group ? groupAgentContext(group) : null;
-  const baseWrap = agentWrap(project ? { kind: 'project', project } : group ? { kind: 'group', group, projects: groupProjects(group), cwd } : null);
-  const ctx: RunContext = {
-    session,
-    cwd,
-    // the agent is told where attached files are; images also go to the model directly (adapters)
-    prompt: (handoff ? `${handoff}\n${text}` : text) + attachmentsNote(attachments),
-    attachments,
-    // a group session sees exactly the member repositories (real paths, not symlinks)
-    extraDirs: group ? groupProjects(group).map((p) => p.path) : [],
-    systemPrompt: sessionSystemPrompt(sessionInstructions(), ssh ? [scopeContext, ssh.context].filter(Boolean).join('\n\n') : scopeContext),
-    mcpServers: [hubMcp(sessionId)],
-    env: { ...(project && runtimeOf(project).shareSecretsWithAgents ? secretEnv(project.id) : {}), ...(ssh?.env ?? {}) },
-    // the sandbox hides the hub's folders: show it the session's ssh folder, read-only
-    wrap:
-      baseWrap && ssh
-        ? (cmd, args) => {
-            const [bin, full] = baseWrap(cmd, args);
-            const at = full.indexOf('--');
-            return [bin, [...full.slice(0, at), '--ro-bind', ssh.mount, ssh.mount, ...full.slice(at)]];
-          }
-        : baseWrap,
+  return {
     put,
     patch(uid, patch, opts) {
-      const prev = cache.get(uid) ?? events.get(sessionId, uid);
+      const prev = get(uid);
       if (!prev) return;
       const { uid: _u, seq: _s, ts: _t, ...body } = prev;
       put(uid, { ...body, ...patch } as EventBody, opts);
     },
-    get: (uid) => cache.get(uid) ?? events.get(sessionId, uid),
-    setStatus: (st) => {
+    get,
+    setStatus(st) {
       if (turn.retired) return;
       if (st === 'running' || st === 'waiting') turn.answered = false;
       setSessionStatus(sessionId, st);
     },
-    setAgentSessionId(id) {
-      if (turn.retired || session!.agentSessionId === id) return;
-      session = sessions.update(sessionId, { agentSessionId: id })!;
-    },
-    history: () => events.list(sessionId),
-    raw(line) {
-      if (turnOver) {
-        // a straggler after the turn ended (rare): append directly, don't reopen a stream nobody closes
-        try {
-          appendFileSync(logFile, line + '\n');
-        } catch {}
-        return;
-      }
-      if (!log) {
-        log = createWriteStream(logFile, { flags: 'a' });
-        // a failed log write must never break the turn
-        log.on('error', () => {});
-      }
-      log.write(line + '\n');
-    },
   };
+}
 
-  put(`u:${Date.now()}`, { kind: 'user', text, ...(attachments.length ? { attachments } : {}) });
-  ctx.raw(JSON.stringify({ hub: 'user', ts: new Date().toISOString(), text, attachments: attachments.map((a) => a.path) }));
-  if (sshProblem) put(`ssh:${Date.now()}`, { kind: 'notice', level: 'error', text: sshProblem });
-  if (sshUntested.length)
-    put(`ssh-untested:${Date.now()}`, {
-      kind: 'notice',
-      level: 'info',
-      text: `SSH: ${sshUntested.join(', ')} ${sshUntested.length > 1 ? 'are' : 'is'} not tested yet — press Test in System → SSH to let the agent use ${sshUntested.length > 1 ? 'them' : 'it'}.`,
-    });
-  setSessionStatus(sessionId, 'running');
-
+/**
+ * Start the session's agent for the turn. `release` frees what the turn holds (log, SSH) once
+ * the process is gone — or at once when it can't start.
+ */
+function launch(sessionId: string, kind: string, ctx: RunContext, turn: ActiveTurn, release: () => void): Session {
   let handle: RunHandle;
   try {
-    const adapter = findAgent(session.agent.kind)?.adapter;
-    if (!adapter) throw new Error(`Agent “${session.agent.kind}” is not supported anymore — start a new session`);
+    const adapter = findAgent(kind)?.adapter;
+    if (!adapter) throw new Error(`Agent “${kind}” is not supported anymore — start a new session`);
     handle = adapter.start(ctx);
   } catch (err) {
-    put(`err:${Date.now()}`, { kind: 'notice', level: 'error', text: (err as Error).message });
+    ctx.put(`err:${Date.now()}`, { kind: 'notice', level: 'error', text: (err as Error).message });
     setSessionStatus(sessionId, 'error');
-    closeLog();
-    ssh?.dispose();
+    release();
     return sessions.get(sessionId)!;
   }
   turn.handle = handle;
   active.set(sessionId, turn);
 
   handle.done.finally(() => {
-    closeLog();
-    // the process is gone: its ssh-agent and config go away
-    ssh?.dispose();
+    release();
     // a retired process leaves the session to the turn that replaced it
     if (turn.retired || active.get(sessionId) !== turn) return;
     active.delete(sessionId);
