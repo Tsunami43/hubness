@@ -296,10 +296,18 @@ export const MIGRATIONS: Migration[] = [
   { version: 8, name: 'git logins: the last check and the account picture', up: gitLoginChecks },
 ];
 
+/** Shared with the Rust server word for word (`db/migrations.rs`). */
+export const newerDatabase = (at: number, known: number) =>
+  `The database is at schema version ${at}, newer than this hubness knows (${known}): a newer hubness has used this data folder. Update hubness, or start it with another data folder.`;
+
 export const schemaVersion = (db: DatabaseSync) => Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
 
 /** Bring the database up to the latest version. Returns the migrations applied. */
 export function migrate(db: DatabaseSync, list: Migration[] = MIGRATIONS): Migration[] {
+  // a newer hubness (either server) has used this file: its new columns would break our inserts
+  const known = Math.max(0, ...list.map((m) => m.version));
+  const at = schemaVersion(db);
+  if (at > known) throw new Error(newerDatabase(at, known));
   const applied: Migration[] = [];
   for (const m of [...list].sort((a, b) => a.version - b.version)) {
     if (m.version <= schemaVersion(db)) continue;
