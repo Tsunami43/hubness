@@ -4,7 +4,8 @@ import { AppWindow, Boxes, ExternalLink, GitBranch, GitPullRequest, KeyRound, Me
 import type { ProjectDetail, RunState } from '@hubness/shared';
 import { api } from '../lib/api';
 import { useAction, useApi } from '../lib/query';
-import { RepoWorkspace, useDesktop, useGitByRepo, type Tool } from '../components/RepoWorkspace';
+import { RepoWorkspace, type Tool } from '../components/RepoWorkspace';
+import { useDesktop, useGitByRepo } from '../components/workspace/hooks';
 import { MobileWorkspace, SimpleViewButton } from '../components/MobileWorkspace';
 import { useLocalStorage } from '../lib/hooks';
 import { SessionsTool } from '../components/SessionsTool';

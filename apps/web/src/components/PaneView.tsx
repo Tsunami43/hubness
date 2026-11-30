@@ -7,7 +7,7 @@ import { DiffView } from './DiffView';
 import { CodeLine, useTokens } from './Code';
 import { ErrorLine, IconButton, Spinner } from './ui';
 import { localApp, reachable } from '../lib/previewState';
-import { Unreachable } from './project/BrowserFrame';
+import { Unreachable } from './project/browserPanels';
 
 /**
  * Where a page the agent shows is loaded from. An app on the hub's machine
