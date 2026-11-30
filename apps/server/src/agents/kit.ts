@@ -1,9 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
 import type { HarnessAction, HarnessVersion } from '@hubness/shared';
-import { childEnv } from '../config.ts';
-import { shq } from '../terminal.ts';
+import { exec, isFile, isLazyWrapper, which } from '../proc.ts';
 
 /**
  * Helpers for agent modules reading their harness: running the CLI, versions and
@@ -20,16 +18,16 @@ export const truncateOutput = (s: string) => (s.length > OUTPUT_LIMIT ? s.slice(
 /** Harness fields an agent without account, limits, default model or usage data leaves empty. */
 export const HARNESS_NONE = { auth: null, limits: null, limitsAsOf: null, defaultModel: null, defaultModelEdit: null, usage: null } as const;
 
-/** Run a CLI with stdin closed (otherwise some CLIs wait for input and print nothing). null — failed or timed out. */
-export function runCli(cmd: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<string | null> {
-  return new Promise((resolve) => {
-    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], env: { ...childEnv(), ...env } });
-    let out = '';
-    const timer = setTimeout(() => p.kill(), timeoutMs);
-    p.stdout.on('data', (d: Buffer) => (out += d.toString()));
-    p.on('error', () => (clearTimeout(timer), resolve(null)));
-    p.on('close', (code) => (clearTimeout(timer), resolve(code === 0 ? out : null)));
-  });
+/**
+ * Run a CLI for a status check: stdout, or null when it failed or timed out. A bare name runs the
+ * first real install on PATH (a path runs as given); when only a lazy mise wrapper has it, the CLI
+ * counts as not installed (running the wrapper would download the tool just to answer).
+ */
+export async function runCli(cmd: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<string | null> {
+  const bin = cmd.includes('/') ? null : which(cmd);
+  if (bin && isLazyWrapper(bin)) return null;
+  const r = await exec(bin ?? cmd, args, { timeoutMs, env, capture: 'out' });
+  return r.code === 0 ? r.out : null;
 }
 
 /**
@@ -98,11 +96,10 @@ export async function npmLatest(pkg: string): Promise<string | null> {
   return parseVersion(((await res.json()) as Json).version);
 }
 
-/** Full path of the binary (via PATH), with symlinks resolved. */
-export async function resolveBin(bin: string): Promise<string | null> {
-  const out = await runCli('sh', ['-c', `command -v ${shq(bin)}`], 5_000);
-  const p = out?.trim();
-  if (!p) return null;
+/** Full path of the binary (via PATH; a real install, never a lazy mise wrapper), with symlinks resolved. */
+export function resolveBin(bin: string): string | null {
+  const p = bin.includes('/') ? (isFile(bin) ? bin : null) : which(bin);
+  if (!p || isLazyWrapper(p)) return null;
   try {
     return realpathSync(p);
   } catch {

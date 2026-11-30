@@ -1,4 +1,4 @@
-import { shq } from '../../terminal.ts';
+import { shq } from '../../proc.ts';
 import { action, cachedLatest, configIn, HARNESS_NONE, notFound, parseVersion, runCli, versionInfo } from '../kit.ts';
 import type { AgentModule } from '../types.ts';
 import { grokExtensions, grokHome, grokMcp } from './extensions.ts';

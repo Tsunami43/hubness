@@ -1,9 +1,8 @@
-import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import type { RepoLanguage } from '@hubness/shared';
 import { SAFE_GIT_ARGS } from './git.ts';
+import { exec } from './proc.ts';
 import { byExt, byName, type Lang } from './languages-table.ts';
 
 /**
@@ -12,8 +11,6 @@ import { byExt, byName, type Lang } from './languages-table.ts';
  * like Linguist, we count only programming and markup languages,
  * skipping vendor/build/documentation. The lookup tables are in languages-table.ts.
  */
-
-const run = promisify(execFile);
 
 // like Linguist's vendor.yml/documentation.yml (abridged)
 const SKIP = /(^|\/)(node_modules|vendor|third[_-]party|dist|build|out|target|\.yarn|bower_components|Pods|docs?|documentation)\/|\.min\.(js|css)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|go\.sum|composer\.lock|Gemfile\.lock|poetry\.lock)$/i;
@@ -35,21 +32,14 @@ const cache = new Map<string, { head: string; langs: RepoLanguage[] }>();
 const MAX_FILES = 50_000;
 
 export async function repoLanguages(dir: string): Promise<RepoLanguage[]> {
-  let head = '';
-  try {
-    head = (await run('git', ['-C', dir, 'rev-parse', 'HEAD'], { timeout: 5000 })).stdout.trim();
-  } catch {
-    // empty repository without commits — count from the working tree
-  }
+  // empty repository without commits — no head, count from the working tree
+  const rev = await exec('git', ['-C', dir, 'rev-parse', 'HEAD'], { timeoutMs: 5000, capture: 'out' });
+  const head = rev.code === 0 ? rev.out.trim() : '';
   const hit = cache.get(dir);
   if (hit && head && hit.head === head) return hit.langs;
-  let files: string[] = [];
-  try {
-    const out = await run('git', [...SAFE_GIT_ARGS, '-C', dir, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { timeout: 10_000, maxBuffer: 64 * 1024 * 1024 });
-    files = out.stdout.split('\0').filter(Boolean).slice(0, MAX_FILES);
-  } catch {
-    return [];
-  }
+  const ls = await exec('git', [...SAFE_GIT_ARGS, '-C', dir, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { timeoutMs: 10_000, capture: 'out' });
+  if (ls.code !== 0) return [];
+  const files = ls.out.split('\0').filter(Boolean).slice(0, MAX_FILES);
   const bytes = new Map<Lang, number>();
   const BATCH = 256;
   for (let i = 0; i < files.length; i += BATCH) {

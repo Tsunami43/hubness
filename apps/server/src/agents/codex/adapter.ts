@@ -1,7 +1,8 @@
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
+import { accessSync, constants, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import '../../config.ts';
 import { kv } from '../../db/index.ts';
+import { which } from '../../proc.ts';
 import { createAcpAdapter, modelsKey } from '../acp.ts';
 import { codexHome } from './extensions.ts';
 
@@ -22,21 +23,9 @@ export const CODEX_CLI_VERSION = '0.166.0';
 export const CODEX_ACP_PKG = '@zed-industries/codex-acp';
 export const CODEX_CLI_PKG = '@openai/codex';
 
-/** First match of `bin` on the server's PATH. */
-function findBin(bin: string): string | null {
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const p = join(dir, bin);
-    try {
-      if (statSync(p).isFile()) return p;
-    } catch {}
-  }
-  return null;
-}
-
 /** Version of the npm package a global bin links to (…/node_modules/<pkg>/bin/x.js). */
 function binVersion(bin: string, pkg: string): string | null {
-  const p = findBin(bin);
+  const p = which(bin);
   if (!p) return null;
   try {
     let dir = dirname(realpathSync(p));

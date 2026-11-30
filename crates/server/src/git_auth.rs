@@ -178,10 +178,6 @@ pub struct GitAuth {
     pub env: Vec<(String, String)>,
 }
 
-fn shq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// `-c` options and environment that make git use the stored logins for these remote
 /// URLs. The first empty `credential.helper` clears helpers from every config level
 /// (including the repository's own), so the login isn't also passed to them on
@@ -207,7 +203,7 @@ pub fn git_auth_for(db: &Connection, data_dir: &Path, urls: &[String]) -> ApiRes
             "-c".into(),
             "credential.helper=".into(),
             "-c".into(),
-            format!("credential.helper=!{} {HELPER_COMMAND}", shq(&crate::paths::to_string(&exe))),
+            format!("credential.helper=!{} {HELPER_COMMAND}", crate::proc::shq_always(&crate::paths::to_string(&exe))),
         ],
         env: vec![(CREDENTIALS_ENV.into(), json)],
     })
@@ -313,7 +309,7 @@ fn gh_root(data_dir: &Path) -> std::path::PathBuf {
 /// approval. The config is a throwaway folder and the token is kept in it (not the system
 /// keyring); `ssh` + `--skip-ssh-key` keeps gh away from the git config.
 pub fn gh_login_script(root: &str, host: &str) -> String {
-    use crate::terminal::shq;
+    use crate::proc::shq;
     let bin = format!("{root}/bin/gh");
     let dl = format!("{root}/dl");
     let base = format!("https://github.com/cli/cli/releases/download/v{GH_VERSION}/gh_{GH_VERSION}_");
@@ -355,16 +351,9 @@ fn gh_collect(db: &Connection, data_dir: &Path, host: &str) -> ApiResult<()> {
     let own = root.join("bin").join("gh");
     let gh = if own.is_file() { own } else { std::path::PathBuf::from("gh") };
     let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new(&gh)
-            .args(args)
-            .env_clear()
-            .envs(crate::config::child_env())
-            .env("GH_CONFIG_DIR", &config)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && !text.is_empty()).then_some(text)
+        let out = crate::proc::exec(&gh, args).envs([("GH_CONFIG_DIR", &config)]).timeout(std::time::Duration::from_secs(60)).run_sync();
+        let text = out.out.trim().to_string();
+        (out.ok() && !text.is_empty()).then_some(text)
     };
     let token = run(&["auth", "token", "--hostname", host]);
     let login = run(&["api", "--hostname", host, "user", "--jq", ".login"]);

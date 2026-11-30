@@ -41,12 +41,6 @@ const KEEP_AFTER_EXIT: Duration = Duration::from_secs(15 * 60);
 /// Keep-alive period of the SSE stream (as in the TS server).
 const PING: Duration = Duration::from_secs(25);
 
-/// Escaping for sh: 'a'\''b'.
-pub fn shq(s: &str) -> String {
-    let plain = !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b));
-    if plain { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) }
-}
-
 pub type Callback = Box<dyn Fn() + Send + Sync>;
 pub type OutputFn = Box<dyn Fn(&str) + Send + Sync>;
 pub type ExitFn = Box<dyn Fn(Option<i32>) + Send + Sync>;
@@ -475,14 +469,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         get_job(id).unwrap()
-    }
-
-    #[test]
-    fn quoting_for_sh() {
-        assert_eq!(shq("a-b/c.d"), "a-b/c.d");
-        assert_eq!(shq("it's"), r"'it'\''s'");
-        assert_eq!(shq(""), "''");
-        assert_eq!(shq("a b"), "'a b'");
     }
 
     #[test]

@@ -11,7 +11,6 @@
 //! `tailscale` binary (tests), `0` turns this off.
 
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -91,36 +90,11 @@ fn init_with(tool: &str, port: u16, host: &str) {
 
 /// Run a tailscale command: did it succeed, and what it printed.
 fn run(tool: &str, args: &[&str]) -> (bool, String) {
-    let Ok(mut child) = Command::new(tool)
-        .args(args)
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return (false, String::new());
-    };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < TIMEOUT => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (false, "timed out".into());
-            }
-        }
+    let r = crate::proc::exec(tool, args).timeout(TIMEOUT).run_sync();
+    if r.timed_out {
+        return (false, "timed out".into());
     }
-    match child.wait_with_output() {
-        Ok(out) => (
-            out.status.success(),
-            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_string(),
-        ),
-        Err(_) => (false, String::new()),
-    }
+    (r.ok(), r.text())
 }
 
 fn flag(front: ServeFront, port: u16) -> String {

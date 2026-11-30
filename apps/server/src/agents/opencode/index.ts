@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { HarnessAccount } from '@hubness/shared';
 import { HttpError } from '../../errors.ts';
-import { runOnce, shq } from '../../terminal.ts';
+import { shq } from '../../proc.ts';
+import { runOnce } from '../../terminal.ts';
 import { action, cachedLatest, cmpVersion, HARNESS_NONE, notFound, parseVersion, readJson, resolveBin, runCli, versionInfo, type Json } from '../kit.ts';
 import type { AgentHarness, AgentModule } from '../types.ts';
 import { opencodeExtensions, opencodeMcp } from './extensions.ts';
@@ -137,7 +138,7 @@ async function connectedModels(providers?: OcProvider[]): Promise<string[]> {
 }
 
 async function opencodeHarness(): Promise<AgentHarness> {
-  const real = await resolveBin(OPENCODE_BIN);
+  const real = resolveBin(OPENCODE_BIN);
   const installed = parseVersion(await runCli(OPENCODE_BIN, ['--version']));
   const { latest, source, pacman } = await opencodeSource(real);
   const pkgUpdate = pacman ? 'sudo pacman -Syu opencode' : opencodeUpgradeCommand(real, latest);

@@ -40,6 +40,7 @@ use crate::config::Config;
 use crate::db;
 use crate::error::{ApiResult, HttpError};
 use crate::http::JsonBody;
+use crate::proc::{self, Capture, shq_always, which};
 use crate::secrets;
 
 /// AAD namespace of the encrypted private keys (the "project id" of `secrets::encrypt`).
@@ -115,13 +116,6 @@ fn check_port(v: Option<&Value>) -> ApiResult<Option<u16>> {
             v.as_u64().filter(|p| (1..=65535).contains(p)).map(|p| Some(p as u16)).ok_or_else(|| HttpError::bad_request("port: 1-65535"))
         }
     }
-}
-
-/// An OpenSSH command with the environment of the hub's children (no `HUBNESS_*`).
-fn tool(bin: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut c = Command::new(bin);
-    c.env_clear().envs(crate::config::child_env());
-    c
 }
 
 // ---------- the runtime folder: private, on tmpfs where there is one ----------
@@ -221,20 +215,23 @@ impl Drop for Scratch {
     }
 }
 
-fn run(cmd: &mut Command) -> ApiResult<String> {
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| HttpError::new(500, format!("{e} (is OpenSSH installed?)")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(HttpError::bad_request(if err.is_empty() { "ssh-keygen failed".into() } else { err }));
+fn run(cmd: proc::Exec) -> ApiResult<String> {
+    let r = cmd.run_sync();
+    if let Some(e) = r.error {
+        return Err(HttpError::new(500, format!("{e} (is OpenSSH installed?)")));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    if !r.ok() {
+        let err = r.err.trim();
+        return Err(HttpError::bad_request(if err.is_empty() { "ssh-keygen failed" } else { err }));
+    }
+    Ok(r.out.trim().to_string())
 }
 
 /// A new ed25519 key pair: (private PEM, public line).
 fn generate(data_dir: &Path, comment: &str) -> ApiResult<(String, String)> {
     let tmp = Scratch::new(data_dir)?;
     let key = tmp.0.join("key");
-    run(tool("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"]).arg(&key))?;
+    run(proc::exec("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"]).arg(&key))?;
     let private = std::fs::read_to_string(&key)?;
     let public = std::fs::read_to_string(tmp.0.join("key.pub"))?.trim().to_string();
     Ok((private, public))
@@ -251,7 +248,7 @@ fn public_of(data_dir: &Path, private: &str) -> ApiResult<String> {
     let tmp = Scratch::new(data_dir)?;
     let key = tmp.write("key", private)?;
     // -P '' fails at once on a key with a passphrase instead of asking for one
-    run(tool("ssh-keygen").args(["-y", "-P", "", "-f"]).arg(&key)).map_err(|e| {
+    run(proc::exec("ssh-keygen", ["-y", "-P", "", "-f"]).arg(&key)).map_err(|e| {
         if e.status.as_u16() == 500 { e } else { HttpError::bad_request("privateKey: not an OpenSSH private key, or it has a passphrase") }
     })
 }
@@ -362,30 +359,29 @@ pub async fn test(state: &AppState, id: &str) -> ApiResult<SshTestResult> {
     let key_path = tmp.write("key", &key)?;
     let known = tmp.write("known_hosts", &if c.host_keys.is_empty() { String::new() } else { format!("{}\n", c.host_keys) })?;
     let strict = if c.host_keys.trim().is_empty() { "accept-new" } else { "yes" };
-    let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args(["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"])
+    let port = c.port.to_string();
+    let fixed =
+        ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"];
+    let out = proc::exec("ssh", fixed)
         .arg("-o")
         .arg(format!("StrictHostKeyChecking={strict}"))
         .arg("-o")
         .arg(format!("UserKnownHostsFile={}", known.display()))
         .arg("-i")
         .arg(&key_path)
-        .args(["-p", &c.port.to_string(), "-l", &c.username, "--", &c.host, "true"])
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let out = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            return Ok(SshTestResult { ok: false, output: format!("ssh: {e} (is OpenSSH installed?)"), connection: c });
-        }
-        Err(_) => {
-            return Ok(SshTestResult { ok: false, output: "Timed out after 20 s".into(), connection: c });
-        }
-    };
-    let ok = out.status.success();
-    let output = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        .args(["-p", &port, "-l", &c.username, "--", &c.host, "true"])
+        .timeout(Duration::from_secs(20))
+        .capture(Capture::Err)
+        .run()
+        .await;
+    if let Some(e) = out.error {
+        return Ok(SshTestResult { ok: false, output: format!("ssh: {e} (is OpenSSH installed?)"), connection: c });
+    }
+    if out.timed_out {
+        return Ok(SshTestResult { ok: false, output: "Timed out after 20 s".into(), connection: c });
+    }
+    let ok = out.ok();
+    let output = out.err.trim().to_string();
     let connection = if ok && c.host_keys.trim().is_empty() {
         let pinned = std::fs::read_to_string(&known).unwrap_or_default();
         let db = state.db()?;
@@ -503,17 +499,10 @@ fn process_name(pid: u32) -> Option<String> {
     if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
         return Some(comm.trim().to_string());
     }
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let out = proc::exec("ps", ["-p", &pid.to_string(), "-o", "comm="]).capture(Capture::Out).run_sync();
+    let name = out.out.trim().to_string();
     // `ps` may print the whole path
-    (out.status.success() && !name.is_empty()).then(|| name.rsplit('/').next().unwrap_or_default().to_string())
+    (out.ok() && !name.is_empty()).then(|| name.rsplit('/').next().unwrap_or_default().to_string())
 }
 
 /// Stop a leftover agent by pid — only ever an ssh-agent: the pid may have been reused.
@@ -576,19 +565,9 @@ pub fn sweep_runtime(data_dir: &Path) {
     }
 }
 
-fn which(bin: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(bin)).find(|p| p.is_file())
-}
-
 /// A path in an ssh config (no escapes there: our paths have no quotes).
 fn quote(p: &Path) -> String {
     format!("\"{}\"", p.display())
-}
-
-/// A word for /bin/sh.
-fn sh(p: &Path) -> String {
-    format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"))
 }
 
 /// The ssh config of a session in `dir` (the same text as `sessionConfig` in ssh.ts). Each
@@ -696,7 +675,6 @@ pub fn plan(db: &Connection, config: &Config, owners: &[Owner], session_id: &str
 /// Start the turn's agent and write its folder. Spawns processes and waits for them: call
 /// it without the database lock, off the async threads. On an error nothing is left running.
 pub fn start(plan: Plan) -> Result<SessionSsh, String> {
-    use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let io = |e: std::io::Error| e.to_string();
     let private = |p: &Path| std::fs::DirBuilder::new().mode(0o700).create(p);
@@ -722,9 +700,11 @@ pub fn start(plan: Plan) -> Result<SessionSsh, String> {
     private(&dir.join("bin")).map_err(io)?;
     private(&dir.join("keys")).map_err(io)?;
     // the session's own agent: the keys are usable through the socket, never readable
-    let child = tool(&plan.agent)
+    let child = Command::new(&plan.agent)
         .args(["-D", "-a"])
         .arg(&sock)
+        .env_clear()
+        .envs(crate::config::child_env())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -747,20 +727,8 @@ pub fn start(plan: Plan) -> Result<SessionSsh, String> {
     let mut list = vec![];
     for (b, key) in plan.list.into_iter().zip(&plan.keys) {
         // the key goes in over stdin: never a file
-        let loaded = tool(&plan.add)
-            .args(["-q", "-"])
-            .env("SSH_AUTH_SOCK", &sock)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .and_then(|mut c| {
-                if let Some(mut stdin) = c.stdin.take() {
-                    let _ = stdin.write_all(key.as_bytes());
-                }
-                c.wait()
-            })
-            .is_ok_and(|s| s.success());
+        let loaded =
+            proc::exec(&plan.add, ["-q", "-"]).envs([("SSH_AUTH_SOCK", &sock)]).input(key.as_bytes()).capture(Capture::Out).run_sync().ok();
         if loaded {
             list.push(b);
         } else {
@@ -778,16 +746,17 @@ pub fn start(plan: Plan) -> Result<SessionSsh, String> {
     let hosts: String = list.iter().map(|b| b.connection.host_keys.trim()).filter(|k| !k.is_empty()).collect::<Vec<_>>().join("\n");
     std::fs::write(dir.join("known_hosts"), if hosts.is_empty() { hosts } else { hosts + "\n" }).map_err(io)?;
     std::fs::write(dir.join("config"), session_config(&list, &dir)).map_err(io)?;
+    let word = |p: &Path| shq_always(&p.to_string_lossy());
     for (name, real) in [("ssh", Some(plan.ssh.clone())), ("scp", which("scp")), ("sftp", which("sftp"))] {
         let Some(real) = real else { continue };
         let wrapper = dir.join("bin").join(name);
-        std::fs::write(&wrapper, format!("#!/bin/sh\nexec {} -F {} \"$@\"\n", sh(&real), sh(&dir.join("config")))).map_err(io)?;
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec {} -F {} \"$@\"\n", word(&real), word(&dir.join("config")))).map_err(io)?;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
     }
     let path = std::env::var("PATH").unwrap_or_default();
     setup.env = vec![
         ("PATH".into(), format!("{}:{path}", dir.join("bin").display())),
-        ("GIT_SSH_COMMAND".into(), sh(&dir.join("bin").join("ssh"))),
+        ("GIT_SSH_COMMAND".into(), word(&dir.join("bin").join("ssh"))),
     ];
     setup.context = session_context(&list);
     Ok(setup)
@@ -945,7 +914,6 @@ mod tests {
         plain.note.clear();
         plain.connection.description = "line one\nline two".into();
         assert!(session_context(&[plain]).ends_with("- `box` — deploy@10.0.0.5:2222 — line one line two"), "one line, no empty parts");
-        assert_eq!(sh(Path::new("/a b/it's")), r"'/a b/it'\''s'");
     }
 
     fn hub() -> (tempfile::TempDir, Config, Connection) {

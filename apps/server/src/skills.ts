@@ -1,11 +1,11 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import type { AgentKind, SkillContent, SkillCreateInput, SkillEntry, SkillFile, SkillImportFound, SkillImportInput, SkillImportPreview, SkillRow, SkillScope, SkillsResponse } from '@hubness/shared';
 import { AGENTS, agentOr404 } from './agents/registry.ts';
 import type { AgentModule, ExtensionDir } from './agents/types.ts';
-import { childEnv, config } from './config.ts';
+import { config } from './config.ts';
+import { exec } from './proc.ts';
 import { HttpError } from './errors.ts';
 import { parseFrontmatter, readHead } from './extensions.ts';
 
@@ -364,16 +364,13 @@ function sweepImports() {
   }
 }
 
-function clone(url: string, dest: string): Promise<void> {
+async function clone(url: string, dest: string): Promise<void> {
   const file = url.startsWith('file://');
   const args = ['-c', 'core.symlinks=false', '-c', 'protocol.allow=never', '-c', `protocol.${file ? 'file' : 'https'}.allow=always`, 'clone', '--depth', '1', '--quiet', '--no-tags', '--', url, dest];
-  return new Promise((ok, fail) => {
-    execFile('git', args, { env: { ...childEnv(), GIT_TERMINAL_PROMPT: '0' }, timeout: CLONE_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, _out, stderr) => {
-      if (!err) return ok();
-      const why = String(stderr).trim().split('\n').filter(Boolean).pop() ?? (err.killed ? 'timed out' : err.message);
-      fail(new HttpError(422, `git clone failed: ${cut(why, 300)}`));
-    });
-  });
+  const r = await exec('git', args, { env: { GIT_TERMINAL_PROMPT: '0' }, timeoutMs: CLONE_TIMEOUT_MS, capture: 'err' });
+  if (r.code === 0) return;
+  const why = r.err.trim().split('\n').filter(Boolean).pop() ?? r.error ?? (r.timedOut ? 'timed out' : `git exited with ${r.code ?? 'a signal'}`);
+  throw new HttpError(422, `git clone failed: ${cut(why, 300)}`);
 }
 
 /** Skill folders in a clone (depth-first, sorted; a skill folder is not searched further). */

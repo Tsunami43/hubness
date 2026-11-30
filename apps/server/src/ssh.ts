@@ -16,16 +16,17 @@
  * per-turn agents are stopped with the turn, on hub exit, and — after a crash — by the
  * sweep on the next start (`sweepSshRuntime`).
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { SshBinding, SshConnection, SshTestResult } from '@hubness/shared';
 import { childEnv, config } from './config.ts';
 import { db, tx } from './db/index.ts';
 import { HttpError } from './errors.ts';
+import { exec, execSync, shqAlways, which } from './proc.ts';
 import { decrypt, encrypt } from './secrets.ts';
 
 const NS = 'ssh';
@@ -168,10 +169,10 @@ const nameTaken = (name: string, except = '') =>
   Boolean(db.prepare('SELECT 1 FROM ssh_connections WHERE name = ? COLLATE NOCASE AND id != ?').get(name, except));
 
 function run(cmd: string, args: string[]): string {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv() });
-  if (r.error) throw new HttpError(500, `${r.error.message} (is OpenSSH installed?)`);
-  if (r.status !== 0) throw new HttpError(400, (r.stderr ?? '').trim() || 'ssh-keygen failed');
-  return (r.stdout ?? '').trim();
+  const r = execSync(cmd, args);
+  if (r.error !== undefined) throw new HttpError(500, `${r.error} (is OpenSSH installed?)`);
+  if (r.code !== 0) throw new HttpError(400, r.err.trim() || 'ssh-keygen failed');
+  return r.out.trim();
 }
 
 function generate(comment: string): { privateKey: string; publicKey: string } {
@@ -274,24 +275,9 @@ export async function testSsh(id: string): Promise<SshTestResult> {
       '-o', `StrictHostKeyChecking=${strict}`, '-o', `UserKnownHostsFile=${known}`, '-i', key,
       '-p', String(c.port), '-l', c.username, '--', c.host, 'true',
     ];
-    const { code, stderr } = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
-      const child = spawn('ssh', args, { env: childEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
-      let err = '';
-      child.stderr!.on('data', (d: Buffer) => (err += d.toString()));
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        err = 'Timed out after 20 s';
-      }, 20_000);
-      child.on('error', (e) => {
-        clearTimeout(timer);
-        resolve({ code: -1, stderr: `ssh: ${e.message} (is OpenSSH installed?)` });
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({ code, stderr: err });
-      });
-    });
-    const ok = code === 0;
+    const r = await exec('ssh', args, { timeoutMs: 20_000, capture: 'err', killSignal: 'SIGKILL' });
+    const stderr = r.error !== undefined ? `ssh: ${r.error} (is OpenSSH installed?)` : r.timedOut ? 'Timed out after 20 s' : r.err;
+    const ok = r.code === 0;
     let connection = c;
     if (ok && !c.hostKeys.trim()) {
       db.prepare('UPDATE ssh_connections SET host_keys = ?, updated_at = ? WHERE id = ?').run(readFileSync(known, 'utf8').trim(), new Date().toISOString(), id);
@@ -335,23 +321,8 @@ export function setSshBindings(o: Owner, body: z.input<typeof SshBindings>): Ssh
 
 // ---------- agent sessions ----------
 
-const which = (bin: string) =>
-  (process.env.PATH ?? '')
-    .split(delimiter)
-    .filter(Boolean)
-    .map((d) => join(d, bin))
-    .find((p) => {
-      try {
-        return statSync(p).isFile();
-      } catch {
-        return false;
-      }
-    });
-
 /** A path in an ssh config (no escapes there: our paths have no quotes). */
 const q = (p: string) => `"${p}"`;
-/** A word for /bin/sh. */
-const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * The ssh config of a session in `dir` (the same text as `session_config` in ssh.rs). Each
@@ -424,10 +395,10 @@ function processName(pid: number): string | null {
   try {
     return readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
   } catch {}
-  const r = spawnSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: childEnv() });
-  const name = (r.stdout ?? '').trim();
+  const r = execSync('ps', ['-p', String(pid), '-o', 'comm='], { capture: 'out' });
+  const name = r.out.trim();
   // `ps` may print the whole path
-  return r.status === 0 && name ? name.split('/').pop()! : null;
+  return r.code === 0 && name ? name.split('/').pop()! : null;
 }
 
 function stopAgent(pid: number) {
@@ -521,9 +492,9 @@ export function sessionSetup(owners: Owner[], sessionId: string): SessionSsh | n
 
     const list = bound.filter((b, i) => {
       // the key goes in over stdin: never a file
-      const r = spawnSync(add, ['-q', '-'], { input: keys[i], env: { ...childEnv(), SSH_AUTH_SOCK: sock }, stdio: ['pipe', 'ignore', 'ignore'] });
-      if (r.status !== 0) setup.failed.push(b.connection.name);
-      return r.status === 0;
+      const r = execSync(add, ['-q', '-'], { input: keys[i], env: { SSH_AUTH_SOCK: sock }, capture: 'out' });
+      if (r.code !== 0) setup.failed.push(b.connection.name);
+      return r.code === 0;
     });
     if (!list.length) throw new Error(`ssh-add refused the key${setup.failed.length > 1 ? 's' : ''} of ${setup.failed.join(', ')}`);
 
@@ -534,10 +505,10 @@ export function sessionSetup(owners: Owner[], sessionId: string): SessionSsh | n
     for (const [name, real] of [['ssh', ssh], ['scp', which('scp')], ['sftp', which('sftp')]] as const) {
       if (!real) continue;
       const w = join(dir, 'bin', name);
-      writeFileSync(w, `#!/bin/sh\nexec ${sh(real)} -F ${sh(join(dir, 'config'))} "$@"\n`);
+      writeFileSync(w, `#!/bin/sh\nexec ${shqAlways(real)} -F ${shqAlways(join(dir, 'config'))} "$@"\n`);
       chmodSync(w, 0o755);
     }
-    setup.env = { PATH: `${join(dir, 'bin')}:${process.env.PATH ?? ''}`, GIT_SSH_COMMAND: sh(join(dir, 'bin', 'ssh')) };
+    setup.env = { PATH: `${join(dir, 'bin')}:${process.env.PATH ?? ''}`, GIT_SSH_COMMAND: shqAlways(join(dir, 'bin', 'ssh')) };
     setup.context = sessionContext(list);
     return setup;
   } catch (e) {
