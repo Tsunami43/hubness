@@ -2,7 +2,9 @@ import './setup.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { MIGRATIONS, migrate, schemaVersion, type Migration } from '../src/db/migrations.ts';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { MIGRATIONS, migrate, newerDatabase, schemaVersion, type Migration } from '../src/db/migrations.ts';
 
 const latest = Math.max(...MIGRATIONS.map((m) => m.version));
 
@@ -43,4 +45,23 @@ test('a failing migration rolls back and leaves the previous version', () => {
   assert.throws(() => migrate(db, [...MIGRATIONS, broken]), /Migration .* \(broken\) failed: boom/);
   assert.equal(schemaVersion(db), latest);
   assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name = 'half_done'").get(), undefined);
+});
+
+test('the Rust server has the same migrations: versions and names, in order', () => {
+  // both servers open one SQLite file: a migration added to only one of them breaks the other
+  const rs = readFileSync(join(import.meta.dirname, '../../../crates/server/src/db/migrations.rs'), 'utf8');
+  const list = rs.slice(rs.indexOf('pub const MIGRATIONS'), rs.indexOf('];', rs.indexOf('pub const MIGRATIONS')));
+  const rust = [...list.matchAll(/Migration \{ version: (\d+), name: "((?:[^"\\]|\\.)*)"/g)].map((m) => ({ version: Number(m[1]), name: m[2] }));
+  assert.ok(rust.length > 0, 'the Rust list was found');
+  assert.deepEqual(rust, MIGRATIONS.map((m) => ({ version: m.version, name: m.name })));
+  // and the refusal of a newer database says the same thing
+  assert.ok(rs.includes(newerDatabase(0, 0).replace(/version 0/, 'version {at}').replace(/\(0\)/, '({known})')), 'the same message in both servers');
+});
+
+test('a database from a newer hubness is refused, not half-used', () => {
+  const db = new DatabaseSync(':memory:');
+  migrate(db);
+  db.exec('PRAGMA user_version = 99');
+  assert.throws(() => migrate(db), { message: newerDatabase(99, latest) });
+  assert.equal(schemaVersion(db), 99, 'left as it is');
 });

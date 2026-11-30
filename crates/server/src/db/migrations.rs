@@ -315,6 +315,14 @@ pub fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
 
 /// Bring the database up to the latest version. Returns the versions applied.
 pub fn migrate(db: &Connection, list: &[Migration]) -> anyhow::Result<Vec<i64>> {
+    // a newer hubness (either server) has used this file: its new columns would break our inserts
+    let known = list.iter().map(|m| m.version).max().unwrap_or(0);
+    let at = schema_version(db)?;
+    if at > known {
+        anyhow::bail!(
+            "The database is at schema version {at}, newer than this hubness knows ({known}): a newer hubness has used this data folder. Update hubness, or start it with another data folder."
+        );
+    }
     let mut sorted: Vec<&Migration> = list.iter().collect();
     sorted.sort_by_key(|m| m.version);
     let mut applied = vec![];
@@ -339,6 +347,16 @@ pub fn migrate(db: &Connection, list: &[Migration]) -> anyhow::Result<Vec<i64>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_from_a_newer_hubness_is_refused() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db, MIGRATIONS).unwrap();
+        db.execute_batch("PRAGMA user_version = 99").unwrap();
+        let err = migrate(&db, MIGRATIONS).unwrap_err().to_string();
+        assert!(err.contains("schema version 99, newer than this hubness knows (8)"), "{err}");
+        assert_eq!(schema_version(&db).unwrap(), 99, "left as it is");
+    }
 
     #[test]
     fn fresh_database_reaches_the_latest_version_once() {
