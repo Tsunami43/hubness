@@ -94,12 +94,6 @@ impl Screen for HarnessScreen {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        if let Some(t) = &mut self.tabs {
-            t.on_task(key, result, ctx);
-        }
-    }
-
     fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
         let msg = match &mut self.tabs {
             Some(t) => match t.on_msg(msg, ctx) {

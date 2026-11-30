@@ -796,6 +796,33 @@ impl Screen for McpTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{last_modal, test_ctx};
+    use serde_json::Value;
+
+    /// Answer the last modal the tab asked for, as the app would; the next modal's title.
+    fn answer(tab: &mut McpTab, ctx: &mut Ctx, value: Value) -> Option<String> {
+        let (_, reply) = last_modal(ctx).expect("a modal");
+        ctx.requests.clear();
+        tab.on_msg(reply.msg(value).expect("a typed reply"), ctx);
+        last_modal(ctx).map(|(title, _)| title)
+    }
+
+    #[test]
+    fn adding_by_hand_asks_step_by_step() {
+        let mut ctx = test_ctx();
+        let mut tab = McpTab::new();
+        tab.on_action("a", &mut ctx);
+        let text = |s: &str| Value::String(s.into());
+        assert_eq!(answer(&mut tab, &mut ctx, text("docs")).as_deref(), Some("docs — transport"));
+        assert_eq!(answer(&mut tab, &mut ctx, text("http")).as_deref(), Some("URL (https://…)"));
+        assert_eq!(answer(&mut tab, &mut ctx, text(" https://d ")).as_deref(), Some("Headers: Name: value; Name2: value (optional)"));
+        assert_eq!(answer(&mut tab, &mut ctx, text("X-Key: 1")).as_deref(), Some("Add to agents (comma-separated)"));
+        assert_eq!((tab.draft.url.as_str(), tab.draft.transport), ("https://d", Some(McpTransport::Http)));
+        assert_eq!(tab.draft.pairs.get("X-Key").map(String::as_str), Some("1"));
+        // a cancelled prompt asks nothing more and keeps the draft
+        assert_eq!(answer(&mut tab, &mut ctx, Value::Null), None);
+        assert_eq!(tab.draft.name, "docs");
+    }
 
     #[test]
     fn pairs_parse() {

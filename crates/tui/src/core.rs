@@ -629,6 +629,17 @@ pub fn decode<T: DeserializeOwned>(result: anyhow::Result<Value>) -> anyhow::Res
     serde_json::from_value(result?).map_err(|e| anyhow::anyhow!("unexpected response: {e}"))
 }
 
+/// The title and reply of the last modal asked through `ctx` (for unit tests).
+#[cfg(test)]
+pub(crate) fn last_modal(ctx: &Ctx) -> Option<(String, Reply)> {
+    ctx.requests.iter().rev().find_map(|r| match r {
+        Request::Modal(Modal::Input { title, key, .. } | Modal::Confirm { title, key, .. } | Modal::Pick { title, key, .. }) => {
+            Some((title.clone(), key.clone()))
+        }
+        _ => None,
+    })
+}
+
 /// A context for unit tests: no hub behind it (requests fail in the background) and nobody
 /// reading the events.
 #[cfg(test)]

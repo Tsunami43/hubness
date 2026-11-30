@@ -6,7 +6,7 @@ use ratatui::text::Span;
 use serde_json::{Value, json};
 
 use super::session::MODES;
-use crate::core::{Action, Ctx};
+use crate::core::{Action, Ctx, Msg, Reply};
 use crate::ui::Theme;
 use crate::ui::input::TextInput;
 
@@ -22,6 +22,14 @@ pub fn model_items(m: &AgentModelsResponse, describe: bool) -> Vec<(String, Stri
         None => items.extend(m.models.iter().map(|id| (id.clone(), id.clone()))),
     }
     items
+}
+
+/// The composer's own messages: its pickers' answers and the model list.
+pub enum ComposerTask {
+    Agent(Option<String>),
+    Models(anyhow::Result<AgentModelsResponse>),
+    Model(Option<String>),
+    Mode(Option<String>),
 }
 
 pub struct NewSession {
@@ -66,41 +74,36 @@ impl NewSession {
                         (a.kind.clone(), format!("{} — {}{ok}", a.label, a.detail))
                     })
                     .collect();
-                ctx.pick("agent", "Agent", items);
+                ctx.pick(Reply::text(ComposerTask::Agent), "Agent", items);
             }
-            "m" => ctx.get("models", format!("/agents/{}/models", self.agent(ctx))),
-            "o" => ctx.pick("mode", "Permission mode", MODES.iter().map(|(id, l)| (id.to_string(), l.to_string())).collect()),
+            "m" => {
+                let kind = self.agent(ctx);
+                ctx.call(move |c| async move { c.agent_models(&kind).await }, ComposerTask::Models);
+            }
+            "o" => ctx.pick(
+                Reply::text(ComposerTask::Mode),
+                "Permission mode",
+                MODES.iter().map(|(id, l)| (id.to_string(), l.to_string())).collect(),
+            ),
             _ => return false,
         }
         true
     }
 
-    /// Answers of the composer's pickers; false when the key is not the composer's.
-    pub fn on_task(&mut self, key: &str, v: &Value, ctx: &mut Ctx) -> bool {
-        match key {
-            "agent" => {
-                if let Some(a) = v.as_str() {
-                    self.agent = Some(a.to_string());
-                    self.model = None;
-                }
+    /// A message of the composer; `Err(msg)` when it is not the composer's (the screen's own).
+    pub fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) -> Result<(), Msg> {
+        match msg.take::<ComposerTask>()? {
+            ComposerTask::Agent(Some(a)) => {
+                self.agent = Some(a);
+                self.model = None;
             }
-            "models" => match serde_json::from_value::<AgentModelsResponse>(v.clone()) {
-                Ok(m) => ctx.pick("model", "Model", model_items(&m, false)),
-                Err(e) => ctx.error(format!("unexpected response: {e}")),
-            },
-            "model" => {
-                if let Some(m) = v.as_str() {
-                    self.model = (!m.is_empty()).then(|| m.to_string());
-                }
-            }
-            "mode" => {
-                if let Some(m) = v.as_str() {
-                    self.mode = Some(m.to_string());
-                }
-            }
-            _ => return false,
+            ComposerTask::Models(Ok(m)) => ctx.pick(Reply::text(ComposerTask::Model), "Model", model_items(&m, false)),
+            ComposerTask::Models(Err(e)) => ctx.error(e),
+            ComposerTask::Model(Some(m)) => self.model = (!m.is_empty()).then_some(m),
+            ComposerTask::Mode(Some(m)) => self.mode = Some(m),
+            ComposerTask::Agent(None) | ComposerTask::Model(None) | ComposerTask::Mode(None) => {}
         }
-        true
+        Ok(())
     }
 
     /// The `POST /sessions` body (without the scope); `prompt` may be empty for a session

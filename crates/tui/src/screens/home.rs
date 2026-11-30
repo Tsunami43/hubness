@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::composer::NewSession;
 use super::kit::{click_keys, click_list, click_select, clicked_row};
-use crate::core::{Action, Ctx, Handled, Hit, Route, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Route, Screen};
 use crate::ui::input::InputEvent;
 use crate::ui::{Theme, ago, block};
 
@@ -212,11 +212,13 @@ impl Screen for Home {
         self.new.input.paste(text);
     }
 
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        // the composer's pickers and model list (the rest of the screen is keyed)
+        let _ = self.new.on_msg(msg, ctx);
+    }
+
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
         let Some(v) = ctx.ok(result) else { return };
-        if self.new.on_task(key, &v, ctx) {
-            return;
-        }
         match key {
             "started" => {
                 ctx.shared.sessions.insert(0, v.clone());
