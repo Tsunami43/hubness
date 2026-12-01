@@ -187,6 +187,37 @@ pub fn kill_group(pid: u32, signal: i32) {
     }
 }
 
+type SpawnJob = Box<dyn FnOnce() + Send>;
+
+/// The thread every agent process is started from; it lives as long as the hub.
+static SPAWNER: std::sync::LazyLock<std::sync::mpsc::Sender<SpawnJob>> = std::sync::LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<SpawnJob>();
+    std::thread::Builder::new()
+        .name("agent-spawner".into())
+        .spawn(move || {
+            for job in rx {
+                job();
+            }
+        })
+        .expect("agent spawner thread");
+    tx
+});
+
+/// Start an agent's process. A sandboxed one runs under `bwrap --die-with-parent`, and the
+/// kernel reads "parent" as the thread that started it, not the hub: started from a tokio
+/// thread, the agent was killed when that thread went (a worker that has run `block_in_place`
+/// is let go after 10 s idle). So agents are started from one thread that never exits.
+pub fn spawn_child(mut command: tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job: SpawnJob = Box::new(move || {
+        let _in_runtime = runtime.enter();
+        let _ = tx.send(command.spawn());
+    });
+    SPAWNER.send(job).map_err(|_| std::io::Error::other("the agent spawner thread is gone"))?;
+    rx.recv().map_err(|_| std::io::Error::other("the agent spawner thread is gone"))?
+}
+
 /// The last lines an agent wrote to stderr (for the notice when it exits on its own).
 pub type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
@@ -218,4 +249,46 @@ pub fn exit_notice(label: &str, code: Option<i32>, tail: &StderrTail) -> String 
     let all: Vec<&str> = joined.trim().split('\n').collect();
     let t = all[all.len().saturating_sub(15)..].join("\n");
     if t.is_empty() { format!("{label} exited with code {code}") } else { format!("{label} exited with code {code}:\n{t}") }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::Duration;
+
+    /// A process that asks to be killed when its parent goes, as `bwrap --die-with-parent` does.
+    fn dies_with_parent() -> tokio::process::Command {
+        let mut c = tokio::process::Command::new("sleep");
+        c.arg("30").kill_on_drop(true);
+        // SAFETY: prctl is async-signal-safe; nothing else runs between fork and exec
+        unsafe {
+            c.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c
+    }
+
+    /// Start the process from a thread that exits right away, then see whether it is still there.
+    async fn alive_after_its_thread(spawn: fn(tokio::process::Command) -> std::io::Result<tokio::process::Child>) -> bool {
+        let runtime = tokio::runtime::Handle::current();
+        let mut child = std::thread::spawn(move || {
+            let _in_runtime = runtime.enter();
+            spawn(dies_with_parent())
+        })
+        .join()
+        .expect("spawning thread")
+        .expect("sleep starts");
+        tokio::time::timeout(Duration::from_millis(500), child.wait()).await.is_err()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_outlives_the_thread_its_turn_started_on() {
+        // the kernel kills such a process with the thread that started it…
+        assert!(!alive_after_its_thread(|mut c| c.spawn()).await);
+        // …so agents are started from the hub's own thread
+        assert!(alive_after_its_thread(super::spawn_child).await);
+    }
 }
