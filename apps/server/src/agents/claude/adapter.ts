@@ -89,7 +89,12 @@ function writeMcpConfig(ctx: RunContext): McpConfig | null {
   const mcpServers = Object.fromEntries(
     ctx.mcpServers.map((m) => [m.name, m.transport === 'http' || m.transport === 'sse' ? { type: m.transport, url: m.url, headers: m.headers ?? {} } : { command: m.command, args: m.args, env: m.env }]),
   );
-  writeFileSync(file, JSON.stringify({ mcpServers }), { mode: 0o600, flag: 'wx' });
+  try {
+    writeFileSync(file, JSON.stringify({ mcpServers }), { mode: 0o600, flag: 'wx' });
+  } catch (e) {
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
   return { dir, file };
 }
 
@@ -133,7 +138,13 @@ class ClaudeRun {
   constructor(ctx: RunContext) {
     this.ctx = ctx;
     this.mcp = writeMcpConfig(ctx);
-    this.child = spawnCli(ctx, this.mcp);
+    try {
+      this.child = spawnCli(ctx, this.mcp);
+    } catch (e) {
+      // no process to wait for (spawn refuses e.g. a NUL in an argument): the config goes now
+      if (this.mcp) rmSync(this.mcp.dir, { recursive: true, force: true });
+      throw e;
+    }
     // a CLI that dies right away (bad binary, crash on start) closes stdin: the write fails
     // with EPIPE, and an unhandled stream error would take the whole hub down — the exit
     // handler reports the failed turn instead

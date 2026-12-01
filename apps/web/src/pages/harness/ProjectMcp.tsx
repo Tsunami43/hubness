@@ -3,10 +3,14 @@ import { Pencil, Plus, Trash2 } from 'lucide-react';
 import type { McpTransport, ProjectMcpServer, ProjectMcpServerInput } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { useAction, useApi } from '../../lib/query';
+import { dropStored, pairValues, type ValuePair } from '../../lib/mcpValues';
 import { Select } from '../../components/Select';
 import { confirmDialog } from '../../components/Confirm';
 import { Button, ErrorLine, Field, IconButton, Sheet, Spinner, inputCls } from '../../components/ui';
 import { t } from '../../i18n';
+
+/** The names of the values the server is run with: variables of a stdio one, headers of a remote one. */
+const usedValues = (s: Pick<ProjectMcpServer, 'transport' | 'env' | 'headers'>) => (s.transport === 'stdio' ? s.env : s.headers);
 
 export const howRun = (s: Pick<ProjectMcpServer, 'transport' | 'command' | 'args' | 'url'>) => (s.transport === 'stdio' ? [s.command, ...s.args].join(' ') : s.url);
 
@@ -53,7 +57,7 @@ export function ProjectMcpSection({ onAdd }: { onAdd?: () => void }) {
                 <div className="truncate font-mono text-xs text-muted">{howRun(s)}</div>
                 {s.description ? <div className="text-xs text-muted">{s.description}</div> : null}
                 <div className="text-xs text-muted">
-                  {[...s.env, ...s.headers].length ? `${[...s.env, ...s.headers].join(', ')} · ` : ''}
+                  {usedValues(s).length ? `${usedValues(s).join(', ')} · ` : ''}
                   {t('pmcp.attached', { n: s.projectIds.length + s.groupIds.length })}
                 </div>
               </div>
@@ -89,7 +93,7 @@ export function ProjectMcpSection({ onAdd }: { onAdd?: () => void }) {
   );
 }
 
-type Pair = { name: string; value: string; stored: boolean; remove: boolean };
+type Pair = ValuePair;
 
 /** A server kept by the hub, by hand: values of stored variables are replaced or removed, never shown. */
 function ProjectServerForm({ existing, onDone }: { existing?: ProjectMcpServer; onDone: () => void }) {
@@ -107,21 +111,16 @@ function ProjectServerForm({ existing, onDone }: { existing?: ProjectMcpServer; 
   const setPairs = remote ? setHeaders : setEnv;
 
   const { run: save, busy, error } = useAction(async () => {
-    const values = (list: Pair[]) => {
-      const out: Record<string, string | null> = {};
-      for (const p of list) {
-        if (!p.name.trim()) continue;
-        if (p.remove) out[p.name.trim()] = null;
-        else if (p.value !== '' || !p.stored) out[p.name.trim()] = p.value;
-      }
-      return out;
-    };
+    const values = pairValues;
     const body: ProjectMcpServerInput = {
       name: name.trim(),
       transport,
       description,
       ...(remote ? { url: url.trim(), headers: values(headers) } : { command: command.trim(), args: args.split('\n').map((a) => a.trim()).filter(Boolean), env: values(env) }),
     };
+    // the transport changed: the stored values of the other kind are of no use any more
+    if (existing && remote && existing.env.length) body.env = dropStored(existing.env);
+    if (existing && !remote && existing.headers.length) body.headers = dropStored(existing.headers);
     if (existing) await api.updateMcpServer(existing.id, body);
     else await api.createMcpServer(body);
     onDone();
@@ -178,7 +177,7 @@ function ProjectServerForm({ existing, onDone }: { existing?: ProjectMcpServer; 
               value={p.name}
               disabled={p.stored}
               onChange={(e) => setPairs(pairs.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
-              placeholder="NAME"
+              placeholder={t('pmcp.varName')}
             />
             <input
               className={`${inputCls} font-mono text-sm`}

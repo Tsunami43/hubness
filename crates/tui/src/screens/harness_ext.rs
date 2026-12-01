@@ -95,11 +95,13 @@ fn items_of(ext: &HarnessExtensions, section: usize) -> Vec<Item> {
 
 /// What comes back to the view: its loads and saves, and the answers of its prompts.
 pub enum ExtTask {
-    Loaded(Box<anyhow::Result<HarnessExtensions>>),
+    /// The extensions read with this project picked (`None` — the user's own folders).
+    Loaded(Option<String>, Box<anyhow::Result<HarnessExtensions>>),
     /// The picked project (`<id>\u{1f}<name>`, `""` for none); `None` when cancelled.
     Project(Option<String>),
     RulesOpened(anyhow::Result<RulesFileContent>),
-    RulesSaved(anyhow::Result<RulesFileContent>),
+    /// The file at this path saved (or not).
+    RulesSaved(String, anyhow::Result<RulesFileContent>),
     EditorCommand(Option<String>),
     Discard(bool),
 }
@@ -111,12 +113,23 @@ pub struct ExtView {
     nav: Nav,
     project: Option<(String, String)>,
     editor: Option<RulesEditor>,
+    /// `:wq`: the editor closes once its save is answered — a refused save keeps the text.
+    close_after_save: bool,
     pub loaded: bool,
 }
 
 impl ExtView {
     pub fn new(kind: &str) -> Self {
-        Self { kind: kind.to_string(), data: None, error: None, nav: Nav::default(), project: None, editor: None, loaded: false }
+        Self {
+            kind: kind.to_string(),
+            data: None,
+            error: None,
+            nav: Nav::default(),
+            project: None,
+            editor: None,
+            close_after_save: false,
+            loaded: false,
+        }
     }
 
     /// The kind and the picked project, for a call in the background.
@@ -127,7 +140,8 @@ impl ExtView {
     pub fn load(&mut self, ctx: &Ctx) {
         self.loaded = true;
         let (kind, project) = self.scope();
-        ctx.call(move |c| async move { Box::new(c.extensions(&kind, project.as_deref()).await) }, ExtTask::Loaded);
+        let asked = project.clone();
+        ctx.call(move |c| async move { Box::new(c.extensions(&kind, project.as_deref()).await) }, move |r| ExtTask::Loaded(asked, r));
     }
 
     pub fn editing(&self) -> bool {
@@ -153,7 +167,11 @@ impl ExtView {
     fn save(&self, ctx: &mut Ctx) {
         let Some(ed) = &self.editor else { return };
         let ((kind, project), path, content) = (self.scope(), ed.path.clone(), ed.text());
-        ctx.call(move |c| async move { c.save_rules(&kind, &path, &content, project.as_deref()).await }, ExtTask::RulesSaved);
+        let saved = path.clone();
+        ctx.call(
+            move |c| async move { c.save_rules(&kind, &path, &content, project.as_deref()).await },
+            move |r| ExtTask::RulesSaved(saved, r),
+        );
     }
 
     fn details(&self, section: usize, ctx: &mut Ctx) {
@@ -240,9 +258,12 @@ impl ExtView {
             "w" => self.save(ctx),
             "wq" | "x" => {
                 if dirty {
+                    // closed by the answer: a save the hub refuses leaves the text in the editor
+                    self.close_after_save = true;
                     self.save(ctx);
+                } else {
+                    self.editor = None;
                 }
-                self.editor = None;
             }
             "q" if dirty => ctx.error("unsaved changes — :w to save, :q! to discard"),
             "q" | "q!" => self.editor = None,
@@ -298,9 +319,12 @@ impl ExtView {
         ])
     }
 
-    pub fn on_msg(&mut self, task: ExtTask, ctx: &mut Ctx) {
+    /// `section`: the section on display (an index of SECTIONS; `None` — the overview).
+    pub fn on_msg(&mut self, task: ExtTask, section: Option<usize>, ctx: &mut Ctx) {
         match task {
-            ExtTask::Loaded(r) => match *r {
+            // an answer for a project picked before the current one is not this list
+            ExtTask::Loaded(project, _) if project != self.scope().1 => {}
+            ExtTask::Loaded(_, r) => match *r {
                 Ok(v) => {
                     self.data = Some(v);
                     self.error = None;
@@ -314,17 +338,32 @@ impl ExtView {
             }
             ExtTask::Project(None) => {}
             ExtTask::RulesOpened(Ok(v)) => {
+                // the user left Rules before the file came: an editor nobody sees would take the keys
+                if section.and_then(|i| SECTIONS.get(i)).is_none_or(|(_, k)| *k != "rules") {
+                    return;
+                }
+                self.close_after_save = false;
                 self.editor = Some(RulesEditor::new(&v.path, &v.content));
                 ctx.info("i / a / o type · Esc stops typing · :w or Ctrl+S saves · :q closes");
             }
-            ExtTask::RulesSaved(Ok(_)) => {
-                if let Some(ed) = &mut self.editor {
-                    ed.original = ed.text();
+            ExtTask::RulesSaved(path, Ok(_)) => {
+                let close = std::mem::take(&mut self.close_after_save);
+                if self.editor.as_ref().is_some_and(|ed| ed.path == path) {
+                    if close {
+                        self.editor = None;
+                    } else if let Some(ed) = &mut self.editor {
+                        ed.original = ed.text();
+                    }
                 }
                 ctx.info("saved");
                 self.load(ctx);
             }
-            ExtTask::RulesOpened(Err(e)) | ExtTask::RulesSaved(Err(e)) => ctx.error(e),
+            ExtTask::RulesSaved(_, Err(e)) => {
+                // not saved: the editor stays open with the text
+                self.close_after_save = false;
+                ctx.error(e);
+            }
+            ExtTask::RulesOpened(Err(e)) => ctx.error(e),
             ExtTask::EditorCommand(Some(cmd)) => self.editor_command(&cmd, ctx),
             ExtTask::EditorCommand(None) => {}
             ExtTask::Discard(yes) => {
@@ -427,5 +466,73 @@ impl ExtView {
         self.nav.clamp(list.len());
         f.render_stateful_widget(List::new(list).block(block(title, true)).highlight_style(t.selected()), area, &mut self.nav.state);
         click_items(ctx, "ext", area, true, &self.nav.state, &vec![2; items.len()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::test_ctx;
+
+    const RULES: usize = 1;
+
+    fn file(path: &str) -> RulesFileContent {
+        RulesFileContent { path: path.into(), exists: true, content: "old".into() }
+    }
+
+    fn extensions(skill: &str) -> HarnessExtensions {
+        serde_json::from_value(serde_json::json!({
+            "kind": "codex", "skills": [{ "name": skill, "description": "", "path": "/s", "scope": "user" }],
+            "rules": [], "agents": [], "commands": [], "plugins": []
+        }))
+        .expect("extensions as a hub before 0.5 sends them")
+    }
+
+    #[test]
+    fn a_rules_file_opens_only_in_the_section_it_was_asked_from() {
+        assert_eq!(SECTIONS[RULES].1, "rules");
+        let mut ctx = test_ctx();
+        let mut view = ExtView::new("codex");
+        // `e` on a rules file, then `[` `[` to the overview before the file came
+        view.on_msg(ExtTask::RulesOpened(Ok(file("/r/AGENTS.md"))), None, &mut ctx);
+        assert!(!view.editing(), "no editor behind the overview, taking the keys");
+        view.on_msg(ExtTask::RulesOpened(Ok(file("/r/AGENTS.md"))), Some(0), &mut ctx);
+        assert!(!view.editing(), "nor over another section");
+        view.on_msg(ExtTask::RulesOpened(Ok(file("/r/AGENTS.md"))), Some(RULES), &mut ctx);
+        assert!(view.editing());
+    }
+
+    #[tokio::test]
+    async fn wq_closes_the_rules_editor_only_after_the_save_answered() {
+        let mut ctx = test_ctx();
+        let mut view = ExtView::new("codex");
+        view.on_msg(ExtTask::RulesOpened(Ok(file("/r/AGENTS.md"))), Some(RULES), &mut ctx);
+        view.editor.as_mut().expect("the editor").state = EditorState::new(Lines::from("mine"));
+        view.editor_command("wq", &mut ctx);
+        assert!(view.editing(), "open while the save is on its way");
+        view.on_msg(ExtTask::RulesSaved("/r/AGENTS.md".into(), Err(anyhow::anyhow!("403: not a rules file"))), Some(RULES), &mut ctx);
+        assert!(view.editing(), "a refused save keeps the text");
+        assert_eq!(view.editor.as_ref().map(RulesEditor::text).as_deref(), Some("mine"));
+        view.editor_command("wq", &mut ctx);
+        view.on_msg(ExtTask::RulesSaved("/r/AGENTS.md".into(), Ok(file("/r/AGENTS.md"))), Some(RULES), &mut ctx);
+        assert!(!view.editing());
+        // `:w` keeps it open
+        view.on_msg(ExtTask::RulesOpened(Ok(file("/r/AGENTS.md"))), Some(RULES), &mut ctx);
+        view.editor.as_mut().expect("the editor").state = EditorState::new(Lines::from("mine"));
+        view.editor_command("w", &mut ctx);
+        view.on_msg(ExtTask::RulesSaved("/r/AGENTS.md".into(), Ok(file("/r/AGENTS.md"))), Some(RULES), &mut ctx);
+        assert!(view.editing() && !view.editor.as_ref().is_some_and(RulesEditor::dirty));
+    }
+
+    #[tokio::test]
+    async fn the_list_of_another_project_is_dropped() {
+        let mut ctx = test_ctx();
+        let mut view = ExtView::new("codex");
+        view.project = Some(("b".into(), "B".into()));
+        view.on_msg(ExtTask::Loaded(Some("b".into()), Box::new(Ok(extensions("of-b")))), Some(0), &mut ctx);
+        view.on_msg(ExtTask::Loaded(Some("a".into()), Box::new(Ok(extensions("of-a")))), Some(0), &mut ctx);
+        view.on_msg(ExtTask::Loaded(None, Box::new(Err(anyhow::anyhow!("gone")))), Some(0), &mut ctx);
+        assert_eq!(view.data.as_ref().map(|d| d.skills[0].name.as_str()), Some("of-b"));
+        assert!(view.error.is_none());
     }
 }

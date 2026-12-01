@@ -271,6 +271,8 @@ export const tr: Record<MessageKey, string> = {
   'ap.hub': 'Ajan hub’ı değiştirmek istiyor',
   'ap.allowSession': 'Bu oturumda izin ver',
   'ap.hubValues': 'Yanıtınızla yalnızca hub’a gider: ajan bunları görmez.',
+  'ap.hubLines': 'satır: {n}',
+  'ap.hubOnce': 'Her seferinde sorulur: tüm ajanların okuduğunu veya yapabildiğini değiştirir.',
 
   // projects
   'projects.title': 'Projeler',
@@ -1037,7 +1039,12 @@ export const tr: Record<MessageKey, string> = {
   'pmcp.title': 'Projeler için (hub saklar)',
   'pmcp.unbind': 'Ayır',
   'pmcp.value': 'Değer',
-  'pmcp.valuesHint': 'Değerler sunucuda şifreli saklanır ve bir daha gösterilmez; ajan oturumları onları turlarında alır.',
+  'pmcp.valuesHint': 'Değerler sunucuda şifreli saklanır ve bir daha gösterilmez; ajan oturumları onları turlarında alır. Komut, argümanları ve URL olduğu gibi saklanır ve gösterilir: belirteçleri oraya değil, değişkenlere veya başlıklara koyun.',
+  'pmcp.nameTaken': "Hub’da bu adda bir sunucu zaten var: başka bir ad seçin",
+  'pmcp.varName': "AD",
+  'stale.list': "Siz düzenlerken bu başka bir yerde değiştirildi (örneğin bir ajan tarafından). Görmek için yenileyin; buradaki kaydedilmemiş değişiklikleriniz silinir.",
+  'stale.form': "Siz düzenlerken bu başka bir yerde değiştirildi (örneğin bir ajan tarafından). Kaydet sizin sürümünüzü korur; Yenile yenisini alır.",
+  'stale.reload': "Yenile",
   'pmcp.where': 'Nereye eklensin',
   'pmcp.whereAgents': 'Tüm ajanlar (kendi yapılandırmaları)',
   'pmcp.whereHub': 'Projeler için (hub saklar)',

@@ -96,7 +96,7 @@ pub const SCREEN_KEYS: &[(&str, &str, Group)] = &[
     ("i", "start typing (the message box)", Group::Motion),
     ("Tab", "next pane", Group::Panes),
     ("Alt+Tab / Alt+Shift+Tab", "next / previous tab (also Alt+→ / Alt+←)", Group::Panes),
-    ("Alt+1…9", "a tab by its number", Group::Panes),
+    ("Alt+1…9", "a tab by its number (Space t lists every tab, also past the ninth)", Group::Panes),
 ];
 
 /// The token of a key press; `None` for keys that never start a sequence.

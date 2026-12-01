@@ -1,6 +1,7 @@
 //! Hub settings from `HUBNESS_*` environment variables (same names and defaults as the
 //! TypeScript server, so both can run on the same data folder).
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::paths::resolve;
@@ -88,10 +89,33 @@ impl Config {
 /// Environment for child processes (agents, Run, Shell, CLI): without hub settings and
 /// secrets (`HUBNESS_*`, including the secrets key) and without the internal pnpm/npm
 /// variables the hub may have been started with.
-pub fn child_env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(k, _)| {
-            !k.starts_with("HUBNESS_") && !k.starts_with("npm_") && !k.starts_with("PNPM_") && !k.starts_with("pnpm_") && k != "INIT_CWD"
-        })
-        .collect()
+pub fn child_env() -> Vec<(OsString, OsString)> {
+    // `vars_os`: a variable that is not UTF-8 is passed on as it is (`vars` would panic on it,
+    // on every child the hub starts)
+    std::env::vars_os().filter(|(k, _)| !hub_variable(k)).collect()
+}
+
+/// A variable the children never get.
+fn hub_variable(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    [&b"HUBNESS_"[..], b"npm_", b"PNPM_", b"pnpm_"].iter().any(|p| name.starts_with(p)) || name == b"INIT_CWD"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn children_get_neither_hub_settings_nor_a_panic_on_odd_variables() {
+        for hub in ["HUBNESS_SECRET_KEY", "HUBNESS_", "npm_config_x", "PNPM_HOME", "pnpm_x", "INIT_CWD"] {
+            assert!(hub_variable(OsStr::new(hub)), "{hub}");
+        }
+        for other in ["PATH", "HOME", "HUBNES", "MY_HUBNESS_X", "INIT_CWD2", "NPM_TOKEN"] {
+            assert!(!hub_variable(OsStr::new(other)), "{other}");
+        }
+        // names and values that are not UTF-8 are told apart all the same
+        assert!(hub_variable(OsStr::from_bytes(b"HUBNESS_\xff")) && !hub_variable(OsStr::from_bytes(b"\xffHUBNESS_")));
+        assert!(child_env().iter().all(|(k, _)| !hub_variable(k)));
+    }
 }

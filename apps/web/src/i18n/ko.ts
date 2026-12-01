@@ -271,6 +271,8 @@ export const ko: Record<MessageKey, string> = {
   'ap.hub': '에이전트가 허브 변경을 요청합니다',
   'ap.allowSession': '이 세션 동안 허용',
   'ap.hubValues': '답변과 함께 허브에만 전송됩니다. 에이전트는 볼 수 없습니다.',
+  'ap.hubLines': '줄 수: {n}',
+  'ap.hubOnce': '매번 확인합니다. 모든 에이전트가 읽는 내용이나 권한이 바뀌기 때문입니다.',
 
   // projects
   'projects.title': '프로젝트',
@@ -1037,7 +1039,12 @@ export const ko: Record<MessageKey, string> = {
   'pmcp.title': '프로젝트용(허브가 보관)',
   'pmcp.unbind': '연결 해제',
   'pmcp.value': '값',
-  'pmcp.valuesHint': '값은 서버에 암호화되어 저장되며 다시 표시되지 않습니다. 에이전트 세션은 각 턴에서 받습니다.',
+  'pmcp.valuesHint': '값은 서버에 암호화되어 저장되며 다시 표시되지 않습니다. 에이전트 세션은 각 턴에서 받습니다. 명령, 인수, URL은 그대로 저장되고 표시됩니다. 토큰은 거기가 아니라 변수나 헤더에 넣으세요.',
+  'pmcp.nameTaken': "허브에 같은 이름의 서버가 이미 있습니다. 다른 이름을 선택하세요",
+  'pmcp.varName': "이름",
+  'stale.list': "편집하는 동안 다른 곳에서(예: 에이전트가) 변경했습니다. 다시 불러오면 볼 수 있으며, 여기의 저장하지 않은 편집은 사라집니다.",
+  'stale.form': "편집하는 동안 다른 곳에서(예: 에이전트가) 변경했습니다. 저장하면 내 버전이 유지되고, 다시 불러오면 새 버전을 가져옵니다.",
+  'stale.reload': "다시 불러오기",
   'pmcp.where': '추가할 곳',
   'pmcp.whereAgents': '모든 에이전트(각자의 설정)',
   'pmcp.whereHub': '프로젝트용(허브가 보관)',

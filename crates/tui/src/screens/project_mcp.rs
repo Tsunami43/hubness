@@ -314,16 +314,14 @@ impl Screen for ProjectServers {
     }
 
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        // the steps of a new server: a cancelled one drops the draft
+        // the steps of a new server: Esc at any of them drops the draft — nothing is created
+        // (an empty variable name, typed and confirmed, is what finishes the variables)
         if let Some(step) = key.strip_prefix("d-") {
             let answer = result.ok().and_then(|v| v.as_str().map(|x| x.trim().to_string()));
             let Some(d) = self.draft.as_mut() else { return };
             let Some(answer) = answer else {
-                // an empty variable name (or a cancelled value) finishes the variables
-                if step == "var" || step == "value" {
-                    return self.create(ctx);
-                }
                 self.draft = None;
+                ctx.info("Cancelled: no MCP server was added");
                 return;
             };
             match step {
@@ -361,7 +359,7 @@ impl Screen for ProjectServers {
                 "description" => {
                     d.description = answer;
                     if d.transport == "stdio" {
-                        ctx.prompt("d-var", "A variable it needs, e.g. GRAFANA_URL (empty — done)", "");
+                        ctx.prompt("d-var", "A variable it needs, e.g. GRAFANA_URL (empty — done, Esc — cancel)", "");
                     } else {
                         self.create(ctx);
                     }
@@ -377,7 +375,7 @@ impl Screen for ProjectServers {
                     if let Some(var) = d.var.take() {
                         d.env.insert(var, json!(answer));
                     }
-                    ctx.prompt("d-var", "Another variable (empty — done)", "");
+                    ctx.prompt("d-var", "Another variable (empty — done, Esc — cancel)", "");
                 }
                 _ => {}
             }
@@ -451,6 +449,53 @@ impl Screen for ProjectServers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{AppEvent, test_ctx};
+
+    /// The wizard up to the first variable, answered the way the app answers prompts.
+    fn wizard(ctx: &mut Ctx) -> ProjectServers {
+        let mut tab = ProjectServers::default();
+        tab.on_action("n", ctx);
+        for (step, answer) in
+            [("d-name", "grafana"), ("d-transport", "stdio"), ("d-command", "npx"), ("d-args", "-y pkg"), ("d-description", "")]
+        {
+            tab.on_task(step, Ok(json!(answer)), ctx);
+        }
+        assert!(tab.draft.is_some());
+        tab
+    }
+
+    /// Did the tab send a request (its answer comes back as a task)?
+    async fn sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>) -> Option<String> {
+        match tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+            Ok(Some(AppEvent::Task { key, .. })) => Some(key),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn esc_in_the_wizard_adds_nothing() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = test_ctx();
+        ctx.tx = tx;
+        // Esc where a variable's name is asked
+        let mut tab = wizard(&mut ctx);
+        tab.on_task("d-var", Ok(Value::Null), &mut ctx);
+        assert!(tab.draft.is_none());
+        assert_eq!(sent(&mut rx).await, None, "nothing was sent to the hub");
+        // Esc where its secret value is asked: not a server without the variable
+        let mut tab = wizard(&mut ctx);
+        tab.on_task("d-var", Ok(json!("GRAFANA_TOKEN")), &mut ctx);
+        tab.on_task("d-value", Ok(Value::Null), &mut ctx);
+        assert!(tab.draft.is_none());
+        assert_eq!(sent(&mut rx).await, None);
+        // an empty name, confirmed, is what finishes the variables
+        let mut tab = wizard(&mut ctx);
+        tab.on_task("d-var", Ok(json!("GRAFANA_TOKEN")), &mut ctx);
+        tab.on_task("d-value", Ok(json!("glsa_x")), &mut ctx);
+        tab.on_task("d-var", Ok(json!("")), &mut ctx);
+        assert!(tab.draft.is_none());
+        assert_eq!(sent(&mut rx).await.as_deref(), Some("created"), "the server is sent to the hub");
+    }
 
     #[test]
     fn notes_and_commands() {

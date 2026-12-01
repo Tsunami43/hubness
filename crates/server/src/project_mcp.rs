@@ -172,6 +172,10 @@ fn text(v: Option<&str>, field: &str, max: usize) -> ApiResult<String> {
     if s.encode_utf16().count() > max {
         return Err(HttpError::bad_request(format!("{field}: at most {max} characters")));
     }
+    // a NUL can't be passed to a process (argv, the system prompt): refused here
+    if s.contains('\0') {
+        return Err(HttpError::bad_request(format!("{field}: a NUL character is not allowed")));
+    }
     Ok(s)
 }
 
@@ -182,7 +186,9 @@ fn check_args(v: Option<&Value>) -> ApiResult<Vec<String>> {
     if list.len() > 100 {
         return Err(bad());
     }
-    list.iter().map(|a| a.as_str().filter(|s| s.encode_utf16().count() <= 4096).map(str::to_string).ok_or_else(bad)).collect()
+    list.iter()
+        .map(|a| a.as_str().filter(|s| s.encode_utf16().count() <= 4096 && !s.contains('\0')).map(str::to_string).ok_or_else(bad))
+        .collect()
 }
 
 fn var_name_ok(n: &str) -> bool {
@@ -226,17 +232,40 @@ fn merge_values(
     Ok(stored)
 }
 
+/// A field that is a value or absent: `null` is refused, not read as "leave it" (as the TS
+/// server's schema does).
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// The same for a field whose shape is checked later (`args`, `env`, `headers`).
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Err(serde::de::Error::custom("Invalid input: expected a value, received null")),
+        v => Ok(Some(v)),
+    }
+}
+
 /// `POST /mcp-servers` and `PATCH /mcp-servers/:id`.
 #[derive(Deserialize, Default)]
 pub struct Input {
+    #[serde(default, deserialize_with = "present")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     pub transport: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     pub command: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
     pub args: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
     pub url: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
     pub env: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
     pub headers: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     pub catalog: Option<String>,
 }
 
@@ -367,13 +396,25 @@ pub fn bindings(db: &Connection, o: Owner) -> ApiResult<Vec<ProjectMcpBinding>> 
 #[serde(rename_all = "camelCase")]
 pub struct BindingInput {
     pub server_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub note: Option<String>,
 }
+
+/// At most this many servers in one `PUT …/mcp-servers`.
+const MAX_BINDINGS: usize = 100;
 
 #[derive(Deserialize)]
 pub struct BindingsBody {
     bindings: Vec<BindingInput>,
+}
+
+impl BindingsBody {
+    fn checked(self) -> ApiResult<Vec<BindingInput>> {
+        if self.bindings.len() > MAX_BINDINGS {
+            return Err(HttpError::bad_request(format!("bindings: at most {MAX_BINDINGS}")));
+        }
+        Ok(self.bindings)
+    }
 }
 
 /// Replace the owner's servers (in the order given; a repeated one is ignored).
@@ -444,7 +485,13 @@ pub fn context(list: &[ProjectMcpBinding]) -> String {
     out
 }
 
-fn decrypted(keys: &[secrets::Key], id: &str, kind: &str, stored: &Map<String, Value>) -> Option<Vec<(String, String)>> {
+/// The values of a server, opened. None: one of them can't be opened — the key that wrote it is
+/// gone, or there is no usable key at all (`keys` is None); a server without values needs none.
+fn decrypted(keys: Option<&[secrets::Key]>, id: &str, kind: &str, stored: &Map<String, Value>) -> Option<Vec<(String, String)>> {
+    if stored.is_empty() {
+        return Some(vec![]);
+    }
+    let keys = keys?;
     stored
         .iter()
         .map(|(name, blob)| {
@@ -475,11 +522,14 @@ pub fn turn_mcp(db: &Connection, data_dir: &Path, owners: &[Owner]) -> ApiResult
     if bound.is_empty() {
         return Ok(out);
     }
-    let keys = secrets::keys(data_dir)?;
+    // an unusable secret key (unreadable file, a bad HUBNESS_SECRET_KEY) costs the turn the servers
+    // that have values — named in `failed`, so the feed says it — not the turn, and not silently
+    let keys = secrets::keys(data_dir).ok();
+    let keys = keys.as_deref();
     let mut given = vec![];
     for b in bound {
         let Some(r) = row(db, &b.server.id)? else { continue };
-        let (env, headers) = (decrypted(&keys, &r.id, "env", &map_of(&r.env)), decrypted(&keys, &r.id, "header", &map_of(&r.headers)));
+        let (env, headers) = (decrypted(keys, &r.id, "env", &map_of(&r.env)), decrypted(keys, &r.id, "header", &map_of(&r.headers)));
         let (Some(env), Some(headers)) = (env, headers) else {
             out.failed.push(r.name.clone());
             continue;
@@ -547,7 +597,7 @@ async fn project_put(
 ) -> ApiResult<Json<Vec<ProjectMcpBinding>>> {
     s.with(|db, _| {
         crate::catalog::project_or_404(db, &id)?;
-        set_bindings(db, Owner::Project(&id), b.bindings)
+        set_bindings(db, Owner::Project(&id), b.checked()?)
     })
 }
 
@@ -565,7 +615,7 @@ async fn group_put(
 ) -> ApiResult<Json<Vec<ProjectMcpBinding>>> {
     s.with(|db, _| {
         crate::catalog::group_or_404(db, &id)?;
-        set_bindings(db, Owner::Group(&id), b.bindings)
+        set_bindings(db, Owner::Group(&id), b.checked()?)
     })
 }
 
@@ -583,6 +633,86 @@ mod tests {
         assert!(check_definition("stdio", "", "").is_err());
         assert!(var_name_ok("GRAFANA_URL") && !var_name_ok("BAD NAME") && !var_name_ok("1X"));
         assert!(header_name_ok("Authorization") && !header_name_ok("A:B"));
+    }
+
+    #[test]
+    fn a_nul_and_a_null_field_are_refused() {
+        assert!(text(Some("what\0it is"), "description", 4000).is_err());
+        assert_eq!(text(Some("  fine  "), "description", 4000).expect("text"), "fine");
+        assert!(check_args(Some(&json!(["--a", "b\0c"]))).is_err());
+        assert_eq!(check_args(Some(&json!(["--a", "b"]))).expect("args"), vec!["--a", "b"]);
+        for field in ["name", "transport", "command", "args", "url", "env", "headers", "description", "catalog"] {
+            assert!(serde_json::from_value::<Input>(json!({ field: null })).is_err(), "{field}: null");
+        }
+        let b: Input = serde_json::from_value(json!({ "description": "x", "env": { "A": null } })).expect("input");
+        assert_eq!((b.name, b.description.as_deref(), b.args), (None, Some("x"), None), "an absent field is left as it is");
+        assert!(serde_json::from_value::<BindingInput>(json!({ "serverId": "s", "note": null })).is_err());
+        assert!(serde_json::from_value::<BindingInput>(json!({ "serverId": "s" })).expect("binding").note.is_none());
+        let many = BindingsBody { bindings: (0..101).map(|_| BindingInput { server_id: "s".into(), note: None }).collect() };
+        assert!(many.checked().is_err());
+    }
+
+    #[test]
+    fn a_turn_gets_the_servers_of_its_owners_and_names_the_ones_it_cannot_open() {
+        let db = Connection::open_in_memory().expect("db");
+        crate::db::migrations::migrate(&db, crate::db::migrations::MIGRATIONS).expect("migrate");
+        // the owners are only ids here: no project and group rows
+        db.execute_batch("PRAGMA foreign_keys = OFF").expect("pragma");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = |v: Value| serde_json::from_value::<Input>(v).expect("input");
+        let grafana = create(
+            &db,
+            dir.path(),
+            input(json!({ "name": "grafana", "command": "mcp-grafana", "env": { "TOKEN": "glsa" }, "description": "Grafana" })),
+        )
+        .expect("grafana");
+        let docs = create(
+            &db,
+            dir.path(),
+            input(json!({ "name": "docs", "transport": "http", "url": "https://docs.example/mcp", "headers": { "Authorization": "Bearer t" } })),
+        )
+        .expect("docs");
+        let plain = create(&db, dir.path(), input(json!({ "name": "plain", "command": "mcp-plain" }))).expect("plain");
+        let bind = |id: &str, note: &str| BindingInput { server_id: id.into(), note: Some(note.into()) };
+        set_bindings(&db, Owner::Group("g"), vec![bind(&grafana.id, "the group note")]).expect("group");
+        set_bindings(&db, Owner::Project("a"), vec![bind(&grafana.id, "the project note"), bind(&docs.id, "")]).expect("a");
+        set_bindings(&db, Owner::Project("b"), vec![bind(&plain.id, "")]).expect("b");
+
+        // a project session: only what is attached to the project itself
+        let own = turn_mcp(&db, dir.path(), &[Owner::Project("b")]).expect("turn");
+        assert_eq!(own.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["plain"]);
+        // a group session: the group first (its note wins), then its repositories, each server once
+        let owners = [Owner::Group("g"), Owner::Project("a"), Owner::Project("b")];
+        let turn = turn_mcp(&db, dir.path(), &owners).expect("turn");
+        assert_eq!(turn.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["grafana", "docs", "plain"]);
+        assert_eq!(turn.servers[0].env, vec![("TOKEN".to_string(), "glsa".to_string())]);
+        assert_eq!(turn.servers[1].headers, vec![("Authorization".to_string(), "Bearer t".to_string())]);
+        assert!(turn.context.ends_with("- `grafana` — Grafana In this project: the group note\n- `docs`\n- `plain`"), "{}", turn.context);
+        assert!(turn.failed.is_empty());
+
+        // the secret key changed: the stored value names a key the hub no longer has
+        let stored: String = db.query_row("SELECT env FROM mcp_servers WHERE id = ?", [&grafana.id], |r| r.get(0)).expect("env");
+        let blob = map_of(&stored)["TOKEN"].as_str().expect("blob").to_string();
+        let mut parts: Vec<&str> = blob.split(':').collect();
+        parts[1] = "deadbeef";
+        db.execute("UPDATE mcp_servers SET env = ? WHERE id = ?", params![json!({ "TOKEN": parts.join(":") }).to_string(), grafana.id])
+            .expect("update");
+        let after = turn_mcp(&db, dir.path(), &owners).expect("turn");
+        assert_eq!(after.failed, ["grafana"]);
+        assert_eq!(
+            after.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["docs", "plain"],
+            "the others are still handed over"
+        );
+        assert!(!after.context.contains("grafana"), "the agent is not told about a server it does not get");
+
+        // no usable key at all: the servers with values are named, the one without needs no key
+        if std::env::var("HUBNESS_SECRET_KEY").unwrap_or_default().is_empty() {
+            let nowhere = dir.path().join("missing");
+            let none = turn_mcp(&db, &nowhere, &owners).expect("turn");
+            assert_eq!(none.failed, ["grafana", "docs"]);
+            assert_eq!(none.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["plain"]);
+        }
     }
 
     #[test]

@@ -692,7 +692,8 @@ pub struct SshBinding {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HubActionInfo {
-    /// The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind for the session.
+    /// The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind of change to
+    /// the same thing for the session.
     pub action: String,
     /// One line: what happens.
     pub title: String,
@@ -704,6 +705,24 @@ pub struct HubActionInfo {
     /// Values the person fills in on the card (a token for an MCP server); they go with the answer, never into the feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<HubActionField>>,
+    /// What is written, in full (or its diff against what is there now): folded on the card, opened to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<HubActionDetail>>,
+    /// Always asked: "for this session" is not offered (the change gives agents more than they
+    /// have, or writes what they all read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<bool>,
+}
+
+/// A longer text of a hub change: the whole text, or a diff (lines starting with `+`, `-`, a
+/// space, or `@@`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubActionDetail {
+    pub label: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<bool>,
 }
 
 /// A value asked on a hub change's card.

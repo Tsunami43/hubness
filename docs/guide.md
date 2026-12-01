@@ -9,11 +9,16 @@ Installing, running and configuring a hub in detail. The short version is in the
 curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh
 ```
 
-It downloads the latest release for your OS and CPU, checks its sha256 (and its release signature when `minisign` is installed; `hubness update` always checks it) and puts one
+It downloads the latest release for your OS and CPU, checks its sha256 and puts one
 command, `hubness`, into `~/.local/bin`: the hub (server with the web app inside), its
 management commands, the terminal UI and self-update. It is the same command on every
 machine: one that only uses a hub elsewhere answers "n" to running a hub (or passes
 `--no-start`) and uses `hubness tui` and `hubness webapp`.
+
+The installer checks the release signature only when [minisign](https://jedisct1.github.io/minisign/)
+is installed, and says so when it is not: the sha256 alone shows that the download arrived
+intact, not who made it. With minisign a release from 0.5.0 on is not installed without a
+valid signature. `hubness update` always checks the signature (the key is built in).
 
 On a first install in a terminal it asks where the hub keeps its data (default
 `~/.local/share/hubness`), starts it as a service and offers to create an account. Later the
@@ -86,6 +91,10 @@ public address while there is no account:
 hubness user add alice
 hubness server config host 0.0.0.0 && hubness server restart
 ```
+
+The account is created on the hub's machine: with `hubness user add`, or in the web app
+opened there (`http://127.0.0.1:8787`). A hub without its account opened from elsewhere — a
+phone through Tailscale Serve, a reverse proxy — shows the form and says so.
 
 Plain HTTP is fine on a VPN (Tailscale, WireGuard); across the internet put the hub behind an
 HTTPS reverse proxy and connect with `hubness tui --url hub.example.com`. See

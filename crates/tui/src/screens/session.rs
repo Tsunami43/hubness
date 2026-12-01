@@ -14,7 +14,7 @@ use ratatui::widgets::Paragraph;
 use serde_json::{Value, json};
 
 use super::feed::{Detail, event_lines};
-use crate::core::{Action, Ctx, Handled, Msg, Reply, Route, Screen};
+use crate::core::{Action, Backoff, Ctx, Handled, Msg, Reply, Route, Screen, refused_for_good};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::{Theme, block, code, markdown, tail_range, wrap};
 
@@ -54,12 +54,18 @@ pub struct SessionView {
     /// renders events that changed. Valid for `feed_key`.
     feed_cache: HashMap<String, Vec<Line<'static>>>,
     feed_key: Option<(Detail, u16, Theme)>,
+    /// The pause before the live stream is opened again.
+    retry: Backoff,
+    /// The hub refused the live stream for good (the session is deleted): why. Nothing is
+    /// asked again.
+    gone: Option<String>,
 }
 
 /// What comes back to the session view, by job.
-/// A hub change whose card asks values (fields): it is always answered with them, never remembered.
+/// A hub change that is asked every time, never remembered: its card asks values (fields), or
+/// the hub marked it `once` (it changes what every agent reads or may do).
 fn hub_has_fields(p: &Value) -> bool {
-    p["hub"]["fields"].as_array().is_some_and(|f| !f.is_empty())
+    p["hub"]["fields"].as_array().is_some_and(|f| !f.is_empty()) || p["hub"]["once"] == true
 }
 
 enum Task {
@@ -117,6 +123,8 @@ impl SessionView {
             loaded: false,
             feed_cache: HashMap::new(),
             feed_key: None,
+            retry: Backoff::default(),
+            gone: None,
         }
     }
 
@@ -384,7 +392,7 @@ impl Screen for SessionView {
         if let Some(p) = self.pending() {
             a.push(Action::new("y", "Allow / answer"));
             if p["hub"].is_object() && !hub_has_fields(p) {
-                a.push(Action::new("Y", "Allow this kind of hub change for the rest of the session"));
+                a.push(Action::new("Y", "Allow this hub change to the same thing for the rest of the session"));
             }
             a.push(Action::new("n", "Deny"));
             a.push(Action::new("N", "Deny with a reason"));
@@ -525,6 +533,7 @@ impl Screen for SessionView {
     fn on_stream(&mut self, _key: &str, msg: Value, ctx: &mut Ctx) {
         match msg["type"].as_str() {
             Some("snapshot") => {
+                self.retry.reset();
                 self.session = msg["session"].clone();
                 self.events = msg["events"].as_array().cloned().unwrap_or_default();
                 self.feed_cache.clear();
@@ -540,8 +549,19 @@ impl Screen for SessionView {
                 }
             }
             Some("__ended") => {
-                // the hub restarted or the network dropped: reconnect (the snapshot heals the feed)
-                ctx.stream("live", self.path("/stream"));
+                let status = msg["status"].as_u64().map(|s| s as u16);
+                if refused_for_good(status) {
+                    // the session is gone (deleted elsewhere): asking again would never end
+                    let why = msg["error"].as_str().unwrap_or("the hub refused the stream");
+                    let text = format!("This session is no longer on the hub ({why}): the feed is not live");
+                    ctx.error(text.clone());
+                    self.gone = Some(text);
+                } else {
+                    // the hub restarted or the network dropped: reconnect after a pause that
+                    // grows while it stays away (the snapshot heals the feed)
+                    let delay = self.retry.next_delay();
+                    ctx.stream_after("live", self.path("/stream"), delay);
+                }
             }
             _ => {}
         }
@@ -598,6 +618,8 @@ impl Screen for SessionView {
             }
             Task::Deleted(result) => {
                 if ctx.ok(result).is_some() {
+                    // deleted here: its stream ending is no news
+                    ctx.close_stream("live");
                     ctx.go(Route::Home);
                 }
             }
@@ -653,7 +675,9 @@ impl Screen for SessionView {
                 .or_insert_with(|| event_lines(e, self.detail).into_iter().flat_map(|l| wrap(l, width)).collect());
         }
         let mut lines: Vec<Line> = vec![];
-        if self.events.is_empty() {
+        if let Some(gone) = &self.gone {
+            lines.push(Line::styled(gone.clone(), Style::default().fg(t.danger)));
+        } else if self.events.is_empty() {
             lines.push(Line::styled(
                 if self.session.is_null() { "Loading…" } else { "No messages yet — write one below." },
                 t.muted_style(),
@@ -734,6 +758,26 @@ fn event_key(e: &Value, index: usize) -> String {
 #[cfg(test)]
 mod hub_field_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stream_that_ended_is_opened_again_but_not_one_the_hub_refused_for_good() {
+        let mut ctx = crate::core::test_ctx();
+        let mut v = SessionView::new("s1");
+        let key = (ctx.screen, "live".to_string());
+        // the hub restarted: opened again, each time after a longer pause
+        v.on_stream("live", json!({ "type": "__ended", "error": "connection refused", "status": null }), &mut ctx);
+        assert!(ctx.streams.contains_key(&key) && v.gone.is_none());
+        v.on_stream("live", json!({ "type": "__ended", "error": "stream answered 502", "status": 502 }), &mut ctx);
+        assert_eq!(v.retry.clone().next_delay().as_secs(), 4);
+        v.on_stream("live", json!({ "type": "snapshot", "session": { "id": "s1" }, "events": [], "pane": null }), &mut ctx);
+        assert_eq!(v.retry.clone().next_delay().as_secs(), 1, "a snapshot means it works again");
+        // the session was deleted elsewhere: said once, not asked again
+        ctx.close_stream("live");
+        v.on_stream("live", json!({ "type": "__ended", "error": "stream answered 404", "status": 404 }), &mut ctx);
+        assert!(!ctx.streams.contains_key(&key), "no reconnect to a session that is gone");
+        assert!(v.gone.as_deref().is_some_and(|g| g.contains("404")));
+        assert!(matches!(&ctx.status, Some((text, true)) if text.contains("no longer on the hub")));
+    }
 
     fn modal_title(ctx: &Ctx) -> (String, String, bool) {
         match ctx.requests.last() {

@@ -65,6 +65,19 @@ export function layoutGraph(commits: GitCommit[]): { rows: GraphRow[]; width: nu
   return { rows, width };
 }
 
+/** Lanes drawn at most: a narrow sidebar keeps room for the subjects. */
+export const GRAPH_MAX = 6;
+
+/**
+ * Where a lane is drawn: the first GRAPH_MAX in their own columns; every lane beyond shares one
+ * more column, where only the commits' nodes are drawn (no lines) — a commit is never left
+ * without its node, however many branches run side by side.
+ */
+export const drawnLane = (lane: number) => Math.min(lane, GRAPH_MAX);
+
+/** Columns the graph takes for a layout `width` lanes wide (one more than GRAPH_MAX when lanes are folded). */
+export const drawnColumns = (width: number) => Math.min(Math.max(width, 1), GRAPH_MAX + 1);
+
 /** Lane colors of the History commit graph: theme syntax/status variables, so every theme keeps its own palette. */
 export const LANE_COLORS = [
   'var(--color-accent)',

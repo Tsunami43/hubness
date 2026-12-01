@@ -15,7 +15,7 @@ import { HttpError } from '../errors.ts';
 import { readFileSafe, safeJoin } from '../fsops.ts';
 import * as git from '../git.ts';
 import { attachmentPath, MAX_ATTACHMENT, removeSessionAttachments, resolveAttachments, saveAttachment } from '../attachments.ts';
-import { isActive, respondApproval, retire, sendMessage, sessionCwd, stopSession } from '../runtime.ts';
+import { isActive, removeSessionLog, respondApproval, retire, sendMessage, sessionCwd, stopSession } from '../runtime.ts';
 import { callHubTool, forgetHubSession, hubTools, pollHub, respondHub } from '../hub-tools.ts';
 import { browserAction, closeSessionBrowser } from '../browser.ts';
 import { previewPortFor } from '../runs.ts';
@@ -99,6 +99,8 @@ function deleteSessionNow(id: string, folder = false) {
   const s = sessions.get(id);
   // quietly, even mid-turn: a "Stopped" notice would be written for a session that is gone
   retire(id);
+  // its hub changes still waiting, and what was allowed "for this session", go with it
+  forgetHubSession(id);
   // its page in the agents' browser goes with it
   void closeSessionBrowser(id);
   // where the files are, read before the session and its events are gone
@@ -114,6 +116,7 @@ function deleteSessionNow(id: string, folder = false) {
     if (folder) chatDir = chatFolderOf(s);
   }
   sessions.delete(id);
+  removeSessionLog(id);
   if (chatDir) {
     try {
       rmSync(chatDir, { recursive: true, force: true });
@@ -189,7 +192,6 @@ sessionRoutes.patch('/sessions/:id', async (c) => {
 
 sessionRoutes.delete('/sessions/:id', (c) => {
   deleteSessionNow(c.req.param('id'), withFolder(c.req.query('folder')));
-  forgetHubSession(c.req.param('id'));
   return c.json({ ok: true });
 });
 

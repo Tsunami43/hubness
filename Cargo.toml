@@ -69,6 +69,8 @@ crossterm = { version = "=0.29.0", features = ["event-stream"] }
 edtui = "=0.11.9"
 pulldown-cmark = "=0.13.6"
 ratatui = "=0.30.2"
+# the display width of text (wide characters), the version ratatui itself uses
+unicode-width = "=0.2.3"
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
 # bat's syntax definitions (TypeScript, TSX, TOML, Dockerfile…) on top of syntect's defaults
 two-face = { version = "=0.5.3", default-features = false, features = ["syntect-default-fancy"] }

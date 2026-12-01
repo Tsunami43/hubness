@@ -36,6 +36,13 @@ pub struct Overview {
     updating: Option<(String, std::time::Instant)>,
     /// What came of the update (or of asking for it), shown under the version.
     update_note: Option<(String, bool)>,
+    /// How many times the version was asked: answers come back numbered (`version:<n>`).
+    asked: std::cell::Cell<u64>,
+    /// The newest answer shown: an older one that comes later is dropped.
+    shown: u64,
+    /// The last question asked before the update started: its answer (and older ones) tell
+    /// about the hub before it — a failure left from an earlier try is not this update's.
+    before_update: u64,
 }
 
 impl Default for Overview {
@@ -49,6 +56,9 @@ impl Default for Overview {
             version: Value::Null,
             updating: None,
             update_note: None,
+            asked: std::cell::Cell::new(0),
+            shown: 0,
+            before_update: 0,
         }
     }
 }
@@ -128,7 +138,47 @@ impl Overview {
 
     /// `check`: ask the release server again, past the hub's cache of the latest version.
     fn load_version(&self, ctx: &Ctx, check: bool) {
-        ctx.get("version", if check { "/system/version?check=1" } else { "/system/version" });
+        self.asked.set(self.asked.get() + 1);
+        ctx.get(format!("version:{}", self.asked.get()), if check { "/system/version?check=1" } else { "/system/version" });
+    }
+
+    /// The answer to version question `n`.
+    fn on_version(&mut self, n: u64, now: Option<Value>, ctx: &mut Ctx) {
+        // asked before a newer answer already shown: out of date
+        if n < self.shown {
+            return;
+        }
+        // asked before the update started: it says nothing about how the update goes
+        let of_update = n > self.before_update;
+        if let Some((from, at)) = self.updating.as_ref().filter(|_| of_update || now.is_none()) {
+            match update_step(from, now.as_ref().filter(|_| of_update), at.elapsed()) {
+                UpdateStep::Wait => {}
+                UpdateStep::Done => {
+                    let v = now.as_ref().map(|v| s(&v["version"], "").to_string()).unwrap_or_default();
+                    ctx.info(format!("The hub runs hubness {v} now"));
+                    self.update_note = Some((format!("Updated to {v}."), false));
+                    self.updating = None;
+                }
+                UpdateStep::Installed => self.updating = None,
+                UpdateStep::Failed => {
+                    let msg = now.as_ref().and_then(|v| v["update"]["message"].as_str()).unwrap_or("The update failed").to_string();
+                    self.update_note = Some((msg, true));
+                    self.updating = None;
+                }
+                UpdateStep::Timeout => {
+                    self.update_note =
+                        Some(("The hub didn't come back with a new version in 5 minutes: see `hubness server logs`.".into(), true));
+                    self.updating = None;
+                }
+            }
+        }
+        if let Some(v) = now {
+            if self.updating.is_none() && v["update"]["state"] == "failed" && self.update_note.is_none() {
+                self.update_note = Some((s(&v["update"]["message"], "The last update failed").to_string(), true));
+            }
+            self.shown = n;
+            self.version = v;
+        }
     }
 
     fn can_update(&self) -> bool {
@@ -213,42 +263,16 @@ impl Screen for Overview {
             }
             "update-started" => match result {
                 Ok(_) => {
+                    self.before_update = self.asked.get();
                     self.updating = Some((s(&self.version["version"], "").to_string(), std::time::Instant::now()));
                     self.update_note = None;
                     ctx.info("Updating the hub…");
                 }
                 Err(e) => self.update_note = Some((e.to_string(), true)),
             },
-            "version" => {
-                let now = result.ok();
-                if let Some((from, at)) = &self.updating {
-                    match update_step(from, now.as_ref(), at.elapsed()) {
-                        UpdateStep::Wait => {}
-                        UpdateStep::Done => {
-                            let v = now.as_ref().map(|v| s(&v["version"], "").to_string()).unwrap_or_default();
-                            ctx.info(format!("The hub runs hubness {v} now"));
-                            self.update_note = Some((format!("Updated to {v}."), false));
-                            self.updating = None;
-                        }
-                        UpdateStep::Installed => self.updating = None,
-                        UpdateStep::Failed => {
-                            let msg = now.as_ref().and_then(|v| v["update"]["message"].as_str()).unwrap_or("The update failed").to_string();
-                            self.update_note = Some((msg, true));
-                            self.updating = None;
-                        }
-                        UpdateStep::Timeout => {
-                            self.update_note =
-                                Some(("The hub didn't come back with a new version in 5 minutes: see `hubness server logs`.".into(), true));
-                            self.updating = None;
-                        }
-                    }
-                }
-                if let Some(v) = now {
-                    if self.updating.is_none() && v["update"]["state"] == "failed" && self.update_note.is_none() {
-                        self.update_note = Some((s(&v["update"]["message"], "The last update failed").to_string(), true));
-                    }
-                    self.version = v;
-                }
+            k if k.starts_with("version:") => {
+                let n = k["version:".len()..].parse().unwrap_or(0);
+                self.on_version(n, result.ok(), ctx);
             }
             "overview" => match result {
                 Ok(v) => {
@@ -428,6 +452,49 @@ mod tests {
         assert_eq!(update_step("0.5.0", Some(&json!({"version": "0.5.0", "update": {"state": "failed"}})), d), UpdateStep::Failed);
         assert_eq!(update_step("0.5.0", Some(&json!({"version": "0.5.0", "update": {"state": "installed"}})), d), UpdateStep::Installed);
         assert_eq!(update_step("0.5.0", None, UPDATE_TIMEOUT + d), UpdateStep::Timeout);
+    }
+
+    #[tokio::test]
+    async fn version_answers_from_before_the_update_dont_end_it() {
+        let mut ctx = crate::core::test_ctx();
+        let mut o = Overview::default();
+        // an earlier try had failed; the screen shows it and offers the update again
+        let failed = json!({"version": "0.5.0", "latest": "0.6.0", "updateAvailable": true, "canUpdate": true, "update": {"state": "failed", "message": "no network"}});
+        o.load_version(&ctx, false);
+        o.on_task("version:1", Ok(failed.clone()), &mut ctx);
+        assert_eq!(o.update_note, Some(("no network".into(), true)));
+        // `c` asks again, then U starts the update before that answer is back
+        o.load_version(&ctx, true);
+        o.on_task("update-started", Ok(json!({})), &mut ctx);
+        assert!(o.updating.is_some() && o.update_note.is_none());
+        o.on_task("version:2", Ok(failed.clone()), &mut ctx);
+        assert!(o.updating.is_some(), "the old failure is not this update's");
+        assert!(o.update_note.is_none());
+        // asked after the start: the hub's word on this update
+        o.load_version(&ctx, false);
+        o.on_task("version:3", Ok(json!({"version": "0.5.0", "update": {"state": "running"}})), &mut ctx);
+        assert!(o.updating.is_some());
+        o.load_version(&ctx, false);
+        o.on_task("version:4", Err(anyhow::anyhow!("connection refused")), &mut ctx);
+        assert!(o.updating.is_some(), "restarting: wait");
+        o.load_version(&ctx, false);
+        o.on_task("version:5", Ok(json!({"version": "0.6.0", "update": {"state": "idle"}})), &mut ctx);
+        assert!(o.updating.is_none());
+        assert_eq!(o.update_note, Some(("Updated to 0.6.0.".into(), false)));
+        // an older answer that comes late doesn't replace the newer one on screen
+        o.on_task("version:3", Ok(json!({"version": "0.5.0", "update": {"state": "running"}})), &mut ctx);
+        assert_eq!(o.version["version"], "0.6.0");
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_this_update_is_said() {
+        let mut ctx = crate::core::test_ctx();
+        let mut o = Overview { version: json!({"version": "0.5.0"}), ..Default::default() };
+        o.on_task("update-started", Ok(json!({})), &mut ctx);
+        o.load_version(&ctx, false);
+        o.on_task("version:1", Ok(json!({"version": "0.5.0", "update": {"state": "failed", "message": "bad signature"}})), &mut ctx);
+        assert!(o.updating.is_none());
+        assert_eq!(o.update_note, Some(("bad signature".into(), true)));
     }
 
     #[test]

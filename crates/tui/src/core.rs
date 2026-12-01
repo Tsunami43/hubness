@@ -183,6 +183,8 @@ pub enum AppEvent {
         screen: ScreenId,
         key: String,
         error: Option<String>,
+        /// The HTTP status of a stream the hub refused to open (404 — what it follows is gone).
+        status: Option<u16>,
     },
     /// Global session changes (the sidebar list, statuses).
     Global(Value),
@@ -397,6 +399,35 @@ impl Shared {
     }
 }
 
+/// The pauses before a stream that ended is opened again: 1 s, 2 s, 4 s… up to 15 s, back to
+/// 1 s once the stream works. A hub that is down or restarting is asked again at this pace.
+#[derive(Debug, Default, Clone)]
+pub struct Backoff {
+    failures: u32,
+}
+
+impl Backoff {
+    const MAX: std::time::Duration = std::time::Duration::from_secs(15);
+
+    /// The pause before the next attempt (each one longer, up to the limit).
+    pub fn next_delay(&mut self) -> std::time::Duration {
+        let d = std::time::Duration::from_secs(1u64 << self.failures.min(4)).min(Self::MAX);
+        self.failures = self.failures.saturating_add(1);
+        d
+    }
+
+    /// The stream works again.
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// Was a stream refused for good — what it follows is gone (404) or not ours (403)? Opening
+/// it again would only ask the same question forever.
+pub fn refused_for_good(status: Option<u16>) -> bool {
+    matches!(status, Some(403 | 404))
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_screen_id() -> ScreenId {
@@ -473,16 +504,28 @@ impl Ctx {
         self.task(key, async move { c.send::<Value, _>(method, &path, &body).await });
     }
 
-    /// Open (or replace) a live SSE stream; messages arrive in `Screen::on_stream(key, …)`.
+    /// Open (or replace) a live SSE stream; messages arrive in `Screen::on_stream(key, …)`,
+    /// its end as `{ "type": "__ended", "error", "status" }` (`status`: the hub refused it).
     pub fn stream(&mut self, key: impl Into<String>, path: impl Into<String>) {
+        self.stream_after(key, path, std::time::Duration::ZERO);
+    }
+
+    /// [`Ctx::stream`] opened after `delay`: a stream that ended is opened again with a pause
+    /// (see [`Backoff`]), not in a loop that spins while the hub is away.
+    pub fn stream_after(&mut self, key: impl Into<String>, path: impl Into<String>, delay: std::time::Duration) {
         let key = format!("{}{}", self.prefix, key.into());
         if let Some(h) = self.streams.remove(&(self.screen, key.clone())) {
             h.abort();
         }
-        let mut rx = self.client.stream::<Value>(&path.into());
+        let (client, path) = (self.client.clone(), path.into());
         let (tx, screen, k) = (self.tx.clone(), self.screen, key.clone());
         let handle = tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut rx = client.stream::<Value>(&path);
             let mut error = None;
+            let mut status = None;
             while let Some(m) = rx.recv().await {
                 match m {
                     Ok(msg) => {
@@ -491,12 +534,13 @@ impl Ctx {
                         }
                     }
                     Err(e) => {
+                        status = e.downcast_ref::<hubness_client::StreamRefused>().map(|r| r.0);
                         error = Some(e.to_string());
                         break;
                     }
                 }
             }
-            let _ = tx.send(AppEvent::StreamEnded { screen, key: k, error });
+            let _ = tx.send(AppEvent::StreamEnded { screen, key: k, error, status });
         });
         self.streams.insert((self.screen, key), handle);
     }
@@ -697,6 +741,31 @@ mod tests {
         assert!(keyed.msg(Value::Null).is_none());
         assert!(keyed == "tab3:rename");
         assert!(Reply::from("tab0:import-filter").is_live());
+    }
+
+    #[test]
+    fn reconnects_wait_longer_each_time() {
+        let mut b = Backoff::default();
+        let secs: Vec<u64> = (0..7).map(|_| b.next_delay().as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 15, 15, 15]);
+        b.reset();
+        assert_eq!(b.next_delay().as_secs(), 1);
+        assert!(refused_for_good(Some(404)) && refused_for_good(Some(403)));
+        assert!(!refused_for_good(None) && !refused_for_good(Some(502)) && !refused_for_good(Some(401)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_cant_be_opened_ends_with_its_error_after_the_delay() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ctx = test_ctx();
+        ctx.tx = tx;
+        ctx.screen = 3;
+        let started = std::time::Instant::now();
+        ctx.stream_after("live", "/sessions/x/stream", std::time::Duration::from_millis(150));
+        let Some(AppEvent::StreamEnded { screen, key, error, status }) = rx.recv().await else { panic!("the end of the stream") };
+        assert!(started.elapsed() >= std::time::Duration::from_millis(150), "not before the delay");
+        assert_eq!((screen, key.as_str(), status), (3, "live", None), "nothing answers there: no status");
+        assert!(error.is_some());
     }
 
     #[tokio::test]

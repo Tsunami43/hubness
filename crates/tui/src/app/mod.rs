@@ -11,7 +11,7 @@ use ratatui::layout::{Position, Rect};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::core::{Action, AppEvent, Ctx, Handled, Hit, Modal, Reply, Request, Route, Screen, ScreenId, Shared, next_screen_id};
+use crate::core::{Action, AppEvent, Backoff, Ctx, Handled, Hit, Modal, Reply, Request, Route, Screen, ScreenId, Shared, next_screen_id};
 use crate::keymap::{self, Cmd, Lookup};
 use crate::login::{LoginEvent, LoginForm};
 use crate::screens;
@@ -89,6 +89,10 @@ pub struct App {
     follow: bool,
     /// The hub's version, once asked (after the sign-in: `/system/version` needs it).
     hub_version: Option<String>,
+    /// Said once the hub is open (the last switch to its version failed: why).
+    notice: Option<String>,
+    /// The pause before the global stream is opened again.
+    reconnect: Backoff,
 }
 
 /// Where to go after this hub (`Space H`, Settings → Connection).
@@ -115,6 +119,9 @@ enum VersionAdvice {
     /// This binary isn't switched from the TUI (it also runs this machine's hub, the hub is
     /// this machine's, or it is a cargo build): only say how.
     Manual,
+    /// A remote hub on a release from before signing: `hubness update` can't install it, so
+    /// it is never offered — only how to do it with the installer.
+    Unsigned,
 }
 
 fn version_advice(hub: &str, tui: &str, follow: bool, local: bool) -> VersionAdvice {
@@ -127,20 +134,57 @@ fn version_advice(hub: &str, tui: &str, follow: bool, local: bool) -> VersionAdv
         Ordering::Equal => VersionAdvice::None,
         // a hub on this machine may run this very binary: never switched from under it
         Ordering::Less if local => VersionAdvice::Restart,
+        _ if follow && !local && !hubness_core::version::is_signed_release(hub) => VersionAdvice::Unsigned,
         _ if follow && !local => VersionAdvice::Follow,
         _ => VersionAdvice::Manual,
     }
 }
 
-/// A hub on this machine: `http://127.0.0.1:8787`, `http://localhost:9000`, `http://[::1]:8787`.
-fn is_local(url: &str) -> bool {
+/// The host of a hub URL (`[::1]` without the brackets) and its port, if it names one.
+fn host_port(url: &str) -> (&str, Option<u16>) {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = rest.split('/').next().unwrap_or_default();
-    let host = match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    match host.strip_prefix('[') {
+        Some(v6) => {
+            let (h, tail) = v6.split_once(']').unwrap_or((v6, ""));
+            (h, tail.strip_prefix(':').and_then(|p| p.parse().ok()))
+        }
+        None => match host.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse().ok()),
+            None => (host, None),
+        },
+    }
+}
+
+/// A hub on this machine by its name: `http://127.0.0.1:8787`, `http://localhost:9000`,
+/// `http://[::1]:8787`.
+fn is_local(url: &str) -> bool {
+    matches!(host_port(url).0, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Is `ip` an address of this machine? A socket binds only to an address one of its own
+/// interfaces has (a LAN address, the Tailscale one).
+fn is_own_address(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Is the hub at `url` on this machine — also when it is opened by the machine's LAN address
+/// or its Tailscale name (`https://box.tailnet.ts.net`)? Such a hub may run this very binary
+/// (`hubness serve` in a terminal, a unit of its own): it is never switched from under it. A
+/// name that can't be resolved in a moment counts as another machine.
+async fn on_this_machine(url: &str) -> bool {
+    if is_local(url) {
+        return true;
+    }
+    let (host, port) = host_port(url);
+    if host.is_empty() {
+        return false;
+    }
+    let lookup = tokio::net::lookup_host((host.to_string(), port.unwrap_or(443)));
+    match tokio::time::timeout(std::time::Duration::from_secs(3), lookup).await {
+        Ok(Ok(addrs)) => addrs.into_iter().any(|a| is_own_address(a.ip())),
+        _ => false,
+    }
 }
 
 const CACHE: usize = 12;
@@ -155,7 +199,10 @@ enum AppTask {
     Sessions(anyhow::Result<Vec<Value>>),
     Projects(anyhow::Result<Vec<Value>>),
     Groups(anyhow::Result<Vec<Value>>),
-    HubVersion(anyhow::Result<Value>),
+    /// `/system/version` and whether the hub is on this machine (`on_this_machine`).
+    HubVersion(anyhow::Result<Value>, bool),
+    /// The pause after the global stream ended is over: open it again.
+    Reconnect,
 }
 
 impl App {
@@ -165,6 +212,7 @@ impl App {
         login: Option<LoginForm>,
         user: Option<String>,
         follow: bool,
+        notice: Option<String>,
     ) -> Self {
         let base_url = client.base().to_string();
         let ctx = Ctx {
@@ -198,6 +246,8 @@ impl App {
             next: None,
             follow,
             hub_version: None,
+            notice,
+            reconnect: Backoff::default(),
         };
         if app.login.is_none() {
             app.start();
@@ -208,12 +258,12 @@ impl App {
     /// Load the shared data, open the global stream and show the screen (again after a sign-in).
     fn start(&mut self) {
         self.refresh_shared();
+        self.ask_version();
         self.ctx.screen = APP;
-        if self.hub_version.is_none() {
-            // read as plain JSON: its shape may differ between versions, `version` doesn't
-            self.ctx.fetch("/system/version", AppTask::HubVersion);
-        }
         self.ctx.stream("global", "/stream");
+        if let Some(text) = self.notice.take() {
+            self.open_modal(Modal::Message { title: "The hub's version was not installed".into(), text });
+        }
         if self.screens.contains_key(&self.route) {
             self.with_screen(|s, ctx| s.on_show(ctx));
         } else {
@@ -316,6 +366,30 @@ impl App {
         }
     }
 
+    /// Ask the hub's version (at the start, and again whenever the global stream comes back:
+    /// the hub may have restarted as another version). Read as plain JSON: its shape may
+    /// differ between versions, `version` doesn't.
+    fn ask_version(&mut self) {
+        self.ctx.screen = APP;
+        let (client, url) = (self.ctx.client.clone(), self.ctx.client.base().to_string());
+        self.ctx.spawn(async move {
+            let version = client.get::<Value>("/system/version").await;
+            let local = version.is_ok() && on_this_machine(&url).await;
+            AppTask::HubVersion(version, local)
+        });
+    }
+
+    /// The global stream ended (the hub restarted or the network dropped): open it again
+    /// after a pause that grows while the hub stays away.
+    fn reconnect_later(&mut self) {
+        let delay = self.reconnect.next_delay();
+        self.ctx.screen = APP;
+        self.ctx.spawn(async move {
+            tokio::time::sleep(delay).await;
+            AppTask::Reconnect
+        });
+    }
+
     /// Hub-wide data shared by the screens.
     fn refresh_shared(&mut self) {
         self.ctx.screen = APP;
@@ -332,28 +406,46 @@ impl App {
         match task {
             AppTask::Login(result) => self.on_login_result(result),
             AppTask::LoggedOut => self.sign_out(Some("Signed out".into())),
-            AppTask::Agents(Ok(v)) => shared.agents = Some(v),
+            AppTask::Reconnect => {
+                self.ctx.screen = APP;
+                self.ctx.stream("global", "/stream");
+                self.refresh_shared();
+                self.ask_version();
+            }
+            AppTask::Agents(Ok(v)) => {
+                shared.agents = Some(v);
+                // the hub answers again
+                self.reconnect.reset();
+            }
             AppTask::Settings(Ok(v)) => shared.settings = v,
             AppTask::Sessions(Ok(v)) => shared.sessions = v,
             AppTask::Projects(Ok(v)) => shared.projects = v,
             AppTask::Groups(Ok(v)) => shared.groups = v,
-            AppTask::HubVersion(Ok(v)) => {
+            AppTask::HubVersion(Ok(v), local) => {
                 if let Some(version) = v["version"].as_str() {
-                    self.on_hub_version(version.to_string());
+                    self.on_hub_version(version.to_string(), local);
                 }
             }
             // an older hub without the endpoint: nothing to compare
-            AppTask::HubVersion(Err(_)) => {}
-            AppTask::Agents(Err(_))
-            | AppTask::Settings(Err(_))
-            | AppTask::Sessions(Err(_))
-            | AppTask::Projects(Err(_))
-            | AppTask::Groups(Err(_)) => {}
+            AppTask::HubVersion(Err(_), _) => {}
+            // the agent list is what the composer and the Harness screen are made of: a hub
+            // whose answer can't be read (another version) must say so, not look empty
+            AppTask::Agents(Err(e)) => {
+                if shared.agents.is_none() {
+                    self.ctx.error(format!("the hub's agents can't be read: {e}"));
+                }
+            }
+            AppTask::Settings(Err(_)) | AppTask::Sessions(Err(_)) | AppTask::Projects(Err(_)) | AppTask::Groups(Err(_)) => {}
         }
     }
 
     /// The hub runs `version`: offer to match it once per hub version (see `VersionAdvice`).
-    fn on_hub_version(&mut self, version: String) {
+    /// `local`: the hub is on this machine (`on_this_machine`).
+    fn on_hub_version(&mut self, version: String, local: bool) {
+        // asked again after every reconnect: only a hub that changed its version is news
+        if self.hub_version.as_deref() == Some(version.as_str()) {
+            return;
+        }
         let url = self.ctx.client.base().to_string();
         let tui = env!("CARGO_PKG_VERSION");
         self.hub_version = Some(version.clone());
@@ -362,12 +454,16 @@ impl App {
             return;
         }
         let gap = format!("This hub runs hubness {version}, this TUI is {tui}: screens whose API changed between them may fail.");
-        let text = match version_advice(&version, tui, self.follow, is_local(&url)) {
+        let how = crate::match_command(&version);
+        let text = match version_advice(&version, tui, self.follow, local || is_local(&url)) {
             VersionAdvice::None => return,
             VersionAdvice::Follow => {
-                let message =
-                    format!("{gap}\n\nInstall hubness {version} here and reopen the TUI on this hub? (n: keep {tui} for this hub version)");
-                let modal = Modal::Confirm { title: "Match the hub's version".into(), message, key: Reply::from("follow"), danger: false };
+                let message = format!(
+                    "{gap}\n\nInstall hubness {version} here and reopen the TUI on this hub?\n\ny: install it · n: keep {tui} for this hub version · Esc: decide later"
+                );
+                // `danger`: only `y` confirms — the question comes up by itself, a moment after the
+                // start, and Enter typed for something else must not replace the binary
+                let modal = Modal::Confirm { title: "Match the hub's version".into(), message, key: Reply::from("follow"), danger: true };
                 self.open_modal(modal);
                 return;
             }
@@ -376,7 +472,10 @@ impl App {
             }
             VersionAdvice::Manual => format!(
                 "{gap}\n\nThis binary isn't switched from the TUI: it also runs this machine's hub, or it is a cargo build. To match the hub:\n  \
-                 hubness update --version {version}   (a hub service on this machine restarts on it too)"
+                 {how}   (a hub service on this machine restarts on it too)"
+            ),
+            VersionAdvice::Unsigned => format!(
+                "{gap}\n\nhubness {version} was released before releases were signed, so it isn't installed from the TUI. To match the hub:\n  {how}"
             ),
         };
         crate::hubs::keep_version(&url, &version);
@@ -392,15 +491,20 @@ impl App {
         }
     }
 
-    /// The answer to "Match the hub's version".
-    fn on_follow(&mut self, yes: bool) {
+    /// The answer to "Match the hub's version": `y` installs it, `n` keeps this TUI for this
+    /// hub version (remembered), Esc (`None`) only closes — asked again at the next start.
+    fn on_follow(&mut self, answer: Option<bool>) {
         let Some(version) = self.hub_version.clone() else { return };
-        if yes {
-            self.next = Some(Next::Follow(version));
-            self.quit = true;
-        } else {
-            crate::hubs::keep_version(self.ctx.client.base(), &version);
-            self.ctx.info(format!("Keeping this TUI's version on this hub (hubness {version})"));
+        match answer {
+            Some(true) => {
+                self.next = Some(Next::Follow(version));
+                self.quit = true;
+            }
+            Some(false) => {
+                crate::hubs::keep_version(self.ctx.client.base(), &version);
+                self.ctx.info(format!("Keeping this TUI's version on this hub (hubness {version})"));
+            }
+            None => self.ctx.info("Not decided: asked again at the next start"),
         }
     }
 
@@ -591,18 +695,18 @@ impl App {
             AppEvent::Msg { screen, msg } => {
                 self.with_screen_id(screen, |s, ctx| s.on_msg(msg, ctx));
             }
-            AppEvent::Stream { screen: APP, msg, .. } => self.on_global(&msg),
+            AppEvent::Stream { screen: APP, msg, .. } => {
+                self.reconnect.reset();
+                self.on_global(&msg);
+            }
             AppEvent::Stream { screen, key, msg } => {
                 self.with_screen_id(screen, |s, ctx| s.on_stream(&key, msg, ctx));
             }
-            AppEvent::StreamEnded { screen: APP, .. } => {
-                // the hub restarted or the network dropped: reconnect and reload
-                self.ctx.screen = APP;
-                self.ctx.stream("global", "/stream");
-                self.refresh_shared();
-            }
-            AppEvent::StreamEnded { screen, key, error } => {
-                self.with_screen_id(screen, |s, ctx| s.on_stream(&key, serde_json::json!({ "type": "__ended", "error": error }), ctx));
+            // the hub restarted or the network dropped: reconnect and reload, after a pause
+            AppEvent::StreamEnded { screen: APP, .. } => self.reconnect_later(),
+            AppEvent::StreamEnded { screen, key, error, status } => {
+                let ended = serde_json::json!({ "type": "__ended", "error": error, "status": status });
+                self.with_screen_id(screen, |s, ctx| s.on_stream(&key, ended, ctx));
             }
             AppEvent::Global(msg) => self.on_global(&msg),
         }
@@ -929,8 +1033,10 @@ impl App {
             Menu::Tabs => {
                 let mut e = vec![Entry::cmd("n", "Next tab"), Entry::cmd("p", "Previous tab")];
                 let names = self.screens.get(&self.route).map(|s| s.screen.tab_names()).unwrap_or_default();
-                for (i, name) in names.into_iter().enumerate().take(9) {
-                    e.push(Entry { key: (i + 1).to_string(), label: name, group: false });
+                for (i, name) in names.into_iter().enumerate() {
+                    if let Some(key) = tab_key(i) {
+                        e.push(Entry { key: key.to_string(), label: name, group: false });
+                    }
                 }
                 e
             }
@@ -973,8 +1079,13 @@ impl App {
             Menu::Tabs => match key.as_str() {
                 "n" => self.next_tab(true, 1),
                 "p" => self.next_tab(false, 1),
-                d if c.is_ascii_digit() && d != "0" => self.send_key(KeyCode::Char(c), KeyModifiers::ALT, 1),
-                _ => {}
+                _ => {
+                    // straight to the tab, also past the ninth and while its neighbour is typing
+                    let count = self.screens.get(&self.route).map_or(0, |s| s.screen.tab_names().len());
+                    if let Some(i) = (0..count).find(|i| tab_key(*i) == Some(c)) {
+                        self.with_screen(|s, ctx| s.on_action(&format!("tab:{i}"), ctx));
+                    }
+                }
             },
             Menu::Actions => self.run_action(&key),
         }
@@ -1121,6 +1232,8 @@ impl App {
                 _ => keep = Some(Modal::Input { title, value, key, secret, multiline }),
             },
             Modal::Confirm { title, message, key, danger } => match k.code {
+                // the version question: Esc only closes it, `n` is an answer that is remembered
+                KeyCode::Esc if owner == APP && key == "follow" => answer = Some((key, Value::Null)),
                 // Enter alone never confirms something that can't be undone
                 KeyCode::Char('y') => answer = Some((key, Value::Bool(true))),
                 KeyCode::Enter if !danger => answer = Some((key, Value::Bool(true))),
@@ -1199,7 +1312,7 @@ impl App {
                     let url = id.strip_prefix("hub:").map(String::from);
                     self.switch_hub(url);
                 } else if key == "follow" {
-                    self.on_follow(value == Value::Bool(true));
+                    self.on_follow(value.as_bool());
                 }
             } else {
                 self.answer(owner, &key, value);
@@ -1224,6 +1337,13 @@ impl App {
             _ => Route::Chat(id.into()),
         }
     }
+}
+
+/// The key of tab `i` in the `Space t` menu: `1`…`9`, `0` for the tenth, then letters (`n`
+/// and `p` are next / previous).
+fn tab_key(i: usize) -> Option<char> {
+    const KEYS: &str = "1234567890abcdefghijklmoqrstuvwxyz";
+    KEYS.chars().nth(i)
 }
 
 /// Items of a picker matching the filter, best first, with the matched char positions.
@@ -1297,7 +1417,7 @@ mod tests {
         assert_eq!(version_advice("0.4.9", "0.4.9", true, false), None);
         // a remote hub, no hub service here: follow it either way, also down
         assert_eq!(version_advice("0.5.0", "0.4.9", true, false), Follow);
-        assert_eq!(version_advice("0.4.1", "0.4.9", true, false), Follow);
+        assert_eq!(version_advice("0.5.2", "0.5.9", true, false), Follow);
         // this machine's hub is never switched from under it
         assert_eq!(version_advice("0.4.1", "0.4.9", true, true), Restart);
         assert_eq!(version_advice("0.4.1", "0.4.9", false, true), Restart);
@@ -1306,6 +1426,53 @@ mod tests {
         assert_eq!(version_advice("0.5.0", "0.4.9", false, false), Manual);
         assert_eq!(version_advice("0.4.1", "0.4.9", false, false), Manual);
         assert_eq!(version_advice("dev", "0.4.9", true, false), None);
+    }
+
+    #[test]
+    fn a_release_from_before_signing_is_never_offered() {
+        use VersionAdvice::*;
+        let first = hubness_core::version::FIRST_SIGNED;
+        // `hubness update` can't install it: the installer is named instead
+        assert_eq!(version_advice("0.4.9", "0.5.1", true, false), Unsigned);
+        assert_eq!(version_advice("0.4.9", "0.5.1", false, false), Manual);
+        assert_eq!(version_advice("0.4.9", "0.5.1", true, true), Restart, "this machine's own hub");
+        assert_eq!(version_advice(first, "0.5.1", true, false), Follow);
+        assert_eq!(version_advice("0.6.0", first, true, false), Follow);
+        assert!(crate::match_command("0.4.9").contains("install.sh") && crate::match_command("0.4.9").ends_with("--version 0.4.9"));
+        assert_eq!(crate::match_command("0.6.0"), "hubness update --version 0.6.0");
+    }
+
+    #[test]
+    fn every_tab_has_a_key_in_the_tabs_menu() {
+        let keys: Vec<char> = (0..12).filter_map(tab_key).collect();
+        assert_eq!(keys.iter().collect::<String>(), "1234567890ab");
+        let all: Vec<char> = (0..40).filter_map(tab_key).collect();
+        assert!(!all.contains(&'n') && !all.contains(&'p'), "n and p stay next / previous");
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len());
+    }
+
+    #[test]
+    fn a_hub_on_this_machine_is_told_by_its_address() {
+        assert_eq!(host_port("https://box.tailnet.ts.net"), ("box.tailnet.ts.net", None));
+        assert_eq!(host_port("http://10.0.0.5:8787/x"), ("10.0.0.5", Some(8787)));
+        assert_eq!(host_port("http://[::1]:8787"), ("::1", Some(8787)));
+        assert_eq!(host_port("http://[fd7a::1]"), ("fd7a::1", None));
+        assert!(is_own_address("127.0.0.1".parse().unwrap()));
+        // TEST-NET-1 is nobody's address
+        assert!(!is_own_address("192.0.2.1".parse().unwrap()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(on_this_machine("http://localhost:9000")));
+        assert!(!rt.block_on(on_this_machine("http://192.0.2.1:8787")), "a remote address");
+        // an address one of this machine's interfaces has: its hub, whatever the name
+        if let Ok(ip) =
+            std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|_| s.local_addr())).map(|a| a.ip())
+            && !ip.is_unspecified()
+        {
+            assert!(rt.block_on(on_this_machine(&format!("http://{ip}:8787"))), "{ip} is this machine's");
+        }
     }
 
     #[test]
@@ -1328,21 +1495,94 @@ mod tests {
         let mut app = {
             let _guard = rt.enter();
             let (tx, _rx) = mpsc::unbounded_channel();
-            App::new(hubness_client::Client::new("http://hub.invalid:1", None).unwrap(), tx, None, None, true)
+            App::new(hubness_client::Client::new("http://hub.invalid:1", None).unwrap(), tx, None, None, true, None)
         };
-        app.on_hub_version("0.0.1".into());
-        assert!(matches!(&app.modal, Some((APP, Modal::Confirm { .. }, _))), "a hub of another version asks");
-        app.modal = None;
-        app.on_follow(false);
-        assert!(!app.quit);
-        app.on_hub_version("0.0.1".into());
+        app.on_hub_version("99.0.1".into(), false);
+        assert!(
+            matches!(&app.modal, Some((APP, Modal::Confirm { danger: true, .. }, _))),
+            "a hub of another version asks; only y confirms"
+        );
+        // Enter is not an answer; Esc closes without remembering
+        app.handle(key(KeyCode::Enter));
+        assert!(app.modal.is_some() && !app.quit, "Enter does not install anything");
+        app.handle(key(KeyCode::Esc));
+        assert!(app.modal.is_none() && !app.quit);
+        assert_eq!(
+            crate::hubs::Store::load().get("http://hub.invalid:1").and_then(|h| h.keep_version.clone()),
+            None,
+            "Esc remembers nothing"
+        );
+        // the same version again (the stream reconnected): no second question in this run
+        app.on_hub_version("99.0.1".into(), false);
+        assert!(app.modal.is_none());
+        // the next start asks again; `n` is remembered
+        app.hub_version = None;
+        app.on_hub_version("99.0.1".into(), false);
+        assert!(app.modal.is_some(), "asked again after Esc");
+        app.handle(key(KeyCode::Char('n')));
+        assert!(!app.quit && app.modal.is_none());
+        assert_eq!(
+            crate::hubs::Store::load().get("http://hub.invalid:1").and_then(|h| h.keep_version.clone()).as_deref(),
+            Some("99.0.1"),
+            "n keeps this TUI for this hub version"
+        );
+        app.hub_version = None;
+        app.on_hub_version("99.0.1".into(), false);
         assert!(app.modal.is_none(), "not asked again for the same hub version");
-        app.on_hub_version("0.0.2".into());
+        // the hub restarted as another version while the TUI ran
+        app.on_hub_version("99.0.2".into(), false);
         assert!(app.modal.is_some(), "asked again when the hub changes");
+        app.handle(key(KeyCode::Char('y')));
+        assert!(app.quit && matches!(&app.next, Some(Next::Follow(v)) if v == "99.0.2"));
+        // a release from before signing is explained, never offered
+        app.quit = false;
         app.modal = None;
-        app.on_follow(true);
-        assert!(app.quit && matches!(&app.next, Some(Next::Follow(v)) if v == "0.0.2"));
+        app.on_hub_version("0.0.1".into(), false);
+        assert!(matches!(&app.modal, Some((APP, Modal::Message { text, .. }, _)) if text.contains("install.sh")), "the installer is named");
+        // a hub on this machine (told by its address) is never switched from under it; the
+        // answer comes the way it does after a reconnect
+        app.modal = None;
+        app.on_app_task(AppTask::HubVersion(Ok(serde_json::json!({ "version": "99.0.3" })), true));
+        assert!(matches!(&app.modal, Some((APP, Modal::Message { .. }, _))), "only told how");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_global_stream_is_opened_again_after_a_pause_and_the_version_is_asked_again() {
+        let (rt, mut app) = app();
+        let _guard = rt.enter();
+        let ended = || AppEvent::StreamEnded { screen: APP, key: "global".into(), error: Some("refused".into()), status: None };
+        app.handle(ended());
+        app.handle(ended());
+        assert_eq!(app.reconnect.clone().next_delay().as_secs(), 4, "each end waits longer: 1 s, 2 s, then 4 s");
+        // a message of the stream (or the agent list) means the hub is back
+        app.handle(AppEvent::Stream { screen: APP, key: "global".into(), msg: serde_json::json!({ "type": "x" }) });
+        assert_eq!(app.reconnect.clone().next_delay().as_secs(), 1);
+        // the version is asked again with every reconnect: the same one is not news
+        // (a new one is: `declining_keeps_the_version_for_this_hub_version_only`)
+        app.hub_version = Some("99.1.0".into());
+        let same = AppTask::HubVersion(Ok(serde_json::json!({ "version": "99.1.0" })), false);
+        app.handle(AppEvent::Msg { screen: APP, msg: crate::core::Msg::new("", same) });
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn a_failed_switch_is_said_once_the_hub_is_open() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = hubness_client::Client::new("http://127.0.0.1:1", None).unwrap();
+        let app = App::new(client, tx, None, None, true, Some("hubness 0.5.1 could not be installed here".into()));
+        assert!(matches!(&app.modal, Some((APP, Modal::Message { text, .. }, _)) if text.contains("could not be installed")));
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn an_agent_list_that_cant_be_read_is_said() {
+        let (rt, mut app) = app();
+        let _guard = rt.enter();
+        app.on_app_task(AppTask::Agents(Err(anyhow::anyhow!("unexpected response (unknown variant `tree`)"))));
+        assert!(matches!(&app.ctx.status, Some((text, true)) if text.contains("agents") && text.contains("unknown variant")));
     }
 
     /// An app on a hub that isn't there (requests fail in the background), with the runtime
@@ -1352,7 +1592,7 @@ mod tests {
         let app = {
             let _guard = rt.enter();
             let (tx, _rx) = mpsc::unbounded_channel();
-            App::new(hubness_client::Client::new("http://127.0.0.1:1", None).unwrap(), tx, None, None, false)
+            App::new(hubness_client::Client::new("http://127.0.0.1:1", None).unwrap(), tx, None, None, false, None)
         };
         (rt, app)
     }

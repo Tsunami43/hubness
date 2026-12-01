@@ -866,7 +866,7 @@ impl Screen for Projects {
                     Line::styled("N creates one.", t.muted_style()),
                 ])
                 .wrap(Wrap { trim: true })
-                .block(block("groups — G new", gfocus)),
+                .block(block("groups — N new", gfocus)),
                 left,
             );
         } else {
@@ -876,7 +876,7 @@ impl Screen for Projects {
             }
             let heights: Vec<u16> = gitems.iter().map(|i| i.height() as u16).collect();
             f.render_stateful_widget(
-                List::new(gitems).block(block("groups — G new · Enter open", gfocus)).highlight_style(t.selected()),
+                List::new(gitems).block(block("groups — N new · Enter open", gfocus)).highlight_style(t.selected()),
                 left,
                 &mut st,
             );

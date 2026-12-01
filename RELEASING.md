@@ -15,7 +15,12 @@ publishes, for Linux x86_64 and Apple silicon Macs:
 job, with the secret key in the repository secret `MINISIGN_SECRET_KEY`. The public key is
 `minisign.pub` at the repository root: `hubness update` has it built in and installs an
 archive only when the signature checks out and the archive matches its line of
-`SHA256SUMS`; `install.sh` carries the same key and checks it when `minisign` is installed.
+`SHA256SUMS`; `install.sh` carries the same key and checks it only when `minisign` is
+installed (without it the installer says that the signature is not checked). With minisign,
+a release from `FIRST_SIGNED` on that has no `SHA256SUMS.minisig` is refused: deleting the
+signature is no way around it. `FIRST_SIGNED` — the first signed release — is one constant in
+`install.sh` and one in `crates/core/src/version.rs` (a test keeps them equal); a pre-release
+of that very version counts as made before signing.
 A checksum alone proves only that the download is intact — whoever can replace release assets
 can replace the checksum too.
 
@@ -67,7 +72,7 @@ The workflow fails early when the tag doesn't match the version in `Cargo.toml`.
   no API rate limits) and download the `-full` archive of their own target, checking it
   against the signed `SHA256SUMS` (`hubness update` refuses a release without a valid
   signature, so it can't go back to a release made before signing; `install.sh --version`
-  can).
+  can, and without minisign `install.sh` checks only the checksum of any release).
 - `hubness update --check` exits with 10 when a newer release exists; `hubness update`
   replaces the running binary and restarts the hub service when it runs.
 - `hubness --version` and `hubness server status` mention a newer release from a cached

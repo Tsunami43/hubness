@@ -271,6 +271,8 @@ export const zh: Record<MessageKey, string> = {
   'ap.hub': '智能体请求修改中枢',
   'ap.allowSession': '本会话内允许',
   'ap.hubValues': '随你的回答只发送给中枢：智能体看不到。',
+  'ap.hubLines': '行数：{n}',
+  'ap.hubOnce': '每次都会询问：它会改变所有智能体读取的内容或权限。',
 
   // projects
   'projects.title': '项目',
@@ -1037,7 +1039,12 @@ export const zh: Record<MessageKey, string> = {
   'pmcp.title': '用于项目（由中枢保存）',
   'pmcp.unbind': '解除绑定',
   'pmcp.value': '值',
-  'pmcp.valuesHint': '值在服务器上加密保存，不会再次显示；智能体会话在各自的回合中获得它们。',
+  'pmcp.valuesHint': '值在服务器上加密保存，不会再次显示；智能体会话在各自的回合中获得它们。命令、参数和 URL 按原样保存并会显示：令牌请放在变量或请求头中，不要放在那里。',
+  'pmcp.nameTaken': "中枢中已有同名服务器：请换一个名称",
+  'pmcp.varName': "名称",
+  'stale.list': "在你编辑期间，这里的内容已在别处被修改（例如由智能体）。重新加载即可查看；此处未保存的修改将被丢弃。",
+  'stale.form': "在你编辑期间，这里的内容已在别处被修改（例如由智能体）。保存将保留你的版本；重新加载将采用新版本。",
+  'stale.reload': "重新加载",
   'pmcp.where': '添加到',
   'pmcp.whereAgents': '所有智能体（各自的配置）',
   'pmcp.whereHub': '用于项目（由中枢保存）',

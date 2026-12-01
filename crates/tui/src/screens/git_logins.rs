@@ -106,6 +106,13 @@ impl GitLogins {
     }
 
     fn save(&mut self, bindings: Vec<Value>, ctx: &mut Ctx) {
+        // the hub takes the whole list: one made before the stored bindings are known would
+        // silently drop the logins picked for the other hosts
+        if !self.loaded {
+            ctx.error("The logins of this project are still being read — try again in a moment");
+            self.reload(ctx);
+            return;
+        }
         let body: Vec<Value> = bindings.iter().map(|b| json!({ "loginId": b["loginId"], "agents": b["agents"] == true })).collect();
         // shown at once; the hub's answer (with what is used now) replaces it
         self.of["bindings"] = Value::Array(bindings);
@@ -333,6 +340,29 @@ mod tests {
             vec![json!({ "host": "gitlab.com", "loginId": "x", "agents": true })]
         );
         assert_eq!(with_binding(&list, "gitlab.com", None, false), Vec::<Value>::new());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_saved_before_the_bindings_are_read() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = crate::core::test_ctx();
+        ctx.tx = tx;
+        let mut g = GitLogins::project("p1");
+        // the logins are back, the project's own bindings are not: `a` → a host → a login
+        g.on_task("logins", Ok(json!([{ "id": "c", "host": "gitlab.com", "username": "me" }])), &mut ctx);
+        g.on_task("addhost", Ok(json!("gitlab.com")), &mut ctx);
+        g.on_task("pick:gitlab.com", Ok(json!("c")), &mut ctx);
+        assert!(g.bindings().is_empty(), "nothing is shown as saved");
+        assert!(matches!(&ctx.status, Some((_, true))), "said why");
+        // only the reload was sent (two reads), no PUT that would drop the other hosts' logins
+        let mut keys = vec![];
+        while let Ok(Some(crate::core::AppEvent::Task { key, .. })) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+        {
+            keys.push(key);
+        }
+        keys.sort();
+        assert_eq!(keys, ["logins", "of"]);
     }
 
     #[test]

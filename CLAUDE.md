@@ -79,7 +79,10 @@ crates/         Rust server, API client and terminal UI (Cargo workspace)
   agent read the hub and change it: every change waits for an approval card with `hub` in the
   feed (`POST /sessions/:id/hub`, polled at `/sessions/:id/hub/:requestId`), whatever the
   permission mode. `hub-tools-admin.ts` holds the settings / skills / rules / projects /
-  groups tools.
+  groups tools. The card shows what is written in full (`hub-text.ts`: the text or its diff,
+  never a silent cut); "for this session" covers the same kind of change to the same target,
+  never a card with fields or one marked `once`; a request expires with its turn; what the
+  read tools show of other projects is masked (no server arguments, no URL query or userinfo).
 - `project-mcp.ts` — MCP servers the hub keeps for projects and groups (encrypted values,
   bindings like SSH), handed to agent sessions per turn (RunContext `mcpServers`, stdio or
   http / sse) and described in their context; never written to the agents' own configs.

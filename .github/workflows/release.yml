@@ -136,6 +136,8 @@ jobs:
             echo "the MINISIGN_SECRET_KEY secret is not set: releases must be signed (RELEASING.md)" >&2
             exit 1
           fi
+          # the runner's package lists may be stale: a 404 here would fail the release after the builds
+          sudo apt-get update -qq
           sudo apt-get install -y -qq minisign >/dev/null
           key="$RUNNER_TEMP/minisign.key"
           (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")

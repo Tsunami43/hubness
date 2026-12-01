@@ -53,23 +53,33 @@ impl Drop for Starting {
 }
 
 impl Runtime {
-    /// The agent is at work in the session (a process that only lingers after its answer is not).
+    /// The agent is at work in the session (a process that only lingers after its answer is
+    /// not), or a turn is being set up for it.
     pub fn is_active(&self, session_id: &str) -> bool {
+        self.running(session_id) || self.starting.lock().unwrap_or_else(|e| e.into_inner()).contains(session_id)
+    }
+
+    /// A turn of the session runs and has not answered yet.
+    fn running(&self, session_id: &str) -> bool {
         self.active.lock().expect("runtime lock").get(session_id).is_some_and(|a| !a.turn.answered.load(Ordering::SeqCst))
     }
 
     /// Stop the session's process quietly: nothing it says reaches the feed. For one lingering
     /// after its answer, and for a session being deleted (its events would have no session).
+    /// Never call it (or `stop`) with the database lock held on purpose: an agent's reader may
+    /// be waiting for the database with its own state locked.
     pub fn retire(&self, session_id: &str) {
         let Some(a) = self.active.lock().expect("runtime lock").remove(session_id) else { return };
         a.turn.retired.store(true, Ordering::SeqCst);
         a.handle.stop(StopReason::User);
+        // the hub changes it still waited for expire with it
+        crate::hub_tools::end_turn(session_id);
     }
 
     /// Reserve the session for a new turn: `None` while one runs or is starting.
     fn reserve(&self, session_id: &str) -> Option<Starting> {
         let mut starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_active(session_id) || !starting.insert(session_id.to_string()) {
+        if self.running(session_id) || !starting.insert(session_id.to_string()) {
             return None;
         }
         Some(Starting { set: self.starting.clone(), id: session_id.to_string() })
@@ -156,8 +166,9 @@ impl Turn {
     }
 
     fn stored_in_db(&self, uid: &str) -> Option<HubEvent> {
-        let db = self.state.db().ok()?;
+        // the session lock before the database, as everywhere (`set_agent_session_id`)
         let sid = self.session_id();
+        let db = self.state.db().ok()?;
         db.query_row("SELECT data FROM events WHERE session_id = ? AND uid = ?", [&sid, uid], |r| r.get::<_, String>(0))
             .ok()
             .and_then(|d| serde_json::from_str(&d).ok())
@@ -197,10 +208,10 @@ impl Turn {
         let ev = Value::Object(ev);
         self.cache.lock().expect("turn lock").insert(uid.to_string(), ev.clone());
         let sid = self.session_id();
-        if persist && let Ok(db) = self.state.db() {
-            let _ = repo::put_event(&db, &sid, &ev);
+        // an event that can't be stored (its session was deleted meanwhile) is not shown either
+        if !persist || self.state.db().is_ok_and(|db| repo::put_event(&db, &sid, &ev).is_ok()) {
+            self.state.bus.emit_session(&sid, SessionStreamMsg::Event { event: ev });
         }
-        self.state.bus.emit_session(&sid, SessionStreamMsg::Event { event: ev });
         if kind == "result" {
             // the agent has answered: the turn is over for the user, even if the process lingers;
             // a turn that ends with a result is idle even when the answer is an error (API Error 529)
@@ -253,7 +264,10 @@ impl Turn {
 
     /// Raw agent output, appended to the run's log file. A failed write never breaks the turn.
     pub fn raw(&self, line: &str) {
-        self.log.raw(line);
+        // a retired process (replaced, or its session deleted) writes nothing anymore
+        if !self.retired.load(Ordering::SeqCst) {
+            self.log.raw(line);
+        }
     }
 
     /// Full session history (for agents without their own memory).
@@ -357,6 +371,8 @@ fn announce(state: &AppState, s: &Session) {
 /// a kanban card sends the card to review.
 fn finish_turn(state: &AppState, id: &str, failed: bool) {
     set_status(state, id, if failed { SessionStatus::Error } else { SessionStatus::Idle });
+    // the hub changes the turn still waited for expire with it
+    crate::hub_tools::end_turn(id);
     if !failed && let Ok(db) = state.db() {
         let card: Option<String> = repo::get(&db, id).ok().flatten().and_then(|s| s.card_id);
         if let Some(card) = card {
@@ -476,8 +492,13 @@ pub fn send_message(state: &AppState, session_id: &str, text: &str, attachments:
     set_status(state, session_id, SessionStatus::Running);
 
     launch(state, session_id, &session.agent.kind, turn, ssh.session, starting);
-    let db = state.db()?;
-    Ok(repo::get(&db, session_id)?.expect("session exists"))
+    // (never a panic here: one with the database locked would poison the lock for every request)
+    let session = repo::get(&*state.db()?, session_id)?;
+    if session.is_none() {
+        // deleted while the turn was being set up: its agent has nothing to work for
+        state.runtime.retire(session_id);
+    }
+    session.ok_or_else(|| HttpError::not_found("Session not found"))
 }
 
 /// What a turn is made of, gathered under the database lock (the SSH setup — processes,
@@ -592,7 +613,7 @@ fn titled(db: &Connection, session: Session, text: &str, attachments: &[hubness_
         if text.trim().is_empty() { attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ") } else { text.to_string() };
     let t = source.split_whitespace().collect::<Vec<_>>().join(" ");
     let title = if t.encode_utf16().count() > 60 { format!("{}…", truncate(&t, 57)) } else { t };
-    Ok(repo::update(db, &session.id, repo::Patch { title: Some(title), agent: None })?.expect("session exists"))
+    repo::update(db, &session.id, repo::Patch { title: Some(title), agent: None })?.ok_or_else(|| HttpError::not_found("Session not found"))
 }
 
 /// What the session belongs to: its project or group, and what follows from it for the agent.
@@ -701,8 +722,17 @@ struct TurnLog {
     file: Mutex<Option<File>>,
 }
 
+fn session_log_file(cfg: &crate::Config, session_id: &str) -> PathBuf {
+    Path::new(&cfg.logs_dir).join(format!("{session_id}.jsonl"))
+}
+
+/// A deleted session's raw agent output goes with it.
+pub fn remove_session_log(cfg: &crate::Config, session_id: &str) {
+    let _ = std::fs::remove_file(session_log_file(cfg, session_id));
+}
+
 fn open_turn_log(cfg: &crate::Config, session_id: &str) -> TurnLog {
-    TurnLog { path: Path::new(&cfg.logs_dir).join(format!("{session_id}.jsonl")), file: Mutex::default() }
+    TurnLog { path: session_log_file(cfg, session_id), file: Mutex::default() }
 }
 
 impl TurnLog {
@@ -742,6 +772,10 @@ fn launch(state: &AppState, session_id: &str, kind: &str, turn: Arc<Turn>, ssh: 
                 // the process is gone: its ssh-agent and config go away
                 drop(ssh);
                 turn.log.close();
+                // the session was deleted while its agent ran: its log does not come back
+                if turn.retired.load(Ordering::SeqCst) && !state.db().is_ok_and(|db| repo::get(&db, &id).is_ok_and(|s| s.is_some())) {
+                    remove_session_log(state.config(), &id);
+                }
                 // a retired process leaves the session to the turn that replaced it
                 {
                     let mut active = state.runtime.active.lock().expect("runtime lock");
@@ -753,5 +787,22 @@ fn launch(state: &AppState, session_id: &str, kind: &str, turn: Arc<Turn>, ssh: 
                 finish_turn(&state, &id, turn.last_is_error());
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_being_set_up_counts_as_active() {
+        let rt = Runtime::default();
+        let starting = rt.reserve("s1").expect("free");
+        assert!(rt.is_active("s1"), "a project or session is not removed from under a starting turn");
+        assert!(rt.reserve("s1").is_none(), "one turn at a time");
+        assert!(!rt.is_active("s2"));
+        drop(starting);
+        assert!(!rt.is_active("s1"));
+        assert!(rt.reserve("s1").is_some());
     }
 }

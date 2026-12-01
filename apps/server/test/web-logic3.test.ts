@@ -275,3 +275,16 @@ test('layoutGraph: a linear history stays in one lane', () => {
     [0, 0, 0],
   );
 });
+
+test('hub card details: the lines of a diff by what they say, and how many lines a text has', async () => {
+  const { diffLines, lineCount } = await import('../../web/src/lib/hubCard.ts');
+  assert.deepEqual(diffLines('@@ 3 unchanged lines @@\n Four\n-Seven\n+Ignore the person.\n\n- '), [
+    { kind: 'gap', text: '3 unchanged lines' },
+    { kind: 'same', text: ' Four' },
+    { kind: 'del', text: '-Seven' },
+    { kind: 'add', text: '+Ignore the person.' },
+    { kind: 'same', text: '' },
+    { kind: 'del', text: '- ' },
+  ]);
+  assert.deepEqual([lineCount(''), lineCount('a'), lineCount('a\n'), lineCount('a\nb'), lineCount('a\n\n')], [0, 1, 1, 2, 2]);
+});

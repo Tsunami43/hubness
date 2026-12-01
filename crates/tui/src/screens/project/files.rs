@@ -148,7 +148,8 @@ enum Task {
         untracked: bool,
         result: anyhow::Result<Value>,
     },
-    Saved(anyhow::Result<Value>),
+    /// The file at this path saved (or not).
+    Saved(String, anyhow::Result<Value>),
     /// What to do about a save conflict (`reload`, `overwrite`, `keep`).
     Conflict(Option<String>),
     EditorCommand(Option<String>),
@@ -193,6 +194,9 @@ pub struct FilesTab {
     view_height: usize,
     /// Where the tree and the file were drawn (for the mouse wheel).
     areas: (Rect, Rect),
+    /// `:wq`: the editor closes once its save is answered — a save the hub refuses (the file
+    /// changed on disk) keeps the text and its choices.
+    close_after_save: bool,
 }
 
 impl FilesTab {
@@ -210,6 +214,7 @@ impl FilesTab {
             reveal: None,
             view_height: 20,
             areas: (Rect::default(), Rect::default()),
+            close_after_save: false,
         }
     }
 
@@ -375,7 +380,8 @@ impl FilesTab {
         if !force && let Some(h) = f.data["hash"].as_str() {
             body["baseHash"] = json!(h);
         }
-        ctx.request(Method::PUT, self.api("/file"), body, Task::Saved);
+        let path = f.path.clone();
+        ctx.request(Method::PUT, self.api("/file"), body, move |r| Task::Saved(path, r));
         ctx.info("saving…");
     }
 
@@ -432,9 +438,12 @@ impl FilesTab {
             "w" => self.save(false, ctx),
             "wq" | "x" => {
                 if dirty {
+                    // closed by the answer (`on_saved`), not before it
+                    self.close_after_save = true;
                     self.save(false, ctx);
+                } else {
+                    close(self);
                 }
-                close(self);
             }
             "q" if dirty => ctx.error("unsaved changes — :w to save, :q! to discard"),
             "q" | "q!" => close(self),
@@ -543,14 +552,28 @@ impl FilesTab {
         }
     }
 
-    fn on_saved(&mut self, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+    fn on_saved(&mut self, path: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
+        // the answer about a file that is no longer the open one is not this file's content
+        if self.file.as_ref().is_none_or(|f| f.path != path) {
+            match result {
+                Ok(_) => ctx.info(format!("saved {path}")),
+                Err(e) => ctx.error(format!("{path} was not saved: {e}")),
+            }
+            return;
+        }
+        let close = std::mem::take(&mut self.close_after_save);
         match result {
             Ok(v) => {
                 self.set_data(v);
-                if let Some(f) = &mut self.file
-                    && let Some(ed) = &mut f.editor
-                {
-                    ed.original = f.data["content"].as_str().unwrap_or_default().to_string();
+                if let Some(f) = &mut self.file {
+                    if close {
+                        f.editor = None;
+                    } else if let Some(ed) = &mut f.editor {
+                        ed.original = f.data["content"].as_str().unwrap_or_default().to_string();
+                    }
+                }
+                if close {
+                    self.focus = Focus::Viewer;
                 }
                 ctx.info("saved");
             }
@@ -978,7 +1001,7 @@ impl Screen for FilesTab {
                 }
             }
             Task::Diff { path, untracked, result } => self.on_diff(path, untracked, result, ctx),
-            Task::Saved(result) => self.on_saved(result, ctx),
+            Task::Saved(path, result) => self.on_saved(&path, result, ctx),
             Task::Conflict(choice) => self.on_conflict(choice.as_deref(), ctx),
             Task::EditorCommand(cmd) => {
                 if let Some(cmd) = cmd {
@@ -1122,6 +1145,64 @@ mod tests {
         tab.on_msg(Msg::new("", Task::Tree("src".into(), Err(anyhow::anyhow!("404: gone")))), &mut ctx);
         assert!(!tab.expanded.contains("src") && ctx.status.is_none());
         assert_eq!(tab.rows.len(), 2);
+    }
+
+    /// A tab with `path` open in the editor, its text changed to `text`.
+    fn editing(path: &str, text: &str, ctx: &mut Ctx) -> FilesTab {
+        let mut tab = FilesTab::new("p1", Opener::default());
+        tab.open(path, None, ctx);
+        tab.on_msg(Msg::new("", Task::File(path.into(), Ok(json!({ "path": path, "content": "old\n", "hash": "h1" })))), ctx);
+        tab.start_edit(ctx);
+        let f = tab.file.as_mut().expect("the file");
+        f.editor = Some(Editor::new(text, path));
+        f.editor.as_mut().expect("the editor").original = "old\n".into();
+        tab
+    }
+
+    fn editor_open(tab: &FilesTab) -> bool {
+        tab.file.as_ref().is_some_and(|f| f.editor.is_some())
+    }
+
+    #[tokio::test]
+    async fn wq_closes_the_editor_only_after_the_save_answered() {
+        let mut ctx = test_ctx();
+        let mut tab = editing("a.md", "mine", &mut ctx);
+        tab.editor_command("wq", &mut ctx);
+        assert!(editor_open(&tab) && tab.focus == Focus::Editor, "still open while the save is on its way");
+        // the file changed on disk: the text stays, and "overwrite" has something to send
+        tab.on_msg(Msg::new("", Task::Saved("a.md".into(), Err(anyhow::anyhow!("409: changed on disk")))), &mut ctx);
+        assert!(editor_open(&tab), "a refused save keeps the edits");
+        assert!(matches!(crate::core::last_modal(&ctx), Some((title, _)) if title.contains("changed on disk")));
+        assert_eq!(tab.file.as_ref().and_then(|f| f.editor.as_ref()).map(Editor::text).as_deref(), Some("mine"));
+        // any other failure too
+        tab.editor_command("wq", &mut ctx);
+        tab.on_msg(Msg::new("", Task::Saved("a.md".into(), Err(anyhow::anyhow!("500: disk full")))), &mut ctx);
+        assert!(editor_open(&tab));
+        // saved: now it closes
+        tab.editor_command("x", &mut ctx);
+        tab.on_msg(Msg::new("", Task::Saved("a.md".into(), Ok(json!({ "path": "a.md", "content": "mine", "hash": "h2" })))), &mut ctx);
+        assert!(!editor_open(&tab) && tab.focus == Focus::Viewer);
+        assert_eq!(tab.file.as_ref().map(|f| f.data["hash"].clone()), Some(json!("h2")));
+        // `:w` keeps it open and clean; `:wq` with nothing to save closes at once
+        let mut tab = editing("a.md", "mine", &mut ctx);
+        tab.editor_command("w", &mut ctx);
+        tab.on_msg(Msg::new("", Task::Saved("a.md".into(), Ok(json!({ "path": "a.md", "content": "mine", "hash": "h2" })))), &mut ctx);
+        assert!(editor_open(&tab) && !tab.file.as_ref().and_then(|f| f.editor.as_ref()).is_some_and(Editor::dirty));
+        tab.editor_command("wq", &mut ctx);
+        assert!(!editor_open(&tab));
+    }
+
+    #[tokio::test]
+    async fn a_save_answer_of_another_file_is_not_this_files_content() {
+        let mut ctx = test_ctx();
+        let mut tab = FilesTab::new("p1", Opener::default());
+        tab.open("b.md", None, &mut ctx);
+        tab.on_msg(Msg::new("", Task::File("b.md".into(), Ok(json!({ "path": "b.md", "content": "b\n", "hash": "hb" })))), &mut ctx);
+        // a.md was saved just before b.md was opened; its answer comes now
+        tab.on_msg(Msg::new("", Task::Saved("a.md".into(), Ok(json!({ "path": "a.md", "content": "a\n", "hash": "ha" })))), &mut ctx);
+        let f = tab.file.as_ref().expect("the file");
+        assert_eq!((f.path.as_str(), f.data["content"].clone(), f.data["hash"].clone()), ("b.md", json!("b\n"), json!("hb")));
+        assert_eq!(ctx.status, Some(("saved a.md".into(), false)));
     }
 
     fn e(path: &str, dir: bool) -> Entry {

@@ -208,13 +208,34 @@ pub(super) fn skills_in(&(ref dir, scope): &Dir) -> Vec<SkillInfo> {
         .collect()
 }
 
-pub(super) fn agents_in(&(ref dir, scope): &Dir) -> Vec<SubagentInfo> {
+/// The real path of `path`, or of its nearest folder that exists (a file not written yet).
+fn real_of(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|a| std::fs::canonicalize(a).ok())
+}
+
+/// Whether `path` really lies in the project folder. A repository can carry symlinks
+/// (`.claude/agents/x.md -> ~/.bashrc`): what leads out of the project is neither listed nor
+/// written.
+pub(super) fn in_project(root: &Path, path: &Path) -> bool {
+    matches!((real_of(root), real_of(path)), (Some(base), Some(real)) if real.starts_with(&base))
+}
+
+/// The files of a subagent / command folder the hub may show and change: all of a user
+/// folder, of a project one those inside the project.
+fn allowed(scope: ExtensionScope, root: Option<&Path>, path: &Path) -> bool {
+    match root {
+        Some(root) if scope == ExtensionScope::Project => in_project(root, path),
+        _ => true,
+    }
+}
+
+pub(super) fn agents_in(&(ref dir, scope): &Dir, root: Option<&Path>) -> Vec<SubagentInfo> {
     names(dir)
         .into_iter()
         .filter_map(|n| {
             let path = dir.join(&n);
             let stem = n.strip_suffix(".md")?;
-            if !is_file(&path) {
+            if !is_file(&path) || !allowed(scope, root, &path) {
                 return None;
             }
             let (f, _) = parse_frontmatter(&read_head(&path, HEAD_BYTES));
@@ -225,7 +246,7 @@ pub(super) fn agents_in(&(ref dir, scope): &Dir) -> Vec<SubagentInfo> {
         .collect()
 }
 
-pub(super) fn commands_in(&(ref dir, scope): &Dir) -> Vec<CommandInfo> {
+pub(super) fn commands_in(&(ref dir, scope): &Dir, root: Option<&Path>) -> Vec<CommandInfo> {
     let one = |path: &Path, name: String| {
         let (f, body) = parse_frontmatter(&read_head(path, HEAD_BYTES));
         let d = field(&f, "description");
@@ -238,12 +259,15 @@ pub(super) fn commands_in(&(ref dir, scope): &Dir) -> Vec<CommandInfo> {
         if let Some(stem) = n.strip_suffix(".md")
             && is_file(&path)
         {
-            out.push(one(&path, stem.to_string()));
+            if allowed(scope, root, &path) {
+                out.push(one(&path, stem.to_string()));
+            }
         } else if is_dir(&path) {
             // a sub-folder is a namespace: frontend/review.md → frontend:review
             for m in names(&path) {
                 if let Some(stem) = m.strip_suffix(".md")
                     && is_file(&path.join(&m))
+                    && allowed(scope, root, &path.join(&m))
                 {
                     out.push(one(&path.join(&m), format!("{n}:{stem}")));
                 }
@@ -282,7 +306,7 @@ fn targets_of(dirs: &[Dir]) -> ExtensionTargets {
 
 pub(super) fn extensions_of(agent: &dyn Agent, project: Option<&Path>) -> HarnessExtensions {
     let l = agent.extensions(project);
-    let mut agents: Vec<SubagentInfo> = l.agents.iter().flat_map(agents_in).collect();
+    let mut agents: Vec<SubagentInfo> = l.agents.iter().flat_map(|d| agents_in(d, project)).collect();
     let rules = rules_of(&l);
     let targets = HarnessExtensionTargets { agents: targets_of(&l.agents), commands: targets_of(&l.commands) };
     agents.extend(l.more_agents);
@@ -293,7 +317,7 @@ pub(super) fn extensions_of(agent: &dyn Agent, project: Option<&Path>) -> Harnes
         skills: l.skills.iter().flat_map(skills_in).collect(),
         rules,
         agents,
-        commands: l.commands.iter().flat_map(commands_in).collect(),
+        commands: l.commands.iter().flat_map(|d| commands_in(d, project)).collect(),
         plugins: l.plugins,
     }
 }
@@ -312,6 +336,8 @@ pub(super) fn listed_rules(agent: &dyn Agent, project: Option<&Path>, path: Opti
 // ---------- new subagents and commands, edits, the trash ----------
 
 const MAX_ITEM_BODY: usize = 256 * 1024;
+/// As the TS server's schema: at most this many characters (UTF-16 units) in a description.
+const MAX_ITEM_DESCRIPTION: usize = 4000;
 
 /// What a new subagent / command is made of (`POST /api/harness/subagents|commands`).
 #[derive(serde::Deserialize)]
@@ -363,12 +389,19 @@ fn item_to_trash(data_dir: &Path, path: &Path, kind: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// A frontmatter value: JSON-quoted (valid YAML) unless it is plain enough as is.
-fn yaml_value(v: &str) -> String {
+/// Plain words YAML reads as something else than the string (null, booleans in both YAML
+/// versions, numbers).
+const YAML_WORDS: [&str; 12] = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", "nan", "inf", "infinity"];
+
+/// A frontmatter value: plain only when YAML reads it back as the same string — it starts with
+/// a letter (a leading `-` opens a list, a digit may be a number or a date) and is no YAML
+/// word; JSON-quoted (valid YAML) otherwise. `yamlValue` in extensions.ts is the same.
+pub(super) fn yaml_value(v: &str) -> String {
     let mut chars = v.chars();
-    let plain = chars.next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    let plain = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '/' | '-'))
-        && !v.ends_with(' ');
+        && !v.ends_with(' ')
+        && !YAML_WORDS.iter().any(|w| w.eq_ignore_ascii_case(v));
     if plain { v.to_string() } else { serde_json::to_string(v).expect("json") }
 }
 
@@ -380,6 +413,9 @@ pub(super) fn create_item(data_dir: &Path, kind: ItemKind, b: ItemBody, project:
     let name_ok = (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !name_ok {
         return Err(HttpError::bad_request("name: letters, digits, - and _ (at most 64)"));
+    }
+    if len(&b.description) > MAX_ITEM_DESCRIPTION {
+        return Err(HttpError::bad_request(format!("description: Too big: expected string to have <={MAX_ITEM_DESCRIPTION} characters")));
     }
     let description = b.description.trim();
     if kind == ItemKind::Agents && description.is_empty() {
@@ -401,6 +437,8 @@ pub(super) fn create_item(data_dir: &Path, kind: ItemKind, b: ItemBody, project:
     let scope = if b.scope == ItemScope::Project { ExtensionScope::Project } else { ExtensionScope::User };
     let mut seen: Vec<&str> = vec![];
     let mut files: Vec<(&'static str, PathBuf, String)> = vec![];
+    // every file in the way is named: `replace` swaps them all
+    let mut taken: Vec<(&'static str, String)> = vec![];
     for k in &b.agents {
         if seen.contains(&k.as_str()) {
             continue;
@@ -414,15 +452,14 @@ pub(super) fn create_item(data_dir: &Path, kind: ItemKind, b: ItemBody, project:
             return Err(HttpError::bad_request(format!("{} has no {pr}{what}", agent.label())));
         };
         let file = dir.join(format!("{name}.md"));
+        // a project's folder may be a symlink out of the project (a cloned repository): nothing is written through it
+        if let (ExtensionScope::Project, Some(root)) = (scope, project)
+            && !in_project(root, dir)
+        {
+            return Err(HttpError::new(409, format!("{} leads out of the project folder — the hub does not write there", p(dir))));
+        }
         if file.exists() && b.replace != Some(true) {
-            return Err(HttpError::new(
-                409,
-                format!(
-                    "{} already has “{name}” ({}) — pass replace to swap it (the old one goes to the hub trash)",
-                    agent.label(),
-                    p(&file)
-                ),
-            ));
+            taken.push((agent.label(), p(&file)));
         }
         let fields: Vec<(&str, &str)> = match (kind, l.subagent_mode) {
             (ItemKind::Commands, _) if description.is_empty() => vec![],
@@ -437,6 +474,24 @@ pub(super) fn create_item(data_dir: &Path, kind: ItemKind, b: ItemBody, project:
             format!("---\n{}\n---\n\n", lines.join("\n"))
         };
         files.push((agent.kind(), file, format!("{head}{}\n", b.body.trim())));
+    }
+    if let [(label, file)] = taken.as_slice() {
+        return Err(HttpError::new(
+            409,
+            format!("{label} already has “{name}” ({file}) — pass replace to swap it (the old one goes to the hub trash)"),
+        ));
+    }
+    if !taken.is_empty() {
+        let labels: Vec<&str> = taken.iter().map(|(l, _)| *l).collect();
+        let paths: Vec<&str> = taken.iter().map(|(_, f)| f.as_str()).collect();
+        return Err(HttpError::new(
+            409,
+            format!(
+                "{} already have “{name}” ({}) — pass replace to swap them (the old ones go to the hub trash)",
+                labels.join(", "),
+                paths.join(", ")
+            ),
+        ));
     }
     for (k, file, text) in files {
         if file.exists() {
@@ -470,4 +525,78 @@ pub(super) fn delete_item(data_dir: &Path, agent: &dyn Agent, project: Option<&P
         item_to_trash(data_dir, &file, agent.kind())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same table as `YAML_VECTORS` in mcp-extensions.test.ts, where a YAML parser reads
+    /// every written value back as the same string: the two servers write the same files.
+    #[test]
+    fn yaml_value_vectors() {
+        let vectors = [
+            ("tester", "tester"),
+            ("Ship it", "Ship it"),
+            ("code-reviewer_2", "code-reviewer_2"),
+            ("docs/api v1.2", "docs/api v1.2"),
+            ("Writes tests: unit first", "\"Writes tests: unit first\""),
+            ("- reviews code", "\"- reviews code\""),
+            ("-", "\"-\""),
+            ("-foo", "\"-foo\""),
+            ("_private", "\"_private\""),
+            ("null", "\"null\""),
+            ("Null", "\"Null\""),
+            ("true", "\"true\""),
+            ("FALSE", "\"FALSE\""),
+            ("yes", "\"yes\""),
+            ("No", "\"No\""),
+            ("on", "\"on\""),
+            ("off", "\"off\""),
+            ("y", "\"y\""),
+            ("n", "\"n\""),
+            ("123", "\"123\""),
+            ("1.5", "\"1.5\""),
+            ("1e3", "\"1e3\""),
+            ("0x1F", "\"0x1F\""),
+            ("2024-01-01", "\"2024-01-01\""),
+            ("nan", "\"nan\""),
+            ("trailing ", "\"trailing \""),
+            ("two\nlines", "\"two\\nlines\""),
+            ("--- x", "\"--- x\""),
+            ("say \"hi\" # now", "\"say \\\"hi\\\" # now\""),
+            ("", "\"\""),
+        ];
+        for (value, written) in vectors {
+            assert_eq!(yaml_value(value), written, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_project_file_that_leads_out_of_the_project_is_not_listed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (project, outside) = (tmp.path().join("project"), tmp.path().join("outside"));
+        let agents = project.join(".claude").join("agents");
+        std::fs::create_dir_all(&agents).expect("agents");
+        std::fs::create_dir_all(outside.join("shared")).expect("outside");
+        std::fs::write(agents.join("own.md"), "---\nname: own\n---\n").expect("own");
+        std::fs::write(outside.join("secret.md"), "---\nname: secret\n---\n").expect("secret");
+        std::fs::write(outside.join("shared").join("far.md"), "x").expect("far");
+        std::os::unix::fs::symlink(outside.join("secret.md"), agents.join("leak.md")).expect("link");
+        std::os::unix::fs::symlink(agents.join("own.md"), agents.join("alias.md")).expect("alias");
+        std::os::unix::fs::symlink(outside.join("shared"), agents.join("ns")).expect("dir link");
+
+        let dir: Dir = (agents.clone(), ExtensionScope::Project);
+        let listed = |root: Option<&Path>| agents_in(&dir, root).into_iter().map(|a| a.path).collect::<Vec<_>>();
+        assert_eq!(listed(Some(&project)), [p(&agents.join("alias.md")), p(&agents.join("own.md"))], "a link inside the project is fine");
+        assert_eq!(commands_in(&dir, Some(&project)).len(), 2, "neither the linked file nor the linked folder's files");
+        // a user folder is the person's own: links out of it are theirs
+        let user: Dir = (agents.clone(), ExtensionScope::User);
+        assert_eq!(agents_in(&user, Some(&project)).len(), 3);
+        assert_eq!(commands_in(&user, Some(&project)).len(), 4);
+
+        assert!(in_project(&project, &agents.join("new.md")), "a file not written yet");
+        assert!(!in_project(&project, &agents.join("ns").join("new.md")));
+        assert!(!in_project(&project, &outside));
+    }
 }

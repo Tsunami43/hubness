@@ -5,7 +5,7 @@ import type { GitCommit, GitStash } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { confirmDialog } from '../../components/Confirm';
 import { useApi } from '../../lib/query';
-import { laneColor, type GraphRow } from '../../lib/gitGraph';
+import { drawnColumns, drawnLane, GRAPH_MAX, laneColor, type GraphRow } from '../../lib/gitGraph';
 import { DiffView } from '../../components/DiffView';
 import { Button, ErrorLine, inputCls } from '../../components/ui';
 import { t } from '../../i18n';
@@ -21,10 +21,8 @@ const PAD = 8;
 const KNOT_H = 16;
 const R = 5;
 const STROKE = 1.6;
-/** Lanes drawn at most: a narrow sidebar keeps room for the subjects. */
-export const GRAPH_MAX = 6;
 const laneX = (i: number) => PAD + i * LANE_W;
-export const graphWidth = (lanes: number) => PAD * 2 + (Math.min(lanes, GRAPH_MAX) - 1) * LANE_W;
+export const graphWidth = (lanes: number) => PAD * 2 + (drawnColumns(lanes) - 1) * LANE_W;
 
 /** Straight lanes stretched to any height (above or below a node, or past an unfolded commit). */
 function Lanes({ lanes, width, skip }: { lanes: (string | null)[]; width: number; skip?: number }) {
@@ -40,15 +38,17 @@ function Lanes({ lanes, width, skip }: { lanes: (string | null)[]; width: number
 /** The graph column of a commit row: lanes from above, the node with its branch and merge curves, lanes below. */
 export function GraphCell({ row, width, head }: { row: GraphRow; width: number; head: boolean }) {
   const mid = KNOT_H / 2;
-  const x = laneX(row.col);
-  const node = row.merge ? 4 : 3.5;
   const visible = (i: number) => i < GRAPH_MAX;
+  // a commit of a lane beyond the drawn ones still gets its node, in the column they share
+  const shown = visible(row.col);
+  const x = laneX(drawnLane(row.col));
+  const node = row.merge ? 4 : 3.5;
   const paths: { d: string; color: string }[] = [];
   row.above.forEach((h, i) => {
     if (visible(i) && h && i !== row.col && !row.childCols.includes(i) && row.below[i] === h) paths.push({ d: `M${laneX(i)} 0V${KNOT_H}`, color: laneColor(i) });
   });
-  if (!row.tip && row.childCols.includes(row.col)) paths.push({ d: `M${x} 0V${mid - node}`, color: laneColor(row.col) });
-  if (row.parentCols.includes(row.col)) paths.push({ d: `M${x} ${mid + node}V${KNOT_H}`, color: laneColor(row.col) });
+  if (shown && !row.tip && row.childCols.includes(row.col)) paths.push({ d: `M${x} 0V${mid - node}`, color: laneColor(row.col) });
+  if (shown && row.parentCols.includes(row.col)) paths.push({ d: `M${x} ${mid + node}V${KNOT_H}`, color: laneColor(row.col) });
   for (const i of row.childCols) {
     if (i === row.col || !visible(i)) continue;
     const xi = laneX(i);
@@ -75,13 +75,11 @@ export function GraphCell({ row, width, head }: { row: GraphRow; width: number; 
         {paths.map((p, i) => (
           <path key={i} d={p.d} stroke={p.color} strokeWidth={STROKE} fill="none" />
         ))}
-        {visible(row.col) ? (
-          row.merge ? (
-            <rect x={x - node} y={mid - node} width={node * 2} height={node * 2} fill="none" stroke={color} strokeWidth={STROKE} transform={`rotate(45 ${x} ${mid})`} />
-          ) : (
-            <circle cx={x} cy={mid} r={node} fill={head ? color : 'none'} stroke={color} strokeWidth={STROKE} />
-          )
-        ) : null}
+        {row.merge ? (
+          <rect x={x - node} y={mid - node} width={node * 2} height={node * 2} fill="none" stroke={color} strokeWidth={STROKE} transform={`rotate(45 ${x} ${mid})`} />
+        ) : (
+          <circle cx={x} cy={mid} r={node} fill={head ? color : 'none'} stroke={color} strokeWidth={STROKE} />
+        )}
       </svg>
       <Lanes lanes={row.below} width={width} />
     </span>

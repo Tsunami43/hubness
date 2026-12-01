@@ -15,15 +15,126 @@ interface ExecResult {
 
 /**
  * Put before every hub git call: a sandboxed agent can write `.git/config` and hooks, and the
- * hub runs git outside the sandbox, so programs the repository names are never started.
+ * hub runs git outside the sandbox, so programs the repository names are never started. Only
+ * https, http, ssh and local-path transports are used (no remote helper such as `ext::`).
+ * Enough for calls that only list or read config (`ls-files`, `check-ignore`, `config`);
+ * everything else goes through `git()` below, which also handles what can't be switched off
+ * with a fixed option (see repoGuard).
  */
-export const SAFE_GIT_ARGS = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+export const SAFE_GIT_ARGS = [
+  ...['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.askPass=', 'submodule.recurse=false'],
+  ...['protocol.allow=never', 'protocol.https.allow=always', 'protocol.http.allow=always', 'protocol.ssh.allow=always', 'protocol.file.allow=always'],
+].flatMap((c) => ['-c', c]);
 
-function git(cwd: string, args: string[], timeout = 30_000, extraEnv: Record<string, string> = {}): Promise<ExecResult> {
+/**
+ * Keys of a repository's own config (`.git/config`, a worktree's, files they include) that start
+ * a program or send the connection elsewhere. The same expression as `NAMED` in git.rs.
+ */
+const NAMED =
+  '^(filter\\..*\\.(clean|smudge|process)|merge\\..*\\.driver|gpg\\.(.*\\.)?program|gpg\\.ssh\\.defaultkeycommand|http\\..*|url\\..*|credential\\..*|remote\\..*\\.(proxy|proxyauthmethod|vcs|uploadpack|receivepack)|core\\.gitproxy|protocol\\..*)$';
+const FILTER_KEY = /^filter\.(.*)\.(clean|smudge|process)$/;
+const CONTENT_KEY = /^(filter\.|merge\.|gpg\.)/;
+
+/**
+ * A `credential.*` key that starts no program of the repository's choosing: anything but a
+ * helper, and a helper that is one of git's own by name (`credential.helper = store` is what
+ * people set by hand). The same rule as `harmless_credential_key` in git.rs.
+ */
+export const harmlessCredentialKey = (key: string, value: string) =>
+  key.startsWith('credential.') && (!key.endsWith('.helper') || /^(store|cache|osxkeychain|manager|manager-core|libsecret|wincred)?$/.test(value));
+
+/** What the repository's own config would make git do, and how the hub's git avoids it. */
+export interface RepoGuard {
+  /** `-c` options that switch the repository's filters off (reads show the stored content). */
+  args: string[];
+  /** The key that keeps the hub from changing files and commits here (a filter, merge driver or signing program). */
+  write: string | null;
+  /** The key that keeps the hub from fetching, pulling and pushing here (a proxy, URL rewrite, credential helper…). */
+  net: string | null;
+  /** Nothing can run: the config can't be read, or a key can't be overridden. */
+  fatal: string | null;
+}
+
+/** The message of an operation the hub refuses (the same text as `blocked_message` in git.rs). */
+export const blockedMessage = (key: string) =>
+  `This repository's own git config sets ${key}, which starts a program or sends the connection elsewhere, so hubness doesn't run this here. Remove it (git config --unset-all '${key}') or set it in your global git config instead.`;
+
+/**
+ * Read what the repository's own config names. A value that the user's global or system config
+ * also holds is the user's own (git-lfs set up both ways) and is left alone. The rest:
+ * filters are switched off for this run, and operations that would need them — or that would
+ * carry a login past a proxy or a rewritten URL — are refused with the key in the message.
+ */
+export async function repoGuard(cwd: string): Promise<RepoGuard> {
+  const r = await run(cwd, [...SAFE_GIT_ARGS, 'config', '--show-scope', '--includes', '-z', '--get-regexp', NAMED]);
+  const guard: RepoGuard = { args: [], write: null, net: null, fatal: null };
+  if (r.code === 1 && !r.stdout) return guard;
+  if (r.code !== 0) return { ...guard, fatal: r.stderr.trim() || 'git config failed' };
+  const parts = r.stdout.split('\0');
+  const own: [string, string][] = [];
+  const outside = new Map<string, string[]>();
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const scope = parts[i]!;
+    const nl = parts[i + 1]!.indexOf('\n');
+    const key = nl < 0 ? parts[i + 1]! : parts[i + 1]!.slice(0, nl);
+    const value = nl < 0 ? '' : parts[i + 1]!.slice(nl + 1);
+    if (scope === 'local' || scope === 'worktree') own.push([key, value]);
+    else outside.set(key, [...(outside.get(key) ?? []), value]);
+  }
+  const filters = new Set<string>();
+  for (const [key, value] of own) {
+    if (outside.get(key)?.includes(value)) continue;
+    if (harmlessCredentialKey(key, value)) continue;
+    const filter = key.match(FILTER_KEY);
+    if (filter) {
+      // `-c name=value` ends the name at the first "=": such a driver can't be switched off
+      if (/[=\n]/.test(filter[1]!)) return { ...guard, fatal: blockedMessage(key) };
+      guard.args.push('-c', `${key}=${outside.get(key)?.at(-1) ?? ''}`);
+      filters.add(filter[1]!);
+    }
+    if (CONTENT_KEY.test(key)) guard.write ??= key;
+    else guard.net ??= key;
+  }
+  // a required filter that is switched off would fail the run
+  for (const name of filters) guard.args.push('-c', `filter.${name}.required=false`);
+  return guard;
+}
+
+/** The git subcommand of an argument list (after the leading `-c name=value` pairs). */
+function subcommand(args: string[]): { at: number; name: string; sub: string } {
+  let at = 0;
+  while (args[at] === '-c') at += 2;
+  return { at, name: args[at] ?? '', sub: args[at + 1] ?? '' };
+}
+
+const PLAIN = new Set(['config', 'rev-parse', 'for-each-ref', 'symbolic-ref', 'remote', 'branch', 'log']);
+const READ = new Set(['status', 'diff', 'show']);
+const NET = new Set(['fetch', 'pull', 'push']);
+
+/**
+ * How much of the repository's config a git call meets: `plain` — none of its programs (refs
+ * and config only), `read` — filters when files are compared, `net` — the connection, `write`
+ * — everything else, also any call nobody classified.
+ */
+function callKind(name: string, sub: string): 'plain' | 'read' | 'net' | 'write' {
+  if (name === 'stash') return sub === 'list' ? 'plain' : sub === 'show' ? 'read' : 'write';
+  return PLAIN.has(name) ? 'plain' : READ.has(name) ? 'read' : NET.has(name) ? 'net' : 'write';
+}
+
+/** No external diff program and no textconv, whatever the repository's attributes and config say. */
+function withoutDiffPrograms(args: string[]): string[] {
+  const { at, name, sub } = subcommand(args);
+  const patch = name === 'diff' || name === 'show' || name === 'log' || (name === 'stash' && sub === 'show');
+  if (!patch) return args;
+  const after = at + (name === 'stash' ? 2 : 1);
+  return [...args.slice(0, after), '--no-ext-diff', '--no-textconv', ...args.slice(after)];
+}
+
+function run(cwd: string, args: string[], timeout = 30_000, extraEnv: Record<string, string> = {}): Promise<ExecResult> {
   return new Promise((resolve) => {
     execFile(
       'git',
-      [...SAFE_GIT_ARGS, ...args],
+      args,
       {
         cwd,
         timeout,
@@ -39,18 +150,60 @@ function git(cwd: string, args: string[], timeout = 30_000, extraEnv: Record<str
   });
 }
 
+/**
+ * Every git the hub runs in a repository. The fixed options (SAFE_GIT_ARGS) go first; a call
+ * that compares or changes files, or talks to a remote, first reads what the repository's own
+ * config names (repoGuard) and is refused, or runs with it switched off.
+ */
+async function git(cwd: string, args: string[], timeout = 30_000, extraEnv: Record<string, string> = {}): Promise<ExecResult> {
+  const { name, sub } = subcommand(args);
+  const kind = callKind(name, sub);
+  let off: string[] = [];
+  if (kind !== 'plain') {
+    const guard = await repoGuard(cwd);
+    // a pull also checks files out
+    const key = kind === 'read' ? null : kind === 'net' ? (guard.net ?? (name === 'pull' ? guard.write : null)) : guard.write;
+    if (guard.fatal) return { code: 1, stdout: '', stderr: guard.fatal };
+    if (key) return { code: 1, stdout: '', stderr: blockedMessage(key) };
+    off = guard.args;
+  }
+  return run(cwd, [...SAFE_GIT_ARGS, ...off, ...withoutDiffPrograms(args)], timeout, extraEnv);
+}
+
 const op = (r: ExecResult): GitOpResult => ({
   ok: r.code === 0,
   output: (r.stdout + (r.stderr ? (r.stdout ? '\n' : '') + r.stderr : '')).trim(),
 });
 
+interface Remote {
+  name: string;
+  /** Its fetch and push URLs. */
+  urls: string[];
+}
+
+/** The remotes with their fetch and push URLs. */
+async function remotes(cwd: string): Promise<Remote[]> {
+  const r = await git(cwd, ['config', '-z', '--get-regexp', '^remote\\..*\\.(url|pushurl)$']);
+  const out = new Map<string, string[]>();
+  for (const entry of r.stdout.split('\0')) {
+    const nl = entry.indexOf('\n');
+    const m = nl > 0 ? entry.slice(0, nl).match(/^remote\.(.*)\.(?:url|pushurl)$/) : null;
+    const url = entry.slice(nl + 1).trim();
+    if (m && url) out.set(m[1]!, [...(out.get(m[1]!) ?? []), url]);
+  }
+  return [...out].map(([name, urls]) => ({ name, urls }));
+}
+
 /** Fetch and push URLs of all remotes. */
-async function remoteUrls(cwd: string): Promise<string[]> {
-  const r = await git(cwd, ['config', '--get-regexp', '^remote\\..*\\.(url|pushurl)$']);
-  return r.stdout
-    .split('\n')
-    .map((l) => l.slice(l.indexOf(' ') + 1).trim())
-    .filter(Boolean);
+const remoteUrls = async (cwd: string): Promise<string[]> => (await remotes(cwd)).flatMap((r) => r.urls);
+
+/**
+ * An address the hub fetches from: https / http, ssh (also `git@host:path`) or a local path —
+ * not `git://`, not a remote helper (`ext::…`, `anything::…`).
+ */
+export function fetchable(url: string): boolean {
+  if (/^(\/|\.\.?\/|file:\/\/)/.test(url)) return true;
+  return !/^git:\/\//i.test(url) && !/^[a-z0-9+.-]+::/i.test(url) && parseRemote(url) !== null;
 }
 
 /**
@@ -73,31 +226,52 @@ export async function remoteHosts(cwd: string): Promise<string[]> {
   return [...new Set((await remoteUrls(cwd)).map((u) => parseRemote(u)?.host).filter((h): h is string => Boolean(h)))];
 }
 
+/** In the repository's config: what the hub wrote as the author (`Name <e-mail>`), so it can take it back. */
+const AUTHOR_MARK = 'hubness.author';
+
 /**
  * The commit author of the login the project pushes `origin` with (see authorFor), written to
  * the repository's own config when it differs: commits from the Git panel, the agent and the
- * terminal all carry it. Without such a login (or with an empty author) nothing is touched.
+ * terminal all carry it. Only a whole author is written (a name and an e-mail), and only when
+ * the folder is the repository's top level (a folder inside somebody else's repository is not
+ * the project's to configure). What the hub wrote is marked (`hubness.author`): when no login
+ * with an author applies any more, it is taken back — unless it was changed by hand since.
  */
 export async function syncAuthor(cwd: string, projectId: string | null): Promise<void> {
   syncAuthorSync(cwd, projectId);
 }
 
-/** syncAuthor for a start that can't wait (an agent turn): a few quick `git config` calls. */
+/** syncAuthor for a start that can't wait (an agent turn): one `git config` call when nothing changed. */
 export function syncAuthorSync(cwd: string, projectId: string | null): void {
+  if (!existsSync(join(cwd, '.git'))) return;
   const run = (args: string[]) => {
     try {
-      return execFileSync('git', [...SAFE_GIT_ARGS, ...args], { cwd, env: { ...childEnv(), LC_ALL: 'C' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 });
+      return execFileSync('git', [...SAFE_GIT_ARGS, 'config', '--local', ...args], { cwd, env: { ...childEnv(), LC_ALL: 'C' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 });
     } catch {
       return '';
     }
   };
-  const urls = run(['config', '--get-regexp', '^remote\\..*\\.url$']).split('\n').filter(Boolean);
-  const origin = urls.find((l) => l.startsWith('remote.origin.url ')) ?? urls[0];
-  const host = origin ? parseRemote(origin.slice(origin.indexOf(' ') + 1).trim())?.host : null;
+  const now = new Map<string, string>();
+  let first: string | undefined;
+  for (const entry of run(['-z', '--get-regexp', '^(remote\\..*\\.url|user\\.name|user\\.email|hubness\\.author)$']).split('\0')) {
+    const nl = entry.indexOf('\n');
+    if (nl < 0) continue;
+    now.set(entry.slice(0, nl), entry.slice(nl + 1));
+    if (entry.startsWith('remote.')) first ??= entry.slice(nl + 1);
+  }
+  const origin = now.get('remote.origin.url') ?? first;
+  const host = origin ? parseRemote(origin.trim())?.host : null;
   const author = host ? authorFor(projectId ? { project: projectId } : null, host) : null;
-  if (!author) return;
-  for (const [key, value] of [['user.name', author.name], ['user.email', author.email]] as const) {
-    if (value && run(['config', '--local', '--get', key]).trim() !== value) run(['config', '--local', key, value]);
+  const mark = now.get(AUTHOR_MARK);
+  // `--` before the name: a value that starts with "-" is not an option
+  const set = (key: string, value: string) => now.get(key) !== value && run(['--', key, value]);
+  if (author) {
+    set('user.name', author.name);
+    set('user.email', author.email);
+    set(AUTHOR_MARK, `${author.name} <${author.email}>`);
+  } else if (mark !== undefined) {
+    if (`${now.get('user.name') ?? ''} <${now.get('user.email') ?? ''}>` === mark) for (const key of ['user.name', 'user.email']) run(['--unset-all', key]);
+    run(['--unset-all', AUTHOR_MARK]);
   }
 }
 
@@ -266,7 +440,12 @@ const bad = (what: string): GitOpResult => ({ ok: false, output: `Invalid ${what
 const CONTINUE: Record<GitRepoState, string> = { merge: 'merge', rebase: 'rebase', 'cherry-pick': 'cherry-pick', revert: 'revert' };
 
 export const ops = {
-  fetch: (cwd: string, projectId: string | null = null) => networkOp(cwd, ['fetch', '--all', '--prune'], projectId),
+  /** Every remote with an address the hub fetches from (see fetchable); the others are left out. */
+  async fetch(cwd: string, projectId: string | null = null): Promise<GitOpResult> {
+    const names = (await remotes(cwd)).filter((r) => !r.name.startsWith('-') && r.urls.every(fetchable)).map((r) => r.name);
+    if (!names.length) return { ok: true, output: '' };
+    return networkOp(cwd, ['fetch', '--prune', '--multiple', ...names], projectId);
+  },
   pull: (cwd: string, projectId: string | null = null) => networkOp(cwd, ['pull', '--ff-only'], projectId),
   async push(cwd: string, projectId: string | null = null) {
     const st = await status(cwd);

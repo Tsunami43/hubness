@@ -8,6 +8,8 @@ import { RepoWorkspace, type Tool } from '../components/RepoWorkspace';
 import { useDesktop, useGitByRepo } from '../components/workspace/hooks';
 import { MobileWorkspace, SimpleViewButton } from '../components/MobileWorkspace';
 import { useLocalStorage } from '../lib/hooks';
+import { useServerForm } from '../lib/serverForm';
+import { StaleNotice } from '../components/StaleNotice';
 import { SessionsTool } from '../components/SessionsTool';
 import { Button, Empty, ErrorLine, Field, inputCls, Spinner } from '../components/ui';
 import { NewProject } from '../components/NewProject';
@@ -56,14 +58,14 @@ export function GroupPage() {
   const tools: Tool[] = [
     { id: 'sessions', label: t('tab.sessions'), icon: MessagesSquare, render: () => <SessionsTool scope={{ groupId: group.id }} root={group.workspace.path} title={group.name} /> },
     { id: 'shell', label: t('shell.title'), icon: SquareTerminal, render: () => <ShellPanel scope={{ groupId: group.id }} /> },
-    { id: 'ssh', label: 'SSH', icon: Server, render: () => <SshBindingsPanel scope={{ groupId: group.id }} /> },
-    { id: 'mcp', label: 'MCP', icon: Blocks, render: () => <McpBindingsPanel scope={{ groupId: group.id }} /> },
-    { id: 'git-access', label: t('gitauth.title'), icon: KeySquare, render: () => <GitLoginsPanel scope={{ groupId: group.id }} /> },
+    { id: 'ssh', label: 'SSH', icon: Server, render: () => <SshBindingsPanel key={group.id} scope={{ groupId: group.id }} /> },
+    { id: 'mcp', label: 'MCP', icon: Blocks, render: () => <McpBindingsPanel key={group.id} scope={{ groupId: group.id }} /> },
+    { id: 'git-access', label: t('gitauth.title'), icon: KeySquare, render: () => <GitLoginsPanel key={group.id} scope={{ groupId: group.id }} /> },
     {
       id: 'settings',
       label: t('ws.settings'),
       icon: Settings2,
-      render: () => <GroupSettings group={group} onSaved={() => void reload()} onAddProject={() => setAdding(true)} />,
+      render: () => <GroupSettings key={group.id} group={group} onSaved={() => void reload()} onAddProject={() => setAdding(true)} />,
     },
   ];
 
@@ -126,29 +128,29 @@ export function GroupPage() {
 function GroupSettings({ group, onSaved, onAddProject }: { group: GroupDetail; onSaved: () => void; onAddProject: () => void }) {
   const nav = useNavigate();
   const hub = useHubSettings();
-  const [folder, setFolder] = useState(group.folder ?? '');
-  const [name, setName] = useState(group.name);
-  const [description, setDescription] = useState(group.description);
-  const [instructions, setInstructions] = useState(group.instructions);
-  const [members, setMembers] = useState<string[]>(group.projectIds);
+  // the group may be read again while the person types (an agent's hub_group_update / members):
+  // untouched fields follow it, typed ones stay, and a save sends only those
+  const fields = (g: GroupDetail) => ({ name: g.name, description: g.description, instructions: g.instructions, members: g.projectIds, folder: g.folder ?? '' });
+  const sync = useServerForm(fields(group));
+  const { name, description, instructions, members, folder } = sync.form;
+  const setName = (v: string) => sync.set({ name: v });
+  const setDescription = (v: string) => sync.set({ description: v });
+  const setInstructions = (v: string) => sync.set({ instructions: v });
+  const setMembers = (v: string[]) => sync.set({ members: v });
+  const setFolder = (v: string) => sync.set({ folder: v });
   const [all, setAll] = useState<Project[] | null>(null);
   const [context, setContext] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    setName(group.name);
-    setDescription(group.description);
-    setInstructions(group.instructions);
-    setMembers(group.projectIds);
-    setFolder(group.folder ?? '');
-    setConfirmDelete(false);
-    setError(null);
     api.projects().then((list) => setAll(list.filter((p) => p.kind === 'normal')), () => {});
   }, [group]);
 
   const { run: save, busy, error, setError } = useAction(async () => {
-    await api.updateGroup(group.id, { name, description, instructions, folder: folder.trim() || null, projectIds: members });
+    const { members: projectIds, folder: dir, ...text } = sync.patch;
+    const g = await api.updateGroup(group.id, { ...text, ...(projectIds ? { projectIds } : {}), ...(dir !== undefined ? { folder: dir.trim() || null } : {}) });
+    sync.saved(fields(g));
     onSaved();
     setSaved(true);
     setTimeout(() => setSaved(false), 1500);
@@ -180,6 +182,7 @@ function GroupSettings({ group, onSaved, onAddProject }: { group: GroupDetail; o
             {all ? <ProjectPicker projects={all} value={members} onChange={setMembers} /> : <Spinner />}
           </Field>
           <GroupFolderField value={folder} onChange={setFolder} root={hub?.projectsRoot ?? ''} />
+          {sync.conflict ? <StaleNotice kind="form" onReload={sync.reload} /> : null}
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="primary" loading={busy} onClick={save} disabled={!name.trim()}>
               {t('common.save')}

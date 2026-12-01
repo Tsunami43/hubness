@@ -1,13 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { Plus, X } from 'lucide-react';
 import type { GitLoginBinding, GitLoginChoice, GitLoginInfo } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { useAction } from '../../lib/query';
+import { outsideChange } from '../../lib/formSync';
+import { useHubChanged } from '../../lib/serverForm';
 import { loginLabel, loginsOf, withBinding } from '../../lib/gitLogins';
 import { t } from '../../i18n';
 import { Select } from '../Select';
 import { GitLoginSheet } from '../GitLogin';
+import { StaleNotice } from '../StaleNotice';
 import { Button, Checkbox, ErrorLine, IconButton, Spinner } from '../ui';
 
 type Scope = { projectId: string } | { groupId: string };
@@ -30,11 +33,38 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
   const key = 'projectId' in scope ? scope.projectId : scope.groupId;
   const group = 'groupId' in scope;
 
+  // the bindings changed on the server while this list has unsaved edits
+  const [changed, setChanged] = useState(false);
+  const now = useRef({ key, list, saved });
+  now.current = { key, list, saved };
+
   const apply = (of: { bindings: GitLoginBinding[]; effective: GitLoginChoice[] }) => {
     setList(of.bindings);
     setSaved(JSON.stringify(of.bindings));
     setEffective(of.effective);
+    setChanged(false);
   };
+  /**
+   * Read the logins and what this project / group uses again: the logins and what "inherit"
+   * means always, the bindings at once without unsaved edits (or when `force`d), else only announced.
+   */
+  const refresh = (force = false) => {
+    const asked = key;
+    Promise.all([api.gitLogins(), api.gitLoginsOf(scope)]).then(
+      ([all, of]) => {
+        const cur = now.current;
+        if (cur.key !== asked || !cur.list) return;
+        setLogins(all);
+        setEffective(of.effective);
+        const what = force ? 'apply' : outsideChange(cur.saved, JSON.stringify(cur.list) !== cur.saved, of.bindings);
+        if (what === 'apply') apply(of);
+        else if (what === 'stale') setChanged(true);
+      },
+      (e) => force && setError((e as Error).message),
+    );
+  };
+  // a change to the hub went through elsewhere: a save from the old list must not wipe it
+  useHubChanged(() => refresh());
   useEffect(() => {
     // another project or group: nothing of the previous one stays editable while this loads
     let stale = false;
@@ -42,6 +72,7 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
     setLogins(null);
     setList(null);
     setExtra([]);
+    setChanged(false);
     Promise.all([api.gitLogins(), api.gitLoginsOf(scope)]).then(
       ([all, of]) => {
         if (stale) return;
@@ -57,7 +88,11 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
   }, [key]);
 
   const { run: saveBindings, busy, error, setError } = useAction(async (next: GitLoginBinding[]) => {
-    apply(await api.setGitLoginBindings(scope, next.map((b) => ({ loginId: b.loginId, agents: b.agents }))));
+    const asked = key;
+    const of = await api.setGitLoginBindings(scope, next.map((b) => ({ loginId: b.loginId, agents: b.agents })));
+    // the answer of another project's save (a fast switch) is not this one's list
+    if (now.current.key !== asked) return;
+    apply(of);
     setExtra([]);
   });
 
@@ -91,6 +126,7 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
     <div className="min-h-0 flex-1 overflow-y-auto p-3">
       <div className="mx-auto max-w-2xl space-y-4">
         <p className="text-sm text-muted">{group ? t('gitauth.bindHintGroup') : t('gitauth.bindHint')}</p>
+        {changed ? <StaleNotice kind="list" onReload={() => refresh(true)} /> : null}
         {hosts.length ? (
           <ul className="space-y-2">
             {hosts.map((host) => {
@@ -159,7 +195,7 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
           </Link>
         </p>
         <div className="flex justify-end">
-          <Button variant="primary" loading={busy} disabled={!dirty} onClick={() => void saveBindings(list)}>
+          <Button variant="primary" loading={busy} disabled={!dirty || changed} onClick={() => void saveBindings(list)}>
             {t('common.save')}
           </Button>
         </div>
@@ -172,6 +208,8 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
         onSaved={(l) => {
           setAdding(null);
           setLogins([...logins, l]);
+          // a host's first login becomes its default: what "inherit" means has changed
+          refresh();
         }}
       />
     </div>

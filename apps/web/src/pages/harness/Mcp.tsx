@@ -3,6 +3,7 @@ import { ArrowLeft, ExternalLink, Info, Library, Pencil, Plus, Trash2 } from 'lu
 import type { AgentKind, McpAgentInfo, McpCatalogEntry, McpCatalogVar, McpInstallOption, McpResponse, McpServerInfo, McpTransport } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { useAction, useApi } from '../../lib/query';
+import { filledValues, nameTaken } from '../../lib/mcpValues';
 import { AgentIcon } from '../../components/AgentIcon';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { Select } from '../../components/Select';
@@ -34,6 +35,8 @@ export function HarnessMcp() {
   const { data, setData, loading, error } = useApi(['harness-mcp', project], () => api.mcp(p));
   const [query, setQuery] = useState('');
   const [catalog, setCatalog] = useState<false | 'agents' | 'hub'>(false);
+  // the servers the hub keeps (the "For projects" section reads the same cache): their names are taken there
+  const hubServers = useApi(['mcp-servers'], () => api.mcpServers()).data;
   const client = useQueryClient();
   const [form, setForm] = useState<FormInit | null>(null);
   const [details, setDetails] = useState<McpServerInfo | null>(null);
@@ -132,24 +135,27 @@ export function HarnessMcp() {
         </div>
       ) : null}
       <ProjectMcpSection onAdd={() => setCatalog('hub')} />
+      {/* the catalog also serves the hub's own servers: it opens without the agents' matrix (then only for the hub) */}
+      <CatalogSheet
+        open={catalog !== false}
+        dest={data ? catalog || 'agents' : 'hub'}
+        hubOnly={!data}
+        agents={data?.agents ?? []}
+        existing={(data?.servers ?? []).map((s) => s.name)}
+        hubExisting={(hubServers ?? []).map((s) => s.name)}
+        project={p}
+        onClose={() => setCatalog(false)}
+        onDone={(r) => {
+          setData(r);
+          setCatalog(false);
+        }}
+        onHubDone={() => {
+          setCatalog(false);
+          void client.invalidateQueries({ queryKey: ['mcp-servers'] });
+        }}
+      />
       {data ? (
         <>
-          <CatalogSheet
-            open={catalog !== false}
-            dest={catalog || 'agents'}
-            agents={data.agents}
-            existing={data.servers.map((s) => s.name)}
-            project={p}
-            onClose={() => setCatalog(false)}
-            onDone={(r) => {
-              setData(r);
-              setCatalog(false);
-            }}
-            onHubDone={() => {
-              setCatalog(false);
-              void client.invalidateQueries({ queryKey: ['mcp-servers'] });
-            }}
-          />
           <Sheet open={form !== null} onClose={() => setForm(null)} title={form?.name ? t('mcp.editTitle', { name: form.name }) : t('mcp.addManual')}>
             {form ? (
               <ManualForm
@@ -476,8 +482,10 @@ const optionLabel = (o: McpInstallOption) =>
 function CatalogSheet({
   open,
   dest,
+  hubOnly,
   agents,
   existing,
+  hubExisting,
   project,
   onClose,
   onDone,
@@ -486,8 +494,12 @@ function CatalogSheet({
   open: boolean;
   /** Where an install goes first: the agents' configs, or the hub (for projects). */
   dest: 'agents' | 'hub';
+  /** The agents' configs are not known (their list failed to load): only the hub can take a server. */
+  hubOnly: boolean;
   agents: McpAgentInfo[];
+  /** Names of the servers in the agents' configs, and of the ones the hub keeps. */
   existing: string[];
+  hubExisting: string[];
   project?: string;
   onClose: () => void;
   onDone: (r: McpResponse) => void;
@@ -525,7 +537,7 @@ function CatalogSheet({
   return (
     <Sheet open={open} onClose={onClose} title={pick ? pick.title : t('mcp.catalog')} wide>
       {pick ? (
-        <InstallForm entry={pick} dest={dest} agents={agents} existing={existing} project={project} onBack={() => setPick(null)} onDone={onDone} onHubDone={onHubDone} />
+        <InstallForm entry={pick} dest={dest} hubOnly={hubOnly} agents={agents} existing={existing} hubExisting={hubExisting} project={project} onBack={() => setPick(null)} onDone={onDone} onHubDone={onHubDone} />
       ) : (
         <div className="space-y-3">
           <p className="text-xs text-muted">{t('mcp.catalogHint')}</p>
@@ -606,8 +618,10 @@ function VarInput({ v, value, onChange }: { v: McpCatalogVar; value: string; onC
 function InstallForm({
   entry,
   dest: initialDest,
+  hubOnly,
   agents,
   existing,
+  hubExisting,
   project,
   onBack,
   onDone,
@@ -615,14 +629,17 @@ function InstallForm({
 }: {
   entry: McpCatalogEntry;
   dest: 'agents' | 'hub';
+  hubOnly: boolean;
   agents: McpAgentInfo[];
   existing: string[];
+  hubExisting: string[];
   project?: string;
   onBack: () => void;
   onDone: (r: McpResponse) => void;
   onHubDone: () => void;
 }) {
-  const [dest, setDest] = useState(initialDest);
+  const [pickedDest, setDest] = useState(initialDest);
+  const dest = hubOnly ? 'hub' : pickedDest;
   const [idx, setIdx] = useState(0);
   const opt = entry.options[idx]!;
   const [name, setName] = useState(entry.suggestedName);
@@ -651,7 +668,7 @@ function InstallForm({
     const left = [...(opt.kind === 'remote' ? [url] : argList), ...Object.values(values)].find((s) => PLACEHOLDER.test(s));
     if (left) return setError(t('mcp.fillPlaceholders', { text: left.match(PLACEHOLDER)![0] }));
     // optional values left empty are not written
-    const filled = Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''));
+    const filled = filledValues(values);
     const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, opt.transport));
     return add(
       opt.kind === 'remote'
@@ -684,7 +701,7 @@ function InstallForm({
         <div className="mb-1 text-xs text-muted">{t('mcp.installOption')}</div>
         <Select value={String(idx)} onChange={(v) => setIdx(Number(v))} options={options} label={t('mcp.installOption')} className="w-full" />
       </div>
-      <Field label={t('mcp.name')} hint={existing.includes(name.trim()) ? t('mcp.nameTaken') : t('mcp.nameHint')}>
+      <Field label={t('mcp.name')} hint={dest === 'hub' ? (nameTaken(hubExisting, name) ? t('pmcp.nameTaken') : t('pmcp.nameHint')) : existing.includes(name.trim()) ? t('mcp.nameTaken') : t('mcp.nameHint')}>
         <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} />
       </Field>
       {opt.kind === 'remote' ? (
@@ -709,10 +726,7 @@ function InstallForm({
         <Select
           value={dest}
           onChange={setDest}
-          options={[
-            { value: 'agents', label: t('pmcp.whereAgents') },
-            { value: 'hub', label: t('pmcp.whereHub') },
-          ]}
+          options={[...(hubOnly ? [] : [{ value: 'agents' as const, label: t('pmcp.whereAgents') }]), { value: 'hub' as const, label: t('pmcp.whereHub') }]}
           label={t('pmcp.where')}
           className="w-full"
         />

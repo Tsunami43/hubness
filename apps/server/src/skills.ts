@@ -7,7 +7,7 @@ import type { AgentModule, ExtensionDir } from './agents/types.ts';
 import { config } from './config.ts';
 import { exec } from './proc.ts';
 import { HttpError } from './errors.ts';
-import { parseFrontmatter, readHead } from './extensions.ts';
+import { parseFrontmatter, readHead, yamlValue } from './extensions.ts';
 
 /**
  * Skills across the agents (Harness → Skills): the matrix "skill × agent" read from each
@@ -321,7 +321,8 @@ function install(name: string, files: { rel: string; abs?: string; text?: string
 }
 
 export function skillMarkdown(name: string, description: string, body: string): string {
-  return `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}${body.endsWith('\n') ? '' : '\n'}`;
+  // a name YAML would read as a number or null (`123`, `null`) is quoted
+  return `---\nname: ${yamlValue(name)}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}${body.endsWith('\n') ? '' : '\n'}`;
 }
 
 export function skillCreate(b: SkillCreateInput, projectDir: string | null): SkillsResponse {

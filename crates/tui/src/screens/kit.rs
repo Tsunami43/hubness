@@ -557,6 +557,11 @@ pub fn row(label: &str, value: impl Into<String>, width: usize) -> Line<'static>
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_screen_of_sections_passes_its_tabs_answers_on() {
+        crate::screens::tabs::forwarding::check(Sections::new("System", vec![], None), |s, tabs| s.tabs = tabs);
+    }
+
     #[test]
     fn bars_and_colors() {
         assert_eq!(bar_cells(50.0, 10), 5);

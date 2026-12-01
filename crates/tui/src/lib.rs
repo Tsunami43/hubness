@@ -53,6 +53,16 @@ enum Target {
     Quit,
 }
 
+/// The command that installs hubness `version` on this machine: `hubness update` for a signed
+/// release, the installer for one from before signing (`hubness update` refuses those).
+pub fn match_command(version: &str) -> String {
+    if hubness_core::version::is_signed_release(version) {
+        format!("hubness update --version {version}")
+    } else {
+        format!("curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --version {version}")
+    }
+}
+
 /// How the TUI ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -69,8 +79,10 @@ pub enum Outcome {
 /// hub; without either the connect screen asks for one. A hub with accounts gets the
 /// sign-in screen unless a stored session is still valid (`user` prefills the username).
 /// `follow`: on a remote hub of another version, offer to switch this binary to it (nothing
-/// on this machine depends on it); otherwise only say how.
-pub async fn run(url: Option<&str>, user: Option<&str>, follow: bool) -> anyhow::Result<Outcome> {
+/// on this machine depends on it); otherwise only say how. `notice` is shown over the first
+/// hub that opens (the last switch failed: why).
+pub async fn run(url: Option<&str>, user: Option<&str>, follow: bool, notice: Option<String>) -> anyhow::Result<Outcome> {
+    let mut notice = notice;
     let mut target = match url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) if u.starts_with("http://") || u.starts_with("https://") => Target::Hub(hubs::key(u)),
         Some(u) => Target::Connect { address: u.to_string(), error: None, back: None, auto: true },
@@ -111,7 +123,7 @@ pub async fn run(url: Option<&str>, user: Option<&str>, follow: bool) -> anyhow:
                 Target::Quit => break anyhow::Ok(Outcome::Quit),
                 Target::Follow { version, url } => break Ok(Outcome::FollowHub { version, url }),
                 Target::Connect { address, error, back, auto } => connect(&mut terminal, &mut input, &address, error, back, auto).await?,
-                Target::Hub(url) => open_hub(&mut terminal, &mut input, &url, user.take(), follow).await?,
+                Target::Hub(url) => open_hub(&mut terminal, &mut input, &url, user.take(), follow, &mut notice).await?,
             };
         }
     }
@@ -172,6 +184,7 @@ async fn open_hub(
     url: &str,
     user: Option<String>,
     follow: bool,
+    notice: &mut Option<String>,
 ) -> anyhow::Result<Target> {
     let mut store = hubs::Store::load();
     let saved = store.get(url).cloned().unwrap_or_default();
@@ -206,7 +219,8 @@ async fn open_hub(
 
     // a channel per hub: answers to the previous hub's requests can't reach this one
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut app = app::App::new(client, tx, form, signed_in, follow);
+    // taken only by a hub that opened: a hub that doesn't answer leaves it for the next one
+    let mut app = app::App::new(client, tx, form, signed_in, follow, notice.take());
     loop {
         terminal.draw(|f| app.draw(f))?;
         tokio::select! {

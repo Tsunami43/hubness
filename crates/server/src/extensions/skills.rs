@@ -423,8 +423,10 @@ fn install(
     Ok(())
 }
 
-fn skill_markdown(name: &str, description: &str, body: &str) -> String {
+pub(super) fn skill_markdown(name: &str, description: &str, body: &str) -> String {
     let nl = if body.ends_with('\n') { "" } else { "\n" };
+    // a name YAML would read as a number or null (`123`, `null`) is quoted
+    let name = super::items::yaml_value(name);
     format!("---\nname: {name}\ndescription: {}\n---\n\n{body}{nl}", serde_json::to_string(description).expect("json"))
 }
 
@@ -666,6 +668,8 @@ mod tests {
 
     #[test]
     fn markdown() {
-        assert_eq!(skill_markdown("n", "say \"hi\"", "Body"), "---\nname: n\ndescription: \"say \\\"hi\\\"\"\n---\n\nBody\n");
+        assert_eq!(skill_markdown("notes", "say \"hi\"", "Body"), "---\nname: notes\ndescription: \"say \\\"hi\\\"\"\n---\n\nBody\n");
+        assert_eq!(skill_markdown("123", "d", "Body"), "---\nname: \"123\"\ndescription: \"d\"\n---\n\nBody\n");
+        assert_eq!(skill_markdown("pdf", "d", "Body"), "---\nname: pdf\ndescription: \"d\"\n---\n\nBody\n");
     }
 }

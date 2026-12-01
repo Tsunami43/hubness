@@ -81,9 +81,11 @@ fn input(
 /// What comes back to the tab, by job: the server list and its changes, the catalog install
 /// and the add-by-hand prompts.
 enum Task {
-    Loaded(anyhow::Result<McpResponse>),
-    /// Connect, disconnect, add or delete: the matrix after the change.
-    Changed(anyhow::Result<McpResponse>),
+    /// The matrix read with this project picked (`None` — user configs only).
+    Loaded(Option<String>, anyhow::Result<McpResponse>),
+    /// Connect, disconnect, add or delete: the matrix after the change, for the project it
+    /// was asked with.
+    Changed(Option<String>, anyhow::Result<McpResponse>),
     /// The picked project (`<id>\u{1f}<name>`, `""` for none).
     Project(Option<String>),
     ConfirmDelete(String, bool),
@@ -173,7 +175,14 @@ impl McpTab {
 
     fn load(&self, ctx: &Ctx) {
         let project = self.project_id();
-        ctx.call(move |c| async move { c.mcp(project.as_deref()).await }, Task::Loaded);
+        let asked = project.clone();
+        ctx.call(move |c| async move { c.mcp(project.as_deref()).await }, move |r| Task::Loaded(asked, r));
+    }
+
+    /// The message of a change's answer: the matrix of the project picked when it was asked.
+    fn changed(&self) -> impl FnOnce(anyhow::Result<McpResponse>) -> Task + Send + 'static {
+        let asked = self.project_id();
+        move |r| Task::Changed(asked, r)
     }
 
     fn servers(&self) -> &[McpServerInfo] {
@@ -206,16 +215,17 @@ impl McpTab {
                 let src = server.entries.iter().find(|e| e.agent == kind).map(|e| e.source.as_str()).unwrap_or("");
                 ctx.info(format!("{name} comes from the project config {src} — edit that file"));
             }
+            Some(McpAgentScope::Unknown) => ctx.info(format!("{name} is set for {label} in a way this TUI doesn't know: use the web app")),
             Some(McpAgentScope::User) => {
                 ctx.info(format!("disconnecting {name} from {label}…"));
-                ctx.call(move |c| async move { c.mcp_disconnect(&n, &k, project.as_deref()).await }, Task::Changed);
+                ctx.call(move |c| async move { c.mcp_disconnect(&n, &k, project.as_deref()).await }, self.changed());
             }
             None => {
                 if let Some(e) = &agent.error {
                     return ctx.error(e.clone());
                 }
                 ctx.info(format!("connecting {name} to {label}…"));
-                ctx.call(move |c| async move { c.mcp_connect(&n, &k, project.as_deref()).await }, Task::Changed);
+                ctx.call(move |c| async move { c.mcp_connect(&n, &k, project.as_deref()).await }, self.changed());
             }
         }
     }
@@ -230,7 +240,7 @@ impl McpTab {
 
     fn add_server(&self, body: McpServerInput, ctx: &mut Ctx) {
         let project = self.project_id();
-        ctx.call(move |c| async move { c.mcp_add(&body, project.as_deref()).await }, Task::Changed);
+        ctx.call(move |c| async move { c.mcp_add(&body, project.as_deref()).await }, self.changed());
     }
 
     // ---------- the catalog ----------
@@ -279,6 +289,7 @@ impl McpTab {
             McpInstallKind::Npm => "npm",
             McpInstallKind::Pypi => "pypi",
             McpInstallKind::Docker => "docker",
+            McpInstallKind::Unknown => "other",
         };
         let mut parts = vec![o.command.clone().unwrap_or_default()];
         parts.extend(o.args.iter().cloned());
@@ -534,6 +545,7 @@ impl McpTab {
         match server.agents.get(&agent.kind).copied().flatten() {
             Some(McpAgentScope::Builtin) => (format!("{} built in", icon("\u{f0e7}", "*")), t.muted_style()),
             Some(McpAgentScope::Project) => (format!("{} project", icon("\u{f07b}", "+")), t.accent_style()),
+            Some(McpAgentScope::Unknown) => ("  ?".into(), t.muted_style()),
             Some(_) if entry.is_some_and(|e| !e.enabled) => (format!("{} off", icon("\u{f205}", "[x]")), Style::default().fg(t.warn)),
             Some(_) => (format!("{} on", icon("\u{f205}", "[x]")), Style::default().fg(t.ok)),
             None if !agent.transports.contains(&server.transport) => ("  n/a".into(), t.muted_style()),
@@ -569,7 +581,11 @@ impl McpTab {
         }
         for e in &server.entries {
             let off = if e.enabled { "" } else { "  (turned off)" };
-            let scope = if e.scope == hubness_core::McpScope::User { "user" } else { "project" };
+            let scope = match e.scope {
+                hubness_core::McpScope::User => "user",
+                hubness_core::McpScope::Project => "project",
+                hubness_core::McpScope::Unknown => "?",
+            };
             l.push(Line::styled(format!(" {:<12} {:<8} {}{off}", e.agent, scope, tilde(&e.source)), t.muted_style()));
         }
         l
@@ -676,15 +692,19 @@ impl Screen for McpTab {
     fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
         let Ok(task) = msg.take::<Task>() else { return };
         match task {
-            Task::Loaded(Ok(v)) => {
+            // the matrix of a project picked before the current one is not this one's
+            Task::Loaded(project, _) if project != self.project_id() => {}
+            Task::Loaded(_, Ok(v)) => {
                 self.data = Some(v);
                 self.error = None;
             }
-            Task::Loaded(Err(e)) => self.error = Some(e.to_string()),
-            Task::Changed(result) => {
+            Task::Loaded(_, Err(e)) => self.error = Some(e.to_string()),
+            Task::Changed(project, result) => {
                 if let Some(v) = ctx.ok(result) {
-                    self.data = Some(v);
                     ctx.info("saved to the agents' config files");
+                    if project == self.project_id() {
+                        self.data = Some(v);
+                    }
                 }
             }
             Task::Project(Some(id)) => {
@@ -695,7 +715,7 @@ impl Screen for McpTab {
             Task::ConfirmDelete(name, yes) => {
                 if yes {
                     let project = self.project_id();
-                    ctx.call(move |c| async move { c.mcp_delete(&name, project.as_deref()).await }, Task::Changed);
+                    ctx.call(move |c| async move { c.mcp_delete(&name, project.as_deref()).await }, self.changed());
                 }
             }
             Task::Catalog(t) => self.on_catalog(t, ctx),
@@ -822,6 +842,42 @@ mod tests {
         // a cancelled prompt asks nothing more and keeps the draft
         assert_eq!(answer(&mut tab, &mut ctx, Value::Null), None);
         assert_eq!(tab.draft.name, "docs");
+    }
+
+    #[test]
+    fn an_answer_for_another_project_is_dropped() {
+        let mut ctx = test_ctx();
+        let mut tab = McpTab::new();
+        let matrix = |name: &str| -> McpResponse {
+            serde_json::from_value(serde_json::json!({
+                "servers": [{ "name": name, "transport": "stdio", "command": "x", "args": [], "env": [], "url": null, "headers": [],
+                    "builtIn": false, "agents": {}, "entries": [] }],
+                "agents": []
+            }))
+            .expect("a matrix")
+        };
+        // P picks project A, then B before A's matrix is back: A's answer comes last
+        tab.project = Some(("b".into(), "B".into()));
+        tab.on_msg(Msg::new("", Task::Loaded(Some("b".into()), Ok(matrix("of-b")))), &mut ctx);
+        tab.on_msg(Msg::new("", Task::Loaded(Some("a".into()), Ok(matrix("of-a")))), &mut ctx);
+        assert_eq!(tab.servers()[0].name, "of-b");
+        tab.on_msg(Msg::new("", Task::Changed(None, Ok(matrix("of-none")))), &mut ctx);
+        assert_eq!(tab.servers()[0].name, "of-b", "a change asked without the project doesn't replace its matrix");
+        tab.on_msg(Msg::new("", Task::Loaded(Some("a".into()), Err(anyhow::anyhow!("gone")))), &mut ctx);
+        assert!(tab.error.is_none(), "nor does its error");
+    }
+
+    #[test]
+    fn a_transport_of_a_newer_hub_keeps_the_matrix() {
+        let m: McpResponse = serde_json::from_value(serde_json::json!({
+            "servers": [{ "name": "live", "transport": "ws", "command": null, "args": [], "env": [], "url": "wss://x", "headers": [],
+                "builtIn": false, "agents": { "codex": "managed" }, "entries": [{ "agent": "codex", "scope": "managed", "source": "/x", "enabled": true }] }],
+            "agents": [{ "kind": "codex", "label": "Codex", "supported": true, "configPath": "/c", "transports": ["stdio", "ws"], "error": null }]
+        }))
+        .expect("the matrix is read");
+        let tab = McpTab { data: Some(m.clone()), ..Default::default() };
+        assert_eq!(tab.cell(&m.servers[0], &m.agents[0]).0, "  ?");
+        assert!(!tab.details(&m.servers[0]).is_empty());
     }
 
     #[test]

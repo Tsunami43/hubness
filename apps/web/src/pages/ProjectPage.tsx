@@ -8,6 +8,8 @@ import { RepoWorkspace, type Tool } from '../components/RepoWorkspace';
 import { useDesktop, useGitByRepo } from '../components/workspace/hooks';
 import { MobileWorkspace, SimpleViewButton } from '../components/MobileWorkspace';
 import { useLocalStorage } from '../lib/hooks';
+import { useServerForm } from '../lib/serverForm';
+import { StaleNotice } from '../components/StaleNotice';
 import { SessionsTool } from '../components/SessionsTool';
 import { ProviderIcon } from '../components/ProviderIcon';
 import { LanguageBar } from '../components/LanguageBar';
@@ -108,12 +110,12 @@ export function ProjectPage() {
     ...(normal
       ? [
           { id: 'secrets', label: t('secrets.title'), icon: KeyRound, render: () => <SecretsPanel projectId={project.id} /> },
-          { id: 'ssh', label: 'SSH', icon: Server, render: () => <SshBindingsPanel scope={{ projectId: project.id }} /> },
-          { id: 'mcp', label: 'MCP', icon: Blocks, render: () => <McpBindingsPanel scope={{ projectId: project.id }} /> },
-          { id: 'git-access', label: t('gitauth.title'), icon: KeySquare, render: () => <GitLoginsPanel scope={{ projectId: project.id }} /> },
+          { id: 'ssh', label: 'SSH', icon: Server, render: () => <SshBindingsPanel key={project.id} scope={{ projectId: project.id }} /> },
+          { id: 'mcp', label: 'MCP', icon: Blocks, render: () => <McpBindingsPanel key={project.id} scope={{ projectId: project.id }} /> },
+          { id: 'git-access', label: t('gitauth.title'), icon: KeySquare, render: () => <GitLoginsPanel key={project.id} scope={{ projectId: project.id }} /> },
         ]
       : []),
-    { id: 'settings', label: t('ws.settings'), icon: Settings2, render: () => <ProjectSettings project={project} onSaved={() => void reload()} /> },
+    { id: 'settings', label: t('ws.settings'), icon: Settings2, render: () => <ProjectSettings key={project.id} project={project} onSaved={() => void reload()} /> },
   ];
 
   if (!desktop && !full)
@@ -165,23 +167,21 @@ export function ProjectPage() {
 
 /** Project Settings tab: description, AI instructions, repository, groups, environment, deletion. */
 function ProjectSettings({ project, onSaved }: { project: ProjectDetail; onSaved: () => void }) {
-  const [name, setName] = useState(project.name);
-  const [description, setDescription] = useState(project.description);
-  const [instructions, setInstructions] = useState(project.instructions);
+  // the project may be read again while the person types (an agent's hub_project_update, the
+  // groups below): untouched fields follow it, typed ones stay, and a save sends only those
+  const sync = useServerForm({ name: project.name, description: project.description, instructions: project.instructions });
+  const { name, description, instructions } = sync.form;
+  const setName = (v: string) => sync.set({ name: v });
+  const setDescription = (v: string) => sync.set({ description: v });
+  const setInstructions = (v: string) => sync.set({ instructions: v });
   const [confirmRemove, setConfirmRemove] = useState(false);
   const nav = useNavigate();
   const [saved, setSaved] = useState(false);
-  useEffect(() => {
-    setName(project.name);
-    setDescription(project.description);
-    setInstructions(project.instructions);
-    setConfirmRemove(false);
-    setError(null);
-  }, [project]);
-  const dirty = name !== project.name || description !== project.description || instructions !== project.instructions;
+  const dirty = sync.dirty;
 
   const { run: save, busy, error, setError } = useAction(async () => {
-    await api.updateProject(project.id, { name, description, instructions });
+    const p = await api.updateProject(project.id, sync.patch);
+    sync.saved({ name: p.name, description: p.description, instructions: p.instructions });
     onSaved();
     setSaved(true);
     setTimeout(() => setSaved(false), 1500);
@@ -201,6 +201,7 @@ function ProjectSettings({ project, onSaved }: { project: ProjectDetail; onSaved
         <Field label={t('projects.instructions')} hint={t('projects.instructionsHint')}>
           <textarea className={`${inputCls} min-h-24 font-mono text-sm`} value={instructions} onChange={(e) => setInstructions(e.target.value)} />
         </Field>
+        {sync.conflict ? <StaleNotice kind="form" onReload={sync.reload} /> : null}
         <div className="flex items-center gap-2">
           <Button size="sm" variant="primary" loading={busy} disabled={!name.trim() || !dirty} onClick={save}>
             {t('common.save')}

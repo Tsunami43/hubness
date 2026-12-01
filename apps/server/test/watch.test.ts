@@ -72,3 +72,30 @@ test('a folder deleted and made again is watched again (at once or apart)', asyn
     );
   }
 });
+
+test('a watched folder that is deleted and made again is watched again', async () => {
+  const { rmSync } = await import('node:fs');
+  const root = makeRepo(join(tmp, 'watched-root'));
+  mkdirSync(join(root, 'src'));
+  // removed: everything may have changed
+  const gone = await until(root, () => rmSync(root, { recursive: true }), (all) => all.some((m) => m.overflow));
+  assert.ok(gone.some((m) => m.overflow));
+
+  // made again while somebody still listens: changes in the new folder are reported
+  const all: Msg[] = [];
+  const off = watchFolder(root, (m) => all.push(m));
+  try {
+    rmSync(root, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 300));
+    mkdirSync(join(root, 'src'), { recursive: true });
+    for (let i = 0; i < 100 && !all.some((m) => m.paths.includes('src/new.txt')); i++) {
+      // (written again and again: the folder is looked for once a second)
+      writeFileSync(join(root, 'src', 'new.txt'), String(i));
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(all.some((m) => m.paths.includes('src/new.txt')), JSON.stringify(all));
+  } finally {
+    off();
+  }
+  assert.equal(watchedFolders(), 0);
+});

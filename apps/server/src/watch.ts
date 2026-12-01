@@ -21,6 +21,8 @@ const BATCH_MS = 150;
 const MAX_PATHS = 200;
 /** Directory watches per folder on Linux; past it deeper changes are not reported. */
 const MAX_DIRS = 4000;
+/** How often a watched folder that is gone is looked for (only while it is gone). */
+const ROOT_POLL_MS = 1000;
 const SKIP = new Set(['.git', 'node_modules', 'target', 'dist', 'build', '.next', '.nuxt', '.venv', 'venv', '__pycache__', '.cache', '.turbo', '.gradle', '.mypy_cache', '.pytest_cache', '.ruff_cache', 'coverage']);
 const GIT_FILE = /^(HEAD|ORIG_HEAD|FETCH_HEAD|MERGE_HEAD|index|packed-refs)$|^refs[\\/]/;
 
@@ -79,17 +81,58 @@ function start(root: string, emit: Listener): () => void {
     timer ??= setTimeout(flush, BATCH_MS);
   };
 
-  const stopTree = PLATFORM === 'darwin' ? recursiveWatch(root, push, pushGit) : dirWatches(root, push);
-  const stopGit = PLATFORM === 'darwin' ? () => {} : gitWatch(root, pushGit);
+  const pushOverflow = () => {
+    overflow = true;
+    timer ??= setTimeout(flush, BATCH_MS);
+  };
+
+  let stopTree = () => {};
+  let stopGit = () => {};
+  let poll: ReturnType<typeof setInterval> | null = null;
+  const arm = () => {
+    if (PLATFORM === 'darwin') {
+      stopTree = recursiveWatch(root, push, pushGit);
+      return;
+    }
+    stopTree = dirWatches(root, push, rootGone);
+    stopGit = gitWatch(root, pushGit);
+  };
+  /** Look for the folder until it is there (again), then watch it: everything in it is new. */
+  const awaitRoot = () => {
+    poll ??= setInterval(() => {
+      if (!isDir(root)) return;
+      clearInterval(poll!);
+      poll = null;
+      arm();
+      pushOverflow();
+    }, ROOT_POLL_MS);
+    poll.unref();
+  };
+  /**
+   * The watched folder itself was removed or moved away (`rm -rf project && git clone …`): its
+   * watches are dead even when the path is there again. Everything may have changed (`overflow`);
+   * the folder is watched afresh — now, or once it is made again.
+   */
+  function rootGone() {
+    stopTree();
+    stopGit();
+    stopTree = stopGit = () => {};
+    pushOverflow();
+    if (isDir(root)) arm();
+    else awaitRoot();
+  }
+  if (PLATFORM === 'darwin' || isDir(root)) arm();
+  else awaitRoot();
   return () => {
     if (timer) clearTimeout(timer);
+    if (poll) clearInterval(poll);
     stopTree();
     stopGit();
   };
 }
 
 /** Linux (and other non-macOS): a non-recursive watch per directory. */
-function dirWatches(root: string, push: (rel: string) => void): () => void {
+function dirWatches(root: string, push: (rel: string) => void, rootGone: () => void): () => void {
   const watchers = new Map<string, FSWatcher>();
   // the folder each watch is on: `rm -rf x && mkdir x` may give the path a new inode, and the
   // old watch hears nothing from it. Not enough on its own: ext4 often hands the freed inode
@@ -113,7 +156,8 @@ function dirWatches(root: string, push: (rel: string) => void): () => void {
         // the watched folder itself was removed (inotify reports it under the folder's own
         // name): this watch is dead even if the path is made again — watch it afresh. A file of
         // the same name removed inside it only costs a re-added watch.
-        if (dir !== root && name.toString() === basename(dir) && !existsSync(full)) {
+        if (name.toString() === basename(dir) && !existsSync(full)) {
+          if (dir === root) return rootGone();
           remove(dir);
           push(relative(root, dir));
           if (isDir(dir)) add(dir);
@@ -137,7 +181,7 @@ function dirWatches(root: string, push: (rel: string) => void): () => void {
     } catch {
       return;
     }
-    w.on('error', () => remove(dir));
+    w.on('error', () => (dir === root ? rootGone() : remove(dir)));
     watchers.set(dir, w);
     try {
       inodes.set(dir, statSync(dir).ino);

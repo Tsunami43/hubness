@@ -41,12 +41,17 @@ exists every `/api` request and every preview port needs a session: `POST /api/a
 `{username, password}` returns `{token, user}` for API clients (`Authorization: Bearer`;
 the TUI asks on start and keeps the token per hub URL in `~/.config/hubness/tui.json`,
 mode 0600) and sets an HttpOnly `SameSite=Lax` cookie for browsers. Failed sign-ins back
-off per username and address. Settings → Account (web and TUI) shows the account and signs out; the password is changed only
+off per username and address: after five, further attempts are checked one at a time after
+a pause and a wrong password gets 429 — the right one still signs in (behind a proxy every
+client has one address, so a lock-out would keep the owner out too); two passwords are
+checked at a time. Settings → Account (web and TUI) shows the account and signs out; the password is changed only
 on the hub machine: `hubness user add|passwd|show` works on the data folder (`HUBNESS_DATA_DIR`,
-also while the hub runs), and `passwd` signs the account out everywhere. Without an account, a request addressed to a host name
+also while the hub runs), and `passwd` signs the account out everywhere. Without an account, a request from this machine addressed to a host name
 other than `localhost`, an IP address, `HUBNESS_HOST` or one of `HUBNESS_ALLOWED_HOSTS` is
-refused (DNS rebinding: a rebound page must not claim the first-run setup); the TypeScript
-server always checks it. A password change ends the account's other sessions.
+refused (DNS rebinding: a rebound page must not claim the first-run setup) — all but
+`/api/health` and `/api/auth/status`; a request that came through a proxy (Tailscale Serve)
+is never the first-run setup and is told to create the account on the hub's machine; the TypeScript
+server always checks the host name. A password change ends the account's other sessions.
 Migration v7 keeps only the first account of hubs that had several. The hub MCP server of an agent session
 calls it back with a random token of that session from its environment; the token opens only
 that session's `POST /api/sessions/<id>/{pane,browser,hub}` and `GET /api/sessions/<id>/hub/{tools,<request id>}`,
@@ -88,7 +93,7 @@ v4): it is a development server, and its sandbox does not keep an agent away fro
 | Agents | Claude Code (stream-json, approvals, limits) | done |
 | Agents | Codex, OpenCode and Grok over ACP (load/resume, models, modes, client-side policy, provider retries) | done |
 | MCP | `hubness mcp`: the hub MCP server (`open_pane`, `close_pane`) attached to every agent session | done |
-| Hub tools | `hub_*` tools of `hubness mcp` (`hub_tools.rs`, the agents / settings / skills / rules / projects / groups part in `hub_tools/admin.rs`): `GET /sessions/:id/hub/tools`, `POST /sessions/:id/hub`, `GET /sessions/:id/hub/:requestId`; a change asks in the feed (approval with `hub`), `remember` allows its kind for the session | done |
+| Hub tools | `hub_*` tools of `hubness mcp` (`hub_tools.rs`, the agents / settings / skills / rules / projects / groups part in `hub_tools/admin.rs`): `GET /sessions/:id/hub/tools`, `POST /sessions/:id/hub`, `GET /sessions/:id/hub/:requestId`; a change asks in the feed (approval with `hub`: `details` hold what is written in full or its diff, texts in `hub_tools/text.rs`), `remember` allows that kind of change to the same target for the session (never with `fields` or `once`), a request expires with its turn | done |
 | Context | system prompt: hub instructions, project, group, manifest | done |
 | Secrets | `/projects/:id/secrets` (same AES-256-GCM format and keys), passing them to agents | done |
 | Files | tree, read/write (conflict-safe), create/rename/delete, file list, browse, search (ripgrep + fallback), `/watch` SSE (inotify) | done |

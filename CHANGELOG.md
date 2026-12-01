@@ -60,12 +60,51 @@ All notable changes to this project are documented here. The format follows
   own rules files (`hub_rules`, `hub_rules_write`), and projects and groups
   (`hub_project_create`, `hub_project_clone`, `hub_group_create`, `hub_group_members`).
 
+- The web git history draws the branch graph: lanes for parallel branches, merges and forks
+  next to each commit.
+- The TUI shows file icons and highlights code in the theme's colours.
+- Signed releases: the release workflow signs `SHA256SUMS` with minisign, and `hubness update`
+  installs an archive only when that signature checks out against the key built into the
+  binary (`minisign.pub`). Releases made before signing are installed with
+  `install.sh --version`.
+- `HUBNESS_ALLOWED_HOSTS`: extra host names the hub answers to (a reverse proxy's domain).
+
 ### Changed
 
 - The git logins API: `/api/git-credentials/:host` became `/api/git-logins` and
   `/api/git-logins/:id` (and `/check`, `/avatar`, `POST /api/git-logins/gh-login`), plus
   `/api/projects/:id/git-logins` and `/api/groups/:id/git-logins`; `POST /projects/clone`
   takes `loginId`. Stored logins move over as the defaults of their hosts.
+
+- The Rust hub always requires its account, also for requests from this machine: a sandboxed
+  agent shares the host network. Until the account exists the hub answers nothing but health
+  and `/api/auth/*`; the web app no longer offers to skip the account form.
+- The TypeScript server refuses a `HUBNESS_HOST` that is not loopback: it has no sign-in and
+  is a development server.
+- Both servers refuse to open a database written by a newer hubness.
+
+- Hub tools: an approval card shows what will be written — the whole text, or the diff of a
+  rules file — folded on the card (web) and in the full feed (TUI, `d`); a shortened line says
+  how much of it is shown. "For this session" remembers a change to the same target only,
+  never a card with values, and never a change to the hub's settings, an agent's rules file or
+  a new or imported skill. Input is checked before the person is asked.
+- Git: the hub's fetch, pull and push are refused, naming the key, when the repository's own
+  git config sets a proxy, a URL rewrite, a program as credential helper, an upload / receive
+  pack program, `remote.*.vcs`, `core.gitProxy` or `protocol.*`; staging, commits, checkouts
+  and merges are refused when it names a filter, merge driver or signing program that your
+  global config doesn't also hold (git-lfs set up with `git lfs install --local` only: move
+  `filter.lfs.*` to the global config). Reads show the stored content with filters off.
+  Needs git 2.26 or newer.
+- Git logins: a stored login is sent only over https and to the port the remote names (plain
+  http only to this machine).
+- Sign-in back-off: wrong passwords are counted before they are checked and slowed down one
+  at a time; the right password is never locked out by someone else's failures.
+- Runs: the compose stop is derived only from a plain `[cd x &&] docker compose [options] up`,
+  runs in that folder, and never for a run that ran in the sandbox; Start and removing the
+  project wait for it (up to 60 s).
+- `install.sh`: with minisign installed, a release from 0.5.0 on without `SHA256SUMS.minisig`
+  is refused; without minisign it says plainly that the signature is not checked.
+- Project subagents and commands that are symlinks leading out of the project are not listed.
 
 ### Removed
 
@@ -76,6 +115,117 @@ All notable changes to this project are documented here. The format follows
   `PUT /api/auth/password`: the password is changed only on the hub machine with
   `hubness user passwd`, which signs the account out everywhere — a stolen session can no
   longer lock the owner out. Settings → Account keeps who is signed in and Log out.
+
+### Fixed
+
+- Sessions: deleting a session whose agent is running no longer crashes the server, and a
+  deleted session's turn writes nothing; a turn ends cleanly when an ACP agent exits with
+  calls unanswered, says "Stopped" when it exits after Stop, and its process group is killed
+  at once when the hub shuts down; an approval is answered only for the run that asked;
+  unanswered approvals of sessions cut off by a restart expire.
+- A lagging event stream ends (and the client reconnects) instead of skipping lost events.
+- Runs: stopping a `docker compose … up` run also stops its containers.
+- Preview: an app's absolute redirects stay on the preview; a container app may use a port of
+  the preview range; preview and hub ports are refused as a local app's port.
+- Files: a folder deleted and made again is watched again (both servers); files that are not
+  regular files (FIFOs, devices) are neither read nor searched.
+- Git: chat attachments stay out of git when the project path is a symlink.
+- Agents: one `GROK_HOME` / `CODEX_HOME` lookup per agent, so MCP edits, sign-in detection and
+  the sandbox agree on the folder.
+- SSH: each agent turn gets its own ssh folder, with a socket path under the macOS limit.
+- Update: a stalled download fails after 30 s without a byte instead of hanging; voice input
+  builds a released whisper.cpp instead of `master`.
+- Web: late answers after a fast switch (pane, run commands, MCP catalog pages) are dropped;
+  the git sync button no longer overlaps the branch picker.
+- TUI: the Harness tabs get the answers to their own requests; message dialogs are sized by
+  their wrapped lines; the selected git login stays selected when the list reorders.
+- A Rust hub no longer freezes or answers 500 to everything after a session, project or group
+  is deleted while its agent streams or its turn is starting (a lock held across the stop, a
+  panic with the database locked).
+- ACP agents: a turn ends when the agent exits during `session/set_mode` or
+  `set_config_option`; an agent that ignores SIGTERM is killed after 3 s; an answer that
+  arrives together with the exit is the result, not a crash.
+- Runs: Stop of a compose run no longer takes the TypeScript server down when the project
+  folder is gone.
+- Files: a project folder deleted and made again, or swapped by renames, is watched again.
+- A deleted session's raw agent log is removed with it.
+- Hub tools: a change still waiting when its turn ends (answered, stopped, crashed) expires,
+  also at startup for every session; a session deleted in any way takes its waiting changes
+  with it; `hub_settings_update` is applied whole or not at all; `hub_mcp_add` by hand asks
+  the values of an http / sse server as headers and `hub_mcp_set` sets headers; a session
+  keeps at most two skill imports waiting.
+- Git logins: an agent's login works on a non-standard port; in a group session each member
+  repository answers with its own login; the commit author is written only whole and only
+  into the project's own repository, the hub takes back the author it wrote when no login
+  with one applies, and an author you emptied is not refilled by a check.
+- MCP and extensions: subagent, command and skill frontmatter is quoted whenever YAML would
+  not read the value back as the same string (`123`, `null`, `- text`); creating a subagent or
+  command names every file in the way; a turn names the MCP servers it can't open when the
+  secret key is unusable; `null` fields, a NUL and more than 100 bindings are refused by both
+  servers; servers and variables named `__proto__` / `constructor` work.
+- A fresh hub opened through Tailscale Serve or a proxy shows the account form and says where
+  the account is created, instead of "The hub is not reachable".
+- Agents' browser: previews of two sessions no longer take each other's pass.
+- `install.sh` offers to create the account again; `hubness update` compares the whole version
+  (0.4.1 is not 0.4.10); a non-UTF-8 environment variable no longer panics the hub.
+- Web: panels and settings forms pick up hub changes an agent made (MCP, SSH and Git access
+  bindings, project and group settings) — a save no longer wipes them, unsaved typing is kept
+  and a conflict offers a reload; settings save only the fields that changed; a late save
+  answer no longer lands on another project; rules, subagent and command editors never show
+  the text from before the last save; the MCP catalog opens for the hub's servers when the
+  agents' list failed to load; the history graph draws every commit beyond six parallel
+  lanes; hosts of `git@host:1234/repo` and IPv6 addresses are recognised; changing the
+  transport of a hub-kept MCP server removes the stored values of the other kind.
+- TUI: a hub on a release from before signing is not offered for install (the installer
+  command is named instead), and a failed switch to the hub's version is remembered and shown
+  instead of exiting and asking again; the version question is confirmed only with `y`; the
+  hub's version is read again after a reconnect; reconnects back off (1 s … 15 s) instead of
+  spinning, and a session deleted elsewhere says so; a hub on this machine reached by its LAN
+  or Tailscale name is recognised as local.
+- TUI: the Harness sections work on a 0.4.9 hub, and values a newer hub may add no longer fail
+  a screen; errors name the cause and quote 200 characters, not the whole body; the tab bar
+  scrolls to the active tab and `Space t` reaches every tab; dialogs fit narrow terminals and
+  wide characters; Esc cancels the "new MCP server" steps; `:wq` closes the editor only after
+  the save succeeded; late answers are dropped instead of shown under the wrong title; hints
+  name the keys that work.
+- Client: live streams end after 90 s of silence and are reopened; a closed stream releases
+  its connection; uploads have a time limit.
+- CI: the release workflow refreshes apt lists before installing minisign; CI builds and tests
+  the `embed-web` feature.
+
+### Security
+
+- Requests addressed to foreign host names are refused (DNS rebinding): both servers answer
+  only to `localhost`, IP addresses, `HUBNESS_HOST`, `HUBNESS_ALLOWED_HOSTS` and the Tailscale
+  Serve name, on `/api` and on preview ports.
+- Each agent session's hub MCP server gets its own token that opens only that session's MCP
+  routes; the hub-wide service token is gone.
+- Claude Code gets its MCP config as a private file (0600 in a 0700 folder, removed with the
+  process) instead of JSON on the command line.
+- Every child process starts with the stripped environment: no `HUBNESS_*` setting or secret
+  key reaches git hooks, agent CLIs or system tools.
+- The sandbox mounts the agents' own config (settings, hooks, MCP servers, skills, rules)
+  read-only: a sandboxed agent can no longer plant code that runs outside the sandbox.
+- Git never runs programs named by the repository's config (hooks, fsmonitor, pagers, external
+  diff, credential helpers); untracked diffs stay inside the project and option-like checkout
+  names are rejected.
+- Untrusted text on its way to an agent (system logs, page text, console lines) is fenced and
+  labelled as data.
+
+- Git: a stored login can no longer be drawn to another address through the repository's own
+  config (a proxy, an `http://` remote, another port), and filters, textconv, merge drivers,
+  signing programs and upload-pack programs named there never run from the hub.
+- Hub tools: `hub_mcp_servers`, the attach card and addresses shown to agents no longer include
+  a server's arguments, URL query or `user:password`.
+- Sandbox: a project folder that contains hidden or read-only paths (a project in the home
+  folder) no longer brings back `~/.ssh`, the hub's data or a writable agent config; the hub's
+  service settings (`~/.config/hubness`) are hidden.
+- A previewed app can no longer sign the user out by planting a `hubness_session` cookie.
+- Versions reported by a hub or a release folder are accepted only as plain semver; update
+  downloads are bounded in size; `.hub/hub.yaml` is read only as a regular file of at most
+  256 KB; a Host header with unclosed brackets or non-ASCII bytes is not a known name.
+- An agent config rewritten by the Rust hub is never world-readable while being written; the
+  private MCP config of a Claude turn is removed also when the process can't be started.
 
 ## [0.4.9] - 2026-11-28
 

@@ -1,12 +1,11 @@
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { GitAuthProblem, GitLoginBinding, GitLoginChoice, GitLoginInfo, GitLoginInput, GitLoginKind, GitLoginsOf } from '@hubness/shared';
-import { gitBindingRows, gitLoginRows, type GitLoginRow, type GitOwner } from './db/index.ts';
+import { gitBindingRows, gitLoginRows, projects, type GitLoginRow, type GitOwner } from './db/index.ts';
 import { tx } from './db/connection.ts';
 import { HttpError } from './errors.ts';
-import { parseRemote } from './git-providers.ts';
 import { decrypt, encrypt } from './secrets.ts';
 import { config } from './config.ts';
 import { execSync, shq, shqAlways } from './proc.ts';
@@ -140,6 +139,9 @@ export function updateGitLogin(id: string, b: GitLoginInput): GitLoginInfo {
   if (b.isDefault === false && row.isDefault) throw new HttpError(400, 'A host keeps a default login: make another one the default');
   tx(() => {
     gitLoginRows.describe(id, name, authorName, authorEmail);
+    // an author the person emptied is not filled again by the next check
+    if (authorName || authorEmail) gitLoginRows.setAuthorCleared(id, false);
+    else if (row.authorName || row.authorEmail) gitLoginRows.setAuthorCleared(id, true);
     if (secret !== null) gitLoginRows.setLogin(id, username, kind, encrypt(NS, row.host, secret));
     if (b.isDefault === true) gitLoginRows.makeDefault(id, row.host);
   });
@@ -192,7 +194,7 @@ export function gitLoginsOf(owner: GitOwner, remoteHosts: string[]): GitLoginsOf
 }
 
 /** `PUT /projects/:id/git-logins` and the group's: replace the owner's bindings (one per host, the login's own host). */
-export function setGitLoginBindings(owner: GitOwner, list: { loginId: string; agents?: boolean }[]): void {
+export function setGitLoginBindings(owner: GitOwner, list: { loginId: string; agents?: boolean | null }[]): void {
   const seen = new Set<string>();
   const rows = list.map((b) => {
     const login = gitLoginRows.get(b.loginId);
@@ -213,23 +215,45 @@ export function bindGitLogin(projectId: string, loginId: string) {
 /** The author to write into a repository whose `origin` is on this host. */
 export function authorFor(owner: GitOwner | null, host: string): { name: string; email: string } | null {
   const l = resolveLogin(owner, host).login;
-  return l && (l.authorName || l.authorEmail) ? { name: l.authorName, email: l.authorEmail } : null;
+  // half an author (a name with somebody else's e-mail) is worse than none
+  return l && l.authorName && l.authorEmail ? { name: l.authorName, email: l.authorEmail } : null;
 }
 
-const httpsHosts = (urls: string[]) =>
-  urls
-    .filter((u) => /^https?:\/\//i.test(u.trim()))
-    .map((u) => parseRemote(u)?.host)
-    .filter((h): h is string => Boolean(h));
+/** `localhost` and 127.x.x.x: the only hosts a login goes to over plain http (nobody listens in between). */
+export const isLoopback = (host: string) => host === 'localhost' || /^127(\.\d{1,3}){3}$/.test(host);
 
-/** Decrypted logins for these hosts (rows that can't be decrypted are skipped). */
-function credentialsFor(hosts: string[], pick: (host: string) => GitLoginRow | null): Record<string, { username: string; password: string }> {
+/** Where a login may go: an https address (http on this machine only), as `host` or `host:port`. */
+export interface HttpsTarget {
+  host: string;
+  /** `host`, or `host:port` for a port that is not the scheme's own. */
+  key: string;
+  /** The repository's path on the host, without `.git` and the slashes around it. */
+  path: string;
+  https: boolean;
+}
+
+export function httpsTarget(url: string): HttpsTarget | null {
+  const m = url.trim().match(/^(https?):\/\/(?:[^@/]+@)?([\w.-]+)(?::(\d+))?(?:\/(.*))?$/i);
+  if (!m) return null;
+  const scheme = m[1]!.toLowerCase();
+  const host = m[2]!.toLowerCase();
+  if (scheme === 'http' && !isLoopback(host)) return null;
+  const port = m[3] && Number(m[3]) !== (scheme === 'https' ? 443 : 80) ? `:${Number(m[3])}` : '';
+  const path = (m[4] ?? '').replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\.git$/, '');
+  return { host, key: host + port, path, https: scheme === 'https' };
+}
+
+const httpsTargets = (urls: string[]) => urls.map(httpsTarget).filter((t): t is HttpsTarget => t !== null);
+
+/** Decrypted logins for these addresses, by `host[:port]` (rows that can't be decrypted are skipped). */
+function credentialsFor(targets: HttpsTarget[], pick: (host: string) => GitLoginRow | null): Record<string, { username: string; password: string }> {
   const out: Record<string, { username: string; password: string }> = {};
-  for (const host of new Set(hosts)) {
-    const r = pick(host);
+  for (const t of targets) {
+    if (Object.hasOwn(out, t.key)) continue;
+    const r = pick(t.host);
     const password = r ? secretOf(r) : null;
     // secret key rotated without the old one: behave as if nothing is stored
-    if (r && password !== null) out[host] = { username: r.username, password };
+    if (r && password !== null) out[t.key] = { username: r.username, password };
   }
   return out;
 }
@@ -241,12 +265,12 @@ const HELPER = fileURLToPath(new URL('./git-credential-helper.ts', import.meta.u
  * URLs: the owner's (see resolveLogin), else the hosts' defaults; `login` — this one login for
  * its host (a clone with a chosen login), null — none at all. The first empty
  * `credential.helper` clears helpers from every config level (including the repository's
- * own), so the login isn't also passed to them on `store`. Nothing is returned when no login
- * is stored for these hosts, and git keeps the user's own helpers.
+ * own), so the login isn't also passed to them on `store`. A login goes only to the address a
+ * remote names: over https (http on this machine only), to that port. Nothing is returned when
+ * no login is stored for these hosts, and git keeps the user's own helpers.
  */
 export function gitAuthFor(urls: string[], owner: GitOwner | null = null, login?: GitLoginRow | null): { args: string[]; env: Record<string, string> } {
-  const hosts = httpsHosts(urls);
-  const creds = credentialsFor(hosts, (host) => (login === undefined ? resolveLogin(owner, host).login : login?.host === host ? login : null));
+  const creds = credentialsFor(httpsTargets(urls), (host) => (login === undefined ? resolveLogin(owner, host).login : login?.host === host ? login : null));
   if (!Object.keys(creds).length) return { args: [], env: {} };
   return {
     args: ['-c', 'credential.helper=', '-c', `credential.helper=!${shqAlways(process.execPath)} ${shqAlways(HELPER)}`],
@@ -260,40 +284,108 @@ export function gitAuthFor(urls: string[], owner: GitOwner | null = null, login?
  */
 export const agentHelper = (i: number) => `!f() { test "$1" = get && printf 'username=%s\\npassword=%s\\n' "$HUB_GIT_USER_${i}" "$HUB_GIT_PASS_${i}"; }; f`;
 
+/** The remote URLs in the text of a git config file (`[remote "x"] url = …`, `pushurl = …`). */
+export function remoteUrlsInConfig(text: string): string[] {
+  const out: string[] = [];
+  let remote = false;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    const section = line.match(/^\[\s*([\w.-]+)/);
+    if (section) remote = section[1]!.toLowerCase() === 'remote';
+    const m = remote && !section ? line.match(/^(?:url|pushurl)\s*=\s*(.*)$/i) : null;
+    const url = m?.[1]!.replace(/\s[#;].*$/, '').replace(/^"(.*)"$/, '$1').trim();
+    if (url) out.push(url);
+  }
+  return out;
+}
+
 /**
- * The logins an agent's turn may use: the owners' bindings marked `agents`, each host once
- * (the first owner wins). Git gets them through `GIT_CONFIG_*` for exactly those hosts:
- * an empty helper first clears the user's own helpers for that host, other hosts keep theirs.
+ * The remote URLs of a project's repository, read from its config file without starting git (a
+ * turn's start can't wait). A linked worktree's config is its main repository's.
  */
-export function agentGitAccess(owners: GitOwner[]): { env: Record<string, string>; context: string } {
+export function projectRemoteUrls(projectId: string): string[] {
+  const dir = projects.get(projectId)?.path;
+  if (!dir) return [];
+  try {
+    let gitDir = join(dir, '.git');
+    if (statSync(gitDir).isFile()) {
+      gitDir = resolve(dir, readFileSync(gitDir, 'utf8').replace(/^gitdir:\s*/, '').trim());
+      if (existsSync(join(gitDir, 'commondir'))) gitDir = resolve(gitDir, readFileSync(join(gitDir, 'commondir'), 'utf8').trim());
+    }
+    return remoteUrlsInConfig(readFileSync(join(gitDir, 'config'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+// a repository path that can stand in a config key as it is
+const KEY_PATH = /^[\w.~%+-]+(\/[\w.~%+-]+)*$/;
+
+/**
+ * The logins an agent's turn may use: the owners' bindings marked `agents`. Git gets them
+ * through `GIT_CONFIG_*`, scoped by URL: an empty helper first clears the user's own helpers
+ * for that address, other hosts keep theirs.
+ * - each host once (the first owner wins), also on the ports the projects' remotes name
+ *   (git matches the port exactly);
+ * - a repository whose project uses another login for that host — or none for agents — gets
+ *   its own answer for its path, so a group session pushes each member with its own login.
+ */
+export function agentGitAccess(owners: GitOwner[], remoteUrls: (projectId: string) => string[] = projectRemoteUrls): { env: Record<string, string>; context: string } {
+  const allowed = (o: GitOwner, host: string): GitLoginRow | null => {
+    const r = resolveLogin(o, host);
+    return r.login && r.agents && r.source !== 'default' ? r.login : null;
+  };
   const picked = new Map<string, GitLoginRow>();
   for (const o of owners) {
     const hosts = [...gitBindingRows.of(o), ...('project' in o ? gitBindingRows.ofProjectGroups(o.project) : [])].map((b) => b.host);
     for (const host of hosts) {
-      if (picked.has(host)) continue;
-      const r = resolveLogin(o, host);
-      if (r.login && r.agents && r.source !== 'default') picked.set(host, r.login);
+      const login = picked.has(host) ? null : allowed(o, host);
+      if (login) picked.set(host, login);
+    }
+  }
+  // URL scopes (what follows `https://`) and whose login answers there: hosts first, then the
+  // repositories — git lets a longer match replace a shorter one, in this order
+  const wide = new Map<string, GitLoginRow | null>(picked);
+  const repos = new Map<string, GitLoginRow | null>();
+  for (const o of owners) {
+    if (!('project' in o)) continue;
+    for (const t of httpsTargets(remoteUrls(o.project))) {
+      const host = picked.get(t.host);
+      if (!t.https || !host) continue;
+      if (!wide.has(t.key)) wide.set(t.key, host);
+      const own = allowed(o, t.host);
+      if (own?.id === host.id || !KEY_PATH.test(t.path)) continue;
+      for (const scope of [`${t.key}/${t.path}`, `${t.key}/${t.path}.git`]) if (!repos.has(scope)) repos.set(scope, own);
     }
   }
   const env: Record<string, string> = {};
   const lines: string[] = [];
+  const index = new Map<string, number | null>();
   let n = Number(process.env.GIT_CONFIG_COUNT) || 0;
-  let i = 0;
-  for (const [host, login] of picked) {
-    const password = secretOf(login);
-    if (password === null) continue;
-    env[`HUB_GIT_USER_${i}`] = login.username;
-    env[`HUB_GIT_PASS_${i}`] = password;
-    for (const value of ['', agentHelper(i)]) {
-      env[`GIT_CONFIG_KEY_${n}`] = `credential.https://${host}.helper`;
+  for (const [scope, login] of [...wide, ...repos]) {
+    if (login && !index.has(login.id)) {
+      const password = secretOf(login);
+      index.set(login.id, password === null ? null : index.size);
+      if (password !== null) {
+        env[`HUB_GIT_USER_${index.get(login.id)}`] = login.username;
+        env[`HUB_GIT_PASS_${index.get(login.id)}`] = password;
+      }
+    }
+    const i = login ? index.get(login.id)! : null;
+    // a login the secret key no longer opens: as if it were not there
+    if (login && i === null) continue;
+    for (const value of i === null ? [''] : ['', agentHelper(i)]) {
+      env[`GIT_CONFIG_KEY_${n}`] = `credential.https://${scope}.helper`;
       env[`GIT_CONFIG_VALUE_${n}`] = value;
       n++;
     }
-    const who = login.account || login.username;
-    lines.push(`- ${host} — as \`${who}\`${login.name ? ` (${login.name.replace(/\n/g, ' ')})` : ''}`);
-    i++;
+    // told once per host and per repository (not per port or spelling)
+    if (scope.endsWith('.git') && repos.has(scope)) continue;
+    if (wide.has(scope) && !picked.has(scope)) continue;
+    const who = login ? (login.account || login.username).replace(/[`\r\n]/g, '') : '';
+    lines.push(login ? `- ${scope} — as \`${who}\`${login.name ? ` (${login.name.replace(/\n/g, ' ')})` : ''}` : `- ${scope} — no login for agents (this repository's own choice)`);
   }
-  if (!i) return { env: {}, context: '' };
+  if (!lines.length) return { env: {}, context: '' };
   env.GIT_CONFIG_COUNT = String(n);
   const context =
     '## Git logins\nGit in this session can fetch and push over HTTPS to these hosts with the login the hub holds for this project (no need to ask for a token; don\'t print or store it):\n' +

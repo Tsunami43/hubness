@@ -178,6 +178,11 @@ export const mcpParam = (servers: McpServerSpec[], caps: { http?: boolean; sse?:
     return [{ name: m.name, command: m.command, args: m.args, env: Object.entries(m.env).map(([name, value]) => ({ name, value })) }];
   });
 
+/** After the agent's process closed with calls in flight: how long run() has to end the turn itself. */
+const CLOSE_GRACE_MS = 1000;
+/** An agent that ignores SIGTERM is killed after this long. */
+const KILL_GRACE_MS = 3000;
+
 export function createAcpAdapter(spec: AcpSpec): AgentAdapter {
   return {
     start: (ctx: RunContext): RunHandle => new AcpRun(spec, ctx).handle(),
@@ -219,6 +224,7 @@ class AcpRun {
   private thoughtBlock: { uid: string; text: string } | null = null;
   private blockN = 0;
   private readonly pending = new Map<number, Json>(); // jsonrpc id of the permission request → params
+  private killTimer: NodeJS.Timeout | null = null;
   private readonly toolInput = new Map<string, { name: string; input: Json }>();
   // extra folders (group repositories) only for agents that declare them
   // (sessionCapabilities.additionalDirectories); the rest see them via
@@ -266,6 +272,8 @@ class AcpRun {
 
   private call(method: string, params: Json): Promise<any> {
     return new Promise<any>((resolve, reject) => {
+      // nobody is left to answer: a call made after the exit (a fallback after a failed one) must not hang the turn
+      if (this.exited) return reject(new Error(`${this.spec.label} exited`));
       const id = ++this.nextId;
       this.calls.set(id, { resolve, reject });
       this.send({ jsonrpc: '2.0', id, method, params });
@@ -572,7 +580,10 @@ class AcpRun {
     const inFlight = this.calls.size > 0;
     for (const h of this.calls.values()) h.reject(new Error(`${this.spec.label} exited`));
     this.calls.clear();
-    if (!inFlight) this.end(resolve);
+    if (!inFlight) return this.end(resolve);
+    // run() ends the turn in its own finally (the Stopped notice comes first); should it ever
+    // not get there, the turn still ends: a dead process never leaves a session running
+    setTimeout(() => this.end(resolve), CLOSE_GRACE_MS).unref();
   }
 
   /** End of the turn (once): expire pending approvals, stop the agent. */
@@ -585,10 +596,20 @@ class AcpRun {
     resolve();
   }
 
+  /** SIGTERM to the agent's process group; SIGKILL if it is still there a few seconds later. */
   private kill() {
+    const pid = this.child.pid;
+    if (!pid) return;
     try {
-      if (this.child.pid) process.kill(-this.child.pid, 'SIGTERM');
+      process.kill(-pid, 'SIGTERM');
     } catch {}
+    if (this.killTimer) return;
+    this.killTimer = setTimeout(() => {
+      try {
+        if (this.child.exitCode === null && this.child.signalCode === null) process.kill(-pid, 'SIGKILL');
+      } catch {}
+    }, KILL_GRACE_MS);
+    this.killTimer.unref();
   }
 
   private stop(reason: StopReason) {

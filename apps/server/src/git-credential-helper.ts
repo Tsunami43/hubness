@@ -12,8 +12,12 @@ if (process.argv[2] === 'get') {
     const i = line.indexOf('=');
     if (i > 0) fields[line.slice(0, i)] = line.slice(i + 1);
   }
-  if (fields.protocol === 'https' || fields.protocol === 'http') {
-    const host = (fields.host ?? '').toLowerCase().replace(/:\d+$/, '');
+  // a login goes over https (plain http on this machine only), to the very port the hub named
+  const protocol = fields.protocol ?? '';
+  const [name = '', port] = (fields.host ?? '').toLowerCase().split(/:(?=\d+$)/);
+  const local = name === 'localhost' || /^127(\.\d{1,3}){3}$/.test(name);
+  if (protocol === 'https' || (protocol === 'http' && local)) {
+    const host = port && Number(port) !== (protocol === 'https' ? 443 : 80) ? `${name}:${Number(port)}` : name;
     let creds: Record<string, { username: string; password: string }> = {};
     try {
       creds = JSON.parse(process.env.HUB_GIT_CREDENTIALS ?? '{}');

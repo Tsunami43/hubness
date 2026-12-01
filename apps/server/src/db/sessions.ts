@@ -151,4 +151,18 @@ export function recoverInterruptedSessions() {
     if (last?.kind === 'notice' && last.text === INTERRUPTED_NOTICE) continue;
     events.put(id, { kind: 'notice', level: 'info', text: INTERRUPTED_NOTICE, uid: `restart:${Date.now()}`, seq: events.nextSeq(id), ts: now() } as HubEvent);
   }
+  expireHubCards();
+}
+
+/**
+ * A change to the hub an agent asked for waits in the hub's memory: after a restart nothing
+ * waits anymore, whatever the session was doing (an idle one too — its card may have been
+ * asked outside a turn, or left by a stopped one).
+ */
+export function expireHubCards() {
+  const rows = db.prepare(`SELECT session_id, data FROM events WHERE data LIKE '%"status":"pending"%' AND data LIKE '%"hub":%'`).all();
+  for (const r of rows) {
+    const e = JSON.parse(r.data as string) as HubEvent;
+    if (e.kind === 'approval' && e.status === 'pending' && e.hub) events.put(r.session_id as string, { ...e, status: 'expired' });
+  }
 }

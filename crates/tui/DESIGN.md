@@ -50,7 +50,7 @@ Every other letter is a screen action, listed by `?` and in the palette. Screens
 | `Space c` / `p` / `s` / `h` / `,` | chats / projects / system / agents / settings |
 | `Space a` | +actions: the actions of this screen |
 | `Space w` | +windows: `h j k l` focus the pane left / below / above / right, `w` next |
-| `Space t` | +tabs: `n` / `p` next / previous, `1…9` a tab by its name |
+| `Space t` | +tabs: `n` / `p` next / previous, then every tab by its name: `1…9`, `0` the tenth, letters after it |
 | `Space e` | toggle the sidebar |
 | `Space r` | reload |
 | `Space H` | switch hub: the saved hubs, or add one (also `:` → Switch hub) |
@@ -107,6 +107,7 @@ in the status line). `i` / `a` / `o` type, `Esc` stops typing, `:w` / `Ctrl+S` s
   imports skills from a git repository (`owner/repo` or an https URL; an existing different
   skill is replaced only after a confirm), `x` removes a skill from every agent.
 - A tab that needs it explains itself in a muted line under the tab bar and in the `?` title.
+- A tab bar wider than the screen scrolls: the active tab is always in view, `‹` / `›` mark tabs out of view.
 - Choosing several items (agents, skills to import) uses the picker: `Enter` ticks a row, the
   first row (`Home`) finishes.
 - An agent tab has sections: `[` / `]` switch between the overview, skills, rules, agents,
