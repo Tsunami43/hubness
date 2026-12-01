@@ -2008,7 +2008,8 @@ test('clone with a chosen git login: it clones, it stays the project’s login, 
     const logins = (await call('GET', `/projects/${project.id}/git-logins`)).json;
     assert.deepEqual(logins.bindings, [{ host: '127.0.0.1', loginId: right.id, agents: false }]);
     assert.ok(!readFileSync(join(project.path, '.git/config'), 'utf8').includes('s3cret'), 'the secret is not in the repository');
-    for (let i = 0; i < 100 && !readFileSync(join(project.path, '.git/config'), 'utf8').includes('Alice Doe'); i++) await new Promise((r) => setTimeout(r, 20));
+    // the author is written key by key, its mark (hubness.author) last
+    for (let i = 0; i < 100 && !readFileSync(join(project.path, '.git/config'), 'utf8').includes('Alice Doe <alice@example.com>'); i++) await new Promise((r) => setTimeout(r, 20));
     assert.equal(sh(project.path, 'config', '--local', 'user.email'), 'alice@example.com');
 
     // the Git panel commits as the login's author and pushes with the project's login, not the default
