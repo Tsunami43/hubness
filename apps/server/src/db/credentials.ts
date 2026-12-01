@@ -74,6 +74,12 @@ const toLogin = (r: Record<string, unknown>): GitLoginRow => ({
   hasAvatar: Boolean(r.has_avatar),
 });
 
+/**
+ * `kv` key of a login whose author the person emptied: a check no longer fills it from the
+ * account (the same key in git_auth.rs).
+ */
+const authorClearedKey = (id: string) => `git-login.author-cleared.${id}`;
+
 export const gitLoginRows = {
   /** By host, the default first, then in the order they were added. */
   list(): GitLoginRow[] {
@@ -97,6 +103,11 @@ export const gitLoginRows = {
   describe(id: string, name: string, authorName: string, authorEmail: string) {
     db.prepare('UPDATE git_logins SET name = ?, author_name = ?, author_email = ? WHERE id = ?').run(name, authorName, authorEmail, id);
   },
+  /** The person emptied the author (or gave one again): an emptied author stays empty. */
+  setAuthorCleared(id: string, cleared: boolean) {
+    if (cleared) db.prepare("INSERT INTO kv (key, value, updated_at) VALUES (?, 'true', ?) ON CONFLICT(key) DO NOTHING").run(authorClearedKey(id), now());
+    else db.prepare('DELETE FROM kv WHERE key = ?').run(authorClearedKey(id));
+  },
   /** A new login is a new question: what the last check said no longer holds. */
   setLogin(id: string, username: string, kind: string, secret: string) {
     db.prepare(
@@ -116,6 +127,7 @@ export const gitLoginRows = {
   },
   delete(id: string) {
     db.prepare('DELETE FROM git_logins WHERE id = ?').run(id);
+    db.prepare('DELETE FROM kv WHERE key = ?').run(authorClearedKey(id));
   },
   checked(id: string, r: GitCheckResult) {
     // who it is stays known when the host refuses or can't be asked: it is still that account
@@ -128,9 +140,11 @@ export const gitLoginRows = {
       id,
     );
     if (r.avatar !== undefined) db.prepare('UPDATE git_logins SET avatar = ?, avatar_type = ? WHERE id = ?').run(r.avatar?.data ?? null, r.avatar?.type ?? '', id);
-    // the author is the person's to set: only an empty one is filled
+    // the author is the person's to set: only an empty one is filled, and not one they emptied
     if (r.author && (r.author.name || r.author.email))
-      db.prepare("UPDATE git_logins SET author_name = ?, author_email = ? WHERE id = ? AND author_name = '' AND author_email = ''").run(r.author.name, r.author.email, id);
+      db.prepare(
+        "UPDATE git_logins SET author_name = ?, author_email = ? WHERE id = ? AND author_name = '' AND author_email = '' AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ?)",
+      ).run(r.author.name, r.author.email, id, authorClearedKey(id));
   },
   avatar(id: string): { type: string; data: Uint8Array } | null {
     const r = db.prepare('SELECT avatar, avatar_type FROM git_logins WHERE id = ?').get(id) as { avatar: Uint8Array | null; avatar_type: string } | undefined;

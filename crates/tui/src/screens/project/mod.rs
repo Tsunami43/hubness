@@ -193,3 +193,19 @@ impl Screen for ProjectScreen {
         self.follow_opener(ctx);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_project_screen_passes_its_tabs_answers_on() {
+        crate::screens::tabs::forwarding::check(ProjectScreen::new("p1"), |s, tabs| s.tabs = tabs);
+    }
+
+    #[test]
+    fn every_project_tab_is_within_reach() {
+        // more tabs than Alt+1…9: the bar scrolls and `Space t` has a key for each
+        assert_eq!(ProjectScreen::new("p1").tab_names().len(), 11);
+    }
+}

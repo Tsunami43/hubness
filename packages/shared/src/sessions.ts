@@ -135,7 +135,7 @@ export interface ApprovalDecision {
 
 /** What an agent asks to change in the hub, as the approval card shows it. */
 export interface HubActionInfo {
-  /** The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind for the session. */
+  /** The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind of change to the same thing for the session. */
   action: string;
   /** One line: what happens. */
   title: string;
@@ -145,6 +145,17 @@ export interface HubActionInfo {
   remembered?: boolean;
   /** Values the person fills in on the card (a token for an MCP server); they go with the answer, never into the feed. */
   fields?: HubActionField[];
+  /** What is written, in full (or its diff against what is there now): folded on the card, opened to read. */
+  details?: HubActionDetail[];
+  /** Always asked: "for this session" is not offered (the change gives agents more than they have, or writes what they all read). */
+  once?: boolean;
+}
+
+/** A longer text of a hub change: the whole text, or a diff (lines starting with `+`, `-`, a space, or `@@`). */
+export interface HubActionDetail {
+  label: string;
+  text: string;
+  diff?: boolean;
 }
 
 export interface HubActionField {

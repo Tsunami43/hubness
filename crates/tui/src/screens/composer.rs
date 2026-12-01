@@ -134,3 +134,50 @@ impl NewSession {
         ]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use hubness_core::ModelOption;
+
+    #[test]
+    fn model_items_come_from_options_or_plain_ids() {
+        let plain = AgentModelsResponse { models: vec!["a/b".into(), "c".into()], options: None };
+        assert_eq!(
+            model_items(&plain, true),
+            [("".to_string(), "Agent default".to_string()), ("a/b".into(), "a/b".into()), ("c".into(), "c".into())]
+        );
+        let labelled = AgentModelsResponse {
+            models: vec!["opus".into()],
+            options: Some(vec![ModelOption {
+                id: "opus".into(),
+                label: "Opus".into(),
+                description: Some("Most capable".into()),
+                resolved: None,
+            }]),
+        };
+        assert_eq!(model_items(&labelled, true)[1], ("opus".to_string(), "Opus — Most capable".to_string()));
+        assert_eq!(model_items(&labelled, false)[1], ("opus".to_string(), "Opus".to_string()));
+    }
+
+    #[test]
+    fn the_composer_takes_its_own_messages_and_leaves_the_rest() {
+        let mut ctx = crate::core::test_ctx();
+        let mut new = NewSession::default();
+        assert!(new.on_msg(Msg::new("", ComposerTask::Agent(Some("codex".into()))), &mut ctx).is_ok());
+        assert!(new.on_msg(Msg::new("", ComposerTask::Model(Some("gpt".into()))), &mut ctx).is_ok());
+        assert_eq!((new.agent.as_deref(), new.model.as_deref()), (Some("codex"), Some("gpt")));
+        // another agent: its models are not the old one's
+        assert!(new.on_msg(Msg::new("", ComposerTask::Agent(Some("grok".into()))), &mut ctx).is_ok());
+        assert_eq!(new.model, None);
+        // a cancelled picker changes nothing; an empty model is the agent's default
+        assert!(new.on_msg(Msg::new("", ComposerTask::Agent(None)), &mut ctx).is_ok());
+        assert!(new.on_msg(Msg::new("", ComposerTask::Model(Some(String::new()))), &mut ctx).is_ok());
+        assert_eq!((new.agent.as_deref(), new.model.as_deref()), (Some("grok"), None));
+        // the model list that can't be read is said, a message of the screen is handed back
+        assert!(new.on_msg(Msg::new("", ComposerTask::Models(Err(anyhow::anyhow!("502: bad gateway")))), &mut ctx).is_ok());
+        assert!(matches!(&ctx.status, Some((text, true)) if text.contains("502")));
+        assert!(new.on_msg(Msg::new("", 5u32), &mut ctx).is_err());
+    }
+}

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -25,6 +25,49 @@ pub use reqwest::Method;
 /// answering mid-request must not leave a screen "loading…" for good. Generous, as some
 /// requests work for a while on the hub (a git push, an SSH test).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The longest an upload may take (a large attachment over a slow link).
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a stream may stay silent before it counts as dead. The hub sends a keep-alive
+/// every 25 s, so a longer silence is a connection that died without saying so (the laptop
+/// slept, a NAT or VPN dropped it): the stream ends and its owner connects again.
+const STREAM_IDLE: Duration = Duration::from_secs(90);
+
+/// How much of a body an error message quotes.
+const QUOTED: usize = 200;
+
+/// A stream the hub refused to open: its HTTP status (404 — what it follows is gone).
+/// The error of a stream's first message downcasts to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRefused(pub u16);
+
+impl std::fmt::Display for StreamRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stream answered {}", self.0)
+    }
+}
+
+impl std::error::Error for StreamRefused {}
+
+/// The beginning of a body, for an error message: one line, at most `QUOTED` characters.
+fn quoted(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > QUOTED { format!("{}…", one_line.chars().take(QUOTED).collect::<String>()) } else { one_line }
+}
+
+/// An error answer as `<status>: <message>`: the hub's `{error}`, else the start of the body
+/// (a proxy's HTML page is not shown whole).
+fn error_text(status: u16, body: &str) -> String {
+    let msg = serde_json::from_str::<ApiError>(body).map(|e| e.error).unwrap_or_else(|_| quoted(body));
+    format!("{status}: {msg}")
+}
+
+/// An answer of another shape than expected (a hub of another version): what serde missed,
+/// then the start of the body.
+fn shape_error(cause: &serde_json::Error, body: &str) -> anyhow::Error {
+    anyhow::anyhow!("unexpected response ({cause}): {}", quoted(body))
+}
 
 #[derive(Clone)]
 pub struct Client {
@@ -97,10 +140,9 @@ impl Client {
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
-            let msg = serde_json::from_str::<ApiError>(&text).map(|e| e.error).unwrap_or(text);
-            bail!("{}: {msg}", status.as_u16());
+            bail!("{}", error_text(status.as_u16(), &text));
         }
-        serde_json::from_str(&text).with_context(|| format!("unexpected response: {text}"))
+        serde_json::from_str(&text).map_err(|e| shape_error(&e, &text))
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
@@ -187,6 +229,7 @@ impl Client {
             .header("X-Hubness-Request", "1")
             .header("Content-Type", mime)
             .header("X-Filename", encoded)
+            .timeout(UPLOAD_TIMEOUT)
             .body(bytes)
             .send()
             .await?;
@@ -421,8 +464,15 @@ impl Client {
     }
 
     /// Subscribe to an SSE stream: messages arrive on the returned channel until the stream
-    /// ends or the receiver is dropped.
+    /// ends, stays silent for `STREAM_IDLE` (a dead connection) or the receiver is dropped —
+    /// the connection is closed then, also while the hub sends nothing but keep-alives. A
+    /// stream the hub refuses yields one [`StreamRefused`] error.
     pub fn stream<T: DeserializeOwned + Send + 'static>(&self, path: &str) -> mpsc::UnboundedReceiver<anyhow::Result<T>> {
+        self.stream_idle(path, STREAM_IDLE)
+    }
+
+    /// [`Client::stream`] with its own limit of silence.
+    fn stream_idle<T: DeserializeOwned + Send + 'static>(&self, path: &str, idle: Duration) -> mpsc::UnboundedReceiver<anyhow::Result<T>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let req = self.request(reqwest::Method::GET, path);
         let unauthorized = self.unauthorized.clone();
@@ -433,7 +483,7 @@ impl Client {
                     if r.status() == reqwest::StatusCode::UNAUTHORIZED {
                         unauthorized.store(true, Ordering::SeqCst);
                     }
-                    let _ = tx.send(Err(anyhow::anyhow!("stream answered {}", r.status())));
+                    let _ = tx.send(Err(StreamRefused(r.status().as_u16()).into()));
                     return;
                 }
                 Err(e) => {
@@ -443,8 +493,16 @@ impl Client {
             };
             let mut body = res.bytes_stream();
             let mut events = SseBuffer::default();
-            while let Some(chunk) = body.next().await {
-                let Ok(chunk) = chunk else { break };
+            loop {
+                let chunk = tokio::select! {
+                    // nobody listens any more: drop the connection now, not at the next message
+                    _ = tx.closed() => return,
+                    next = tokio::time::timeout(idle, body.next()) => match next {
+                        Ok(Some(Ok(chunk))) => chunk,
+                        // ended, broken, or silent for too long
+                        Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                    },
+                };
                 for msg in events.push(&chunk) {
                     // a message this client can't read (a newer hub) is skipped: the stream goes on
                     let Ok(msg) = serde_json::from_str::<T>(&msg) else { continue };
@@ -543,7 +601,97 @@ fn bindings_body(bindings: &[(String, String)]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseBuffer, parse_event, with_project};
+    use super::{QUOTED, SseBuffer, StreamRefused, error_text, parse_event, quoted, seg, shape_error, with_project};
+
+    #[test]
+    fn a_decode_error_names_the_cause_and_quotes_the_start_of_the_body() {
+        let body = format!(r#"{{"agents":[{}],"defaultKind":1}}"#, r#"{"kind":"x"},"#.repeat(200));
+        let cause = serde_json::from_str::<hubness_core::AgentsResponse>(&body).expect_err("another shape");
+        let text = shape_error(&cause, &body).to_string();
+        assert!(text.starts_with("unexpected response (missing field `label`"), "{text}");
+        assert!(text.chars().count() < QUOTED + 120, "the body is not shown whole: {} characters", text.chars().count());
+        assert!(text.ends_with('…'));
+        // a short body is quoted as it is, on one line
+        assert_eq!(quoted("{\n  \"a\": 1\n}"), r#"{ "a": 1 }"#);
+        // characters, not bytes: no cut inside a letter
+        assert_eq!(quoted(&"я".repeat(QUOTED + 5)).chars().count(), QUOTED + 1);
+    }
+
+    #[test]
+    fn an_error_answer_shows_the_hubs_message_or_the_start_of_a_page() {
+        assert_eq!(error_text(404, r#"{"error":"Session not found"}"#), "404: Session not found");
+        let page = format!("<html><body>{}</body></html>", "Bad Gateway ".repeat(100));
+        let text = error_text(502, &page);
+        assert!(text.starts_with("502: <html><body>Bad Gateway"), "{text}");
+        assert!(text.chars().count() <= QUOTED + 6, "{}", text.chars().count());
+    }
+
+    #[test]
+    fn path_segments_are_escaped() {
+        assert_eq!(seg("plain-name_1.x~"), "plain-name_1.x~");
+        assert_eq!(seg("a b/c#d?e&f"), "a%20b%2Fc%23d%3Fe%26f");
+        assert_eq!(seg("навык"), "%D0%BD%D0%B0%D0%B2%D1%8B%D0%BA");
+        assert_eq!(seg("../x"), "..%2Fx");
+    }
+
+    /// A hub that answers its one request with `answer` (raw HTTP); `hold` keeps the
+    /// connection open and silent, and tells when the client closes it.
+    async fn hub(answer: &'static str, hold: bool) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("a client");
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(answer.as_bytes()).await;
+            if hold {
+                // an idle stream: nothing more is sent; wait until the client hangs up
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+                let _ = closed_tx.send(());
+            }
+        });
+        (url, closed_rx)
+    }
+
+    #[tokio::test]
+    async fn a_refused_stream_says_its_status() {
+        let (url, _) = hub("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", false).await;
+        let client = super::Client::new(&url, None).expect("a client");
+        let mut rx = client.stream::<serde_json::Value>("/sessions/gone/stream");
+        let err = rx.recv().await.expect("an answer").expect_err("refused");
+        assert_eq!(err.downcast_ref::<StreamRefused>(), Some(&StreamRefused(404)));
+        assert_eq!(err.to_string(), "stream answered 404");
+        assert!(rx.recv().await.is_none(), "the stream is over");
+        assert!(!client.take_unauthorized(), "only a 401 asks to sign in again");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_closes_its_connection_while_the_hub_is_silent() {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n";
+        let (url, closed) = hub(head, true).await;
+        let client = super::Client::new(&url, None).expect("a client");
+        let mut rx = client.stream::<serde_json::Value>("/stream");
+        assert_eq!(rx.recv().await.expect("a message").expect("read"), serde_json::json!(1));
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+            .await
+            .expect("the connection is closed without waiting for the next message")
+            .expect("the hub saw it");
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_ends() {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n";
+        let (url, _closed) = hub(head, true).await;
+        let client = super::Client::new(&url, None).expect("a client");
+        let mut rx = client.stream_idle::<serde_json::Value>("/stream", std::time::Duration::from_millis(200));
+        assert!(rx.recv().await.expect("a message").is_ok());
+        // no keep-alive for longer than the limit
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("the stream gives up");
+        assert!(end.is_none(), "a dead connection ends the stream");
+    }
 
     #[test]
     fn project_query() {

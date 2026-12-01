@@ -260,13 +260,12 @@ fn flag(v: &Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true"))
 }
 
-/// Delete one session for good: stop its agent, drop it from the lists, remove its attached
-/// files and — when asked — the folder of a regular chat. Files go after the database: a file
-/// that can't be removed never keeps a session alive.
+/// Delete one session for good: drop it from the lists, remove its attached files and — when
+/// asked — the folder of a regular chat. Files go after the database: a file that can't be
+/// removed never keeps a session alive. Its agent is stopped by the caller (`retire_deleted`),
+/// outside the database lock.
 fn delete_now(s: &AppState, db: &Connection, id: &str, folder: bool) -> ApiResult<()> {
     let cur = repo::get(db, id)?;
-    // quietly, even mid-turn: a "Stopped" notice would be written for a session that is gone
-    s.runtime.retire(id);
     crate::hub_tools::forget(id);
     close_browser_page(id);
     // where the files are, read before the session and its events are gone
@@ -295,22 +294,41 @@ fn delete_now(s: &AppState, db: &Connection, id: &str, folder: bool) -> ApiResul
     Ok(())
 }
 
+/// Stop the agent of a session that is being (or was just) deleted — quietly, even mid-turn: a
+/// "Stopped" notice would be written for a session that is gone — and drop its raw log.
+/// Without the database lock: the agent's reader may be waiting for it with its own state
+/// locked, and stopping the agent takes that state.
+fn retire_deleted(s: &AppState, id: &str) {
+    s.runtime.retire(id);
+    runtime::remove_session_log(s.config(), id);
+}
+
 async fn remove(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<DeleteQuery>) -> ApiResult<axum::Json<Value>> {
-    s.with(|db, _| {
+    s.runtime.retire(&id);
+    let done = s.with(|db, _| {
         delete_now(&s, db, &id, flag(&q.folder))?;
         Ok(json!({ "ok": true }))
-    })
+    });
+    // once more: a turn may have started between the stop and the delete
+    retire_deleted(&s, &id);
+    done
 }
 
 /// Empty the archive (the client confirms first); `?folders=1` takes regular chats' folders along.
 async fn empty_archive(State(s): State<AppState>, Query(q): Query<DeleteQuery>) -> ApiResult<axum::Json<Value>> {
-    s.with(|db, _| {
+    let mut deleted = vec![];
+    let done = s.with(|db, _| {
         let list = repo::list(db, Filter { archived: Archived::Only, ..Default::default() })?;
         for x in &list {
             delete_now(&s, db, &x.id, flag(&q.folders))?;
+            deleted.push(x.id.clone());
         }
         Ok(json!({ "ok": true, "deleted": list.len() }))
-    })
+    });
+    for id in &deleted {
+        retire_deleted(&s, id);
+    }
+    done
 }
 
 async fn set_archived(s: AppState, id: String, archived: bool) -> ApiResult<axum::Json<Session>> {
@@ -319,13 +337,12 @@ async fn set_archived(s: AppState, id: String, archived: bool) -> ApiResult<axum
         if archived && s.runtime.is_active(&cur.id) {
             return Err(HttpError::new(409, "The agent is still working — wait for it or stop it"));
         }
-        if archived {
-            // a process that only waits for its background tasks after the answer goes
-            s.runtime.stop(&cur.id);
-        }
         repo::set_archived(db, &cur.id, archived)?.ok_or_else(|| HttpError::not_found("Session not found"))
     })?;
     if archived {
+        // a process that only waits for its background tasks after the answer goes (stopped
+        // without the database lock)
+        s.runtime.stop(&id);
         close_browser_page(&id);
     }
     announce(&s, &session);
@@ -387,6 +404,9 @@ async fn approval(
         && answers.values().any(|v| !v.is_string())
     {
         return Err(HttpError::bad_request("answers: values must be strings"));
+    }
+    if b.values.as_ref().is_some_and(|v| v.values().any(|x| x.encode_utf16().count() > 8192)) {
+        return Err(HttpError::bad_request("values: at most 8192 characters each"));
     }
     // a change to the hub the agent asked for through the hub MCP: the hub itself waits for it
     let ok = if request_id.starts_with("hub:") {
@@ -669,8 +689,9 @@ async fn convert(State(s): State<AppState>, Path(id): Path<String>, JsonBody(b):
                     (handoff, crate::db::now(), &cur.id),
                 )?;
             }
-            let project = crate::db::projects::get(db, &project.id)?.expect("project exists");
-            Ok((project, repo::get(db, &cur.id)?.expect("session exists")))
+            // (no panic with the database locked: it would poison the lock for every request)
+            let project = crate::db::projects::get(db, &project.id)?.ok_or_else(|| HttpError::not_found("Project not found"))?;
+            Ok((project, repo::get(db, &cur.id)?.ok_or_else(|| HttpError::not_found("Session not found"))?))
         })?
         .0;
     announce(&s, &session);

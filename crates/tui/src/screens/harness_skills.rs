@@ -42,16 +42,20 @@ enum Write {
 /// What comes back to the tab, by job: the matrix and its changes, SKILL.md, writing a new
 /// skill and importing from git.
 enum Task {
-    Loaded(anyhow::Result<SkillsResponse>),
-    /// Connect, disconnect or delete: the matrix after the change.
-    Changed(anyhow::Result<SkillsResponse>),
+    /// The matrix read with this project picked (`None` — user folders only).
+    Loaded(Option<String>, anyhow::Result<SkillsResponse>),
+    /// Connect, disconnect or delete: the matrix after the change, for the project it was
+    /// asked with.
+    Changed(Option<String>, anyhow::Result<SkillsResponse>),
     /// A skill written (`imported == false`) or skills imported.
     Written {
         imported: bool,
+        project: Option<String>,
         result: anyhow::Result<SkillsResponse>,
     },
     ConfirmReplace(bool),
-    Viewed(anyhow::Result<SkillContent>),
+    /// SKILL.md for the view opened as number `.0` (an earlier one's answer is dropped).
+    Viewed(u64, anyhow::Result<SkillContent>),
     /// The picked project (`<id>\u{1f}<name>`, `""` for none).
     Project(Option<String>),
     ConfirmDelete(String, bool),
@@ -102,6 +106,8 @@ pub struct SkillsTab {
     pick_agents: MultiPick,
     /// SKILL.md open over the matrix.
     viewer: Option<TextView>,
+    /// How many times SKILL.md was opened: the answer of the last one is the one shown.
+    views: u64,
 }
 
 const NAME_W: usize = 28;
@@ -118,7 +124,14 @@ impl SkillsTab {
 
     fn load(&self, ctx: &Ctx) {
         let project = self.project_id();
-        ctx.call(move |c| async move { c.skills(project.as_deref()).await }, Task::Loaded);
+        let asked = project.clone();
+        ctx.call(move |c| async move { c.skills(project.as_deref()).await }, move |r| Task::Loaded(asked, r));
+    }
+
+    /// The message of a change's answer: the matrix of the project picked when it was asked.
+    fn changed(&self) -> impl FnOnce(anyhow::Result<SkillsResponse>) -> Task + Send + 'static {
+        let asked = self.project_id();
+        move |r| Task::Changed(asked, r)
     }
 
     fn skills(&self) -> &[SkillRow] {
@@ -160,7 +173,9 @@ impl SkillsTab {
         let agent = agent.filter(|a| skill.agents.get(a).is_some_and(Option::is_some));
         let project = self.project_id();
         self.viewer = Some(TextView::new(format!("SKILL.md · {name} (read-only)"), false));
-        ctx.call(move |c| async move { c.skill(&name, agent.as_deref(), project.as_deref()).await }, Task::Viewed);
+        self.views += 1;
+        let view = self.views;
+        ctx.call(move |c| async move { c.skill(&name, agent.as_deref(), project.as_deref()).await }, move |r| Task::Viewed(view, r));
     }
 
     /// Enter on a cell: copy the skill to the agent, or move the agent's copy to the trash.
@@ -179,16 +194,19 @@ impl SkillsTab {
                     if scope == ExtensionScope::Plugin { "a plugin" } else { "the project" }
                 ));
             }
+            Some(ExtensionScope::Unknown) => {
+                ctx.info(format!("{name} is there for {label} in a way this TUI doesn't know: use the web app"))
+            }
             Some(ExtensionScope::User) => {
                 ctx.info(format!("moving {name} of {label} to the hub trash…"));
-                ctx.call(move |c| async move { c.skill_disconnect(&n, &k, project.as_deref()).await }, Task::Changed);
+                ctx.call(move |c| async move { c.skill_disconnect(&n, &k, project.as_deref()).await }, self.changed());
             }
             None => {
                 if !agent.supported {
                     return ctx.error(format!("{label}: the hub doesn't know where this agent keeps skills"));
                 }
                 ctx.info(format!("copying {name} to {label}…"));
-                ctx.call(move |c| async move { c.skill_connect(&n, &k, project.as_deref()).await }, Task::Changed);
+                ctx.call(move |c| async move { c.skill_connect(&n, &k, project.as_deref()).await }, self.changed());
             }
         }
     }
@@ -201,24 +219,27 @@ impl SkillsTab {
 
     fn send_write(&self, w: Write, ctx: &mut Ctx) {
         let project = self.project_id();
+        let asked = project.clone();
         match w {
             Write::Create(input) => ctx.call(
                 move |c| async move { c.skill_create(&input, project.as_deref()).await },
-                |result| Task::Written { imported: false, result },
+                move |result| Task::Written { imported: false, project: asked, result },
             ),
             Write::Import(input) => ctx.call(
                 move |c| async move { c.skill_import(&input, project.as_deref()).await },
-                |result| Task::Written { imported: true, result },
+                move |result| Task::Written { imported: true, project: asked, result },
             ),
         }
     }
 
     // ---------- answers, by job ----------
 
-    fn on_written(&mut self, imported: bool, result: anyhow::Result<SkillsResponse>, ctx: &mut Ctx) {
+    fn on_written(&mut self, imported: bool, project: Option<String>, result: anyhow::Result<SkillsResponse>, ctx: &mut Ctx) {
         match result {
             Ok(v) => {
-                self.data = Some(v);
+                if project == self.project_id() {
+                    self.data = Some(v);
+                }
                 self.retry = None;
                 ctx.info(if imported { "skills imported" } else { "skill written" });
             }
@@ -347,6 +368,7 @@ impl SkillsTab {
             Some(ExtensionScope::Project) => (format!("{} project", icon("\u{f07b}", "+")), t.accent_style()),
             Some(ExtensionScope::Plugin) => (format!("{} plugin", icon("\u{f12e}", "+")), t.accent_style()),
             Some(ExtensionScope::User) => (format!("{} on", icon("\u{f205}", "[x]")), Style::default().fg(t.ok)),
+            Some(ExtensionScope::Unknown) => ("  ?".into(), t.muted_style()),
             None if !agent.supported => ("  n/a".into(), t.muted_style()),
             None => (format!("{} ·", icon("\u{f204}", "[ ]")), t.muted_style()),
         }
@@ -474,18 +496,22 @@ impl Screen for SkillsTab {
     fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
         let Ok(task) = msg.take::<Task>() else { return };
         match task {
-            Task::Loaded(Ok(v)) => {
+            // the matrix of a project picked before the current one is not this one's
+            Task::Loaded(project, _) if project != self.project_id() => {}
+            Task::Loaded(_, Ok(v)) => {
                 self.data = Some(v);
                 self.error = None;
             }
-            Task::Loaded(Err(e)) => self.error = Some(e.to_string()),
-            Task::Changed(result) => {
+            Task::Loaded(_, Err(e)) => self.error = Some(e.to_string()),
+            Task::Changed(project, result) => {
                 if let Some(v) = ctx.ok(result) {
-                    self.data = Some(v);
                     ctx.info("saved to the agents' skills folders");
+                    if project == self.project_id() {
+                        self.data = Some(v);
+                    }
                 }
             }
-            Task::Written { imported, result } => self.on_written(imported, result, ctx),
+            Task::Written { imported, project, result } => self.on_written(imported, project, result, ctx),
             Task::ConfirmReplace(yes) => {
                 if yes && let Some(w) = self.retry.take() {
                     let w = match w {
@@ -495,7 +521,9 @@ impl Screen for SkillsTab {
                     self.send_write(w, ctx);
                 }
             }
-            Task::Viewed(result) => self.on_viewed(result, ctx),
+            // SKILL.md of a skill opened before the one on display
+            Task::Viewed(view, _) if view != self.views => {}
+            Task::Viewed(_, result) => self.on_viewed(result, ctx),
             Task::Project(Some(id)) => {
                 self.project = id.split_once('\u{1f}').map(|(i, n)| (i.to_string(), n.to_string()));
                 self.load(ctx);
@@ -504,7 +532,7 @@ impl Screen for SkillsTab {
             Task::ConfirmDelete(name, yes) => {
                 if yes {
                     let project = self.project_id();
-                    ctx.call(move |c| async move { c.skill_delete(&name, project.as_deref()).await }, Task::Changed);
+                    ctx.call(move |c| async move { c.skill_delete(&name, project.as_deref()).await }, self.changed());
                 }
             }
             Task::New(step, Some(answer)) => self.on_new(step, answer, ctx),
@@ -612,5 +640,71 @@ impl Screen for SkillsTab {
             lines.push(Line::styled(format!(" {} skills folder: {}", a.label, tilde(a.dir.as_deref().unwrap_or("—"))), t.muted_style()));
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block("details", false)), detail);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::test_ctx;
+    use serde_json::json;
+
+    fn matrix(skill: &str, scope: &str) -> SkillsResponse {
+        serde_json::from_value(json!({
+            "skills": [{ "name": skill, "description": "", "agents": { "codex": scope },
+                "entries": [{ "agent": "codex", "scope": scope, "path": "/s" }] }],
+            "agents": [{ "kind": "codex", "label": "Codex", "supported": true, "dir": "/s" }]
+        }))
+        .expect("a matrix")
+    }
+
+    fn content(text: &str) -> SkillContent {
+        serde_json::from_value(json!({ "name": "x", "agent": "codex", "scope": "user", "path": "/s/x", "content": text, "files": [] }))
+            .expect("SKILL.md")
+    }
+
+    #[test]
+    fn an_answer_for_another_project_is_dropped() {
+        let mut ctx = test_ctx();
+        let mut tab = SkillsTab::new();
+        tab.project = Some(("b".into(), "B".into()));
+        tab.on_msg(Msg::new("", Task::Loaded(Some("b".into()), Ok(matrix("of-b", "user")))), &mut ctx);
+        // project A was picked first; its matrix comes back last
+        tab.on_msg(Msg::new("", Task::Loaded(Some("a".into()), Ok(matrix("of-a", "user")))), &mut ctx);
+        tab.on_msg(Msg::new("", Task::Changed(None, Ok(matrix("of-none", "user")))), &mut ctx);
+        tab.on_msg(
+            Msg::new("", Task::Written { imported: false, project: Some("a".into()), result: Ok(matrix("of-a", "user")) }),
+            &mut ctx,
+        );
+        assert_eq!(tab.skills()[0].name, "of-b");
+        tab.on_msg(Msg::new("", Task::Loaded(None, Err(anyhow::anyhow!("gone")))), &mut ctx);
+        assert!(tab.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn skill_md_of_an_earlier_view_is_dropped() {
+        let mut ctx = test_ctx();
+        let mut tab = SkillsTab::new();
+        tab.on_msg(Msg::new("", Task::Loaded(None, Ok(matrix("a", "user")))), &mut ctx);
+        tab.nav.clamp(1);
+        // v on the skill, Esc, v again: the first answer comes after the second
+        tab.view(&mut ctx);
+        tab.viewer = None;
+        tab.view(&mut ctx);
+        assert_eq!(tab.views, 2);
+        tab.on_msg(Msg::new("", Task::Viewed(2, Ok(content("second")))), &mut ctx);
+        tab.on_msg(Msg::new("", Task::Viewed(1, Ok(content("first")))), &mut ctx);
+        assert!(tab.viewer.as_ref().and_then(|v| v.text.as_deref()).is_some_and(|t| t.starts_with("second")));
+        // nor does its error close the view on display
+        tab.on_msg(Msg::new("", Task::Viewed(1, Err(anyhow::anyhow!("gone")))), &mut ctx);
+        assert!(tab.viewer.is_some());
+    }
+
+    #[test]
+    fn a_scope_of_a_newer_hub_keeps_the_matrix() {
+        let m = matrix("x", "managed");
+        let tab = SkillsTab { data: Some(m.clone()), ..Default::default() };
+        assert_eq!(tab.cell(&m.skills[0], &m.agents[0]).0, "  ?");
+        assert_eq!(m.skills[0].entries[0].scope.as_str(), "unknown");
     }
 }

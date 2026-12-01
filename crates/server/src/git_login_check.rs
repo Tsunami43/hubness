@@ -240,7 +240,9 @@ async fn avatar(client: &reqwest::Client, base: Option<&str>, host: &str, probe:
         return None;
     }
     let owner = api_host_of_with(base, &url);
-    let own = owner == api_host_of_with(base, &probe_url) || owner == host;
+    // … and never over plain http when the API itself was asked over https
+    let safe = url.scheme() == "https" || url.scheme() == probe_url.scheme();
+    let own = safe && (owner == api_host_of_with(base, &probe_url) || owner == host);
     let mut res = get(client, url.as_str(), if own { &probe.headers } else { &[] }).await.ok()?;
     if !res.status().is_success() {
         return None;
@@ -334,13 +336,13 @@ fn store(db: &Connection, id: &str, r: &CheckResult) -> rusqlite::Result<()> {
         };
         db.execute("UPDATE git_logins SET avatar = ?, avatar_type = ? WHERE id = ?", params![data, kind, id])?;
     }
-    // the author is the person's to set: only an empty one is filled
+    // the author is the person's to set: only an empty one is filled, and not one they emptied
     if let Some((name, email)) = &r.author
         && (!name.is_empty() || !email.is_empty())
     {
         db.execute(
-            "UPDATE git_logins SET author_name = ?, author_email = ? WHERE id = ? AND author_name = '' AND author_email = ''",
-            params![name, email, id],
+            "UPDATE git_logins SET author_name = ?, author_email = ? WHERE id = ? AND author_name = '' AND author_email = '' AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ?)",
+            params![name, email, id, git_auth::author_cleared_key(id)],
         )?;
     }
     Ok(())
@@ -500,5 +502,39 @@ mod tests {
         assert_eq!(avatar_ok("image/png", 0), None);
         assert!(avatar_ok("image/png", MAX_AVATAR).is_some());
         assert_eq!(avatar_ok("image/png", MAX_AVATAR + 1), None);
+    }
+    #[test]
+    fn a_check_fills_an_empty_author_but_not_one_the_person_emptied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let b = hubness_core::GitLoginInput {
+            host: Some("github.com".into()),
+            username: Some("me".into()),
+            kind: Some(GitLoginKind::Token),
+            secret: Some("ghp".into()),
+            ..Default::default()
+        };
+        let id = git_auth::create(&db, tmp.path(), &b).unwrap().id;
+        let found = || CheckResult {
+            status: "ok",
+            error: String::new(),
+            account: "octocat".into(),
+            avatar: None,
+            author: Some(("The Octocat".into(), "octo@example.com".into())),
+        };
+        let author = || git_auth::login_info(&db, &id).map(|l| (l.author_name, l.author_email)).unwrap();
+        let set = |name: &str, email: &str| {
+            let b = hubness_core::GitLoginInput { author_name: Some(name.into()), author_email: Some(email.into()), ..Default::default() };
+            git_auth::update(&db, tmp.path(), &id, &b).unwrap();
+        };
+        store(&db, &id, &found()).unwrap();
+        assert_eq!(author(), ("The Octocat".to_string(), "octo@example.com".to_string()), "the first check fills it");
+        set("Me", "me@example.com");
+        store(&db, &id, &found()).unwrap();
+        assert_eq!(author().0, "Me", "the person's own author stays");
+        set("", "");
+        store(&db, &id, &found()).unwrap();
+        assert_eq!(author(), (String::new(), String::new()), "emptied by the person: not filled again");
     }
 }

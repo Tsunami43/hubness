@@ -1,4 +1,4 @@
-import { appendFileSync, createWriteStream, mkdirSync, type WriteStream } from 'node:fs';
+import { appendFileSync, createWriteStream, mkdirSync, rmSync, type WriteStream } from 'node:fs';
 import { join } from 'node:path';
 import type { ApprovalDecision, Attachment, HubEvent, Project, ProjectGroup, Session, SessionStatus } from '@hubness/shared';
 import { bus } from './bus.ts';
@@ -50,6 +50,17 @@ export function isActive(sessionId: string) {
   return Boolean(t && !t.answered);
 }
 
+const turnEndListeners = new Set<(sessionId: string) => void>();
+
+/** Call `fn` when a session's turn is over (answered, its process gone, or retired): what waited for that turn expires. */
+export function onTurnEnd(fn: (sessionId: string) => void) {
+  turnEndListeners.add(fn);
+}
+
+function turnEnded(sessionId: string) {
+  for (const fn of turnEndListeners) fn(sessionId);
+}
+
 /**
  * Stop the session's process quietly: nothing it says reaches the feed. For one lingering after
  * its answer, and for a session being deleted (its events would have no session to belong to).
@@ -60,6 +71,7 @@ export function retire(sessionId: string) {
   t.retired = true;
   active.delete(sessionId);
   t.handle.stop();
+  turnEnded(sessionId);
 }
 
 function emitSession(s: Session) {
@@ -146,7 +158,10 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
       session = sessions.update(sessionId, { agentSessionId: id })!;
     },
     history: () => events.list(sessionId),
-    raw: log.raw,
+    // a retired process (replaced, or its session deleted) writes nothing anymore
+    raw: (line) => {
+      if (!turn.retired) log.raw(line);
+    },
   };
 
   feed.put(`u:${Date.now()}`, { kind: 'user', text, ...(attachments.length ? { attachments } : {}) });
@@ -157,7 +172,10 @@ export function sendMessage(sessionId: string, text: string, attachments: Attach
   setSessionStatus(sessionId, 'running');
 
   return launch(sessionId, session.agent.kind, ctx, turn, () => {
-    log.close();
+    // the session was deleted while its agent ran: what the stream still held must not bring the log back
+    log.close(() => {
+      if (!sessions.get(sessionId)) removeSessionLog(sessionId);
+    });
     // the process is gone: its ssh-agent and config go away
     ssh.session?.dispose();
   });
@@ -259,13 +277,22 @@ function sshWrap(wrap: RunContext['wrap'], ssh: SessionSsh | null): RunContext['
 /** The raw agent output of a turn, appended to the session's log file. */
 interface TurnLog {
   raw(line: string): void;
-  /** The turn is over: close the stream (a straggler line is still appended). */
-  close(): void;
+  /** The turn is over: close the stream (a straggler line is still appended); `after` runs once it is flushed. */
+  close(after?: () => void): void;
+}
+
+const sessionLogFile = (sessionId: string) => join(config.logsDir, `${sessionId}.jsonl`);
+
+/** A deleted session's raw agent output goes with it. */
+export function removeSessionLog(sessionId: string) {
+  try {
+    rmSync(sessionLogFile(sessionId), { force: true });
+  } catch {}
 }
 
 function openTurnLog(sessionId: string): TurnLog {
   // an append stream for the whole turn (a sync write per line would block the event loop)
-  const logFile = join(config.logsDir, `${sessionId}.jsonl`);
+  const logFile = sessionLogFile(sessionId);
   let log: WriteStream | null = null;
   let over = false;
   return {
@@ -284,9 +311,10 @@ function openTurnLog(sessionId: string): TurnLog {
       }
       log.write(line + '\n');
     },
-    close() {
+    close(after) {
       over = true;
-      log?.end();
+      if (log) log.end(after);
+      else after?.();
       log = null;
     },
   };
@@ -367,6 +395,7 @@ function launch(sessionId: string, kind: string, ctx: RunContext, turn: ActiveTu
 /** The turn is over (answered, or its process is gone): idle or error, a kanban card to review. */
 function finishTurn(sessionId: string, failed: boolean) {
   setSessionStatus(sessionId, failed ? 'error' : 'idle');
+  turnEnded(sessionId);
   // The session was started from a kanban card — when it finishes, the card goes to review
   const s = sessions.get(sessionId);
   if (s?.cardId && !failed) {

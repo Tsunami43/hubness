@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
-import type { AgentKind, ExtensionScope, HarnessExtensions, HarnessExtensionsAll, RulesFileInfo } from '@hubness/shared';
+import type { AgentKind, HarnessExtensions, HarnessExtensionsAll, RulesFileInfo } from '@hubness/shared';
 import { api } from '../../lib/api';
 import { useAction, useApi } from '../../lib/query';
 import { fmtSize } from '../../lib/format';
+import { freshRead } from '../../lib/formSync';
+import { rowsOf, type ListKind } from '../../lib/extRows';
 import { useAgents } from '../../lib/agents';
 import { AgentIcon } from '../../components/AgentIcon';
 import { ScopeBadge } from '../../components/HarnessExtensions';
@@ -21,7 +23,7 @@ import type { MessageKey } from '../../i18n/en';
  * into the hub trash. Plugins are installed in the agents themselves: the page says how.
  */
 
-export type ListKind = 'rules' | 'subagents' | 'commands' | 'plugins';
+export type { ListKind };
 
 /** Subagents and commands: the kinds the hub creates and edits. */
 type ItemKind = 'subagents' | 'commands';
@@ -37,46 +39,6 @@ const HELP: Record<ListKind, MessageKey[]> = {
 
 export const listHelp = (kind: ListKind) => ({ title: t(`${kind}.helpTitle`), paragraphs: HELP[kind].map((k) => t(k)) });
 
-interface Item {
-  scope: ExtensionScope;
-  path: string;
-  /** Opens in the viewer (markdown files only). */
-  viewable: boolean;
-  /** A subagent / command file of the user's or the project's folders: opens in an editor. */
-  writable?: boolean;
-  aside?: string | null;
-  /** A rules file: exists / size. */
-  rules?: RulesFileInfo;
-}
-
-interface Row {
-  key: string;
-  name: string;
-  description: string;
-  scope: ExtensionScope;
-  cells: Partial<Record<AgentKind, Item[]>>;
-}
-
-function rowsOf(kind: ListKind, all: HarnessExtensions[]): Row[] {
-  const map = new Map<string, Row>();
-  const add = (key: string, name: string, description: string, scope: ExtensionScope, agent: AgentKind, item: Item) => {
-    const row = map.get(key) ?? { key, name, description, scope, cells: {} };
-    if (!row.description && description) row.description = description;
-    (row.cells[agent] ??= []).push(item);
-    map.set(key, row);
-  };
-  for (const ext of all) {
-    if (kind === 'rules') for (const r of ext.rules) add(`${r.scope}:${r.label}`, r.label, '', r.scope, ext.kind, { scope: r.scope, path: r.path, viewable: false, rules: r });
-    if (kind === 'subagents') for (const a of ext.agents) add(a.name, a.name, a.description, a.scope, ext.kind, { scope: a.scope, path: a.path, viewable: a.path.endsWith('.md'), writable: a.path.endsWith('.md') && a.scope !== 'plugin', aside: a.model });
-    if (kind === 'commands') for (const c of ext.commands) add(c.name, `/${c.name}`, c.description, c.scope, ext.kind, { scope: c.scope, path: c.path, viewable: true, writable: c.scope !== 'plugin' });
-    if (kind === 'plugins')
-      for (const p of ext.plugins)
-        add(p.name, p.name, '', p.scope, ext.kind, { scope: p.scope, path: p.path, viewable: false, aside: [p.version, p.enabled ? t('ext.enabled') : t('ext.disabled')].filter(Boolean).join(' · ') });
-  }
-  const order: ExtensionScope[] = ['user', 'project', 'plugin'];
-  return [...map.values()].sort((a, b) => (kind === 'rules' ? order.indexOf(a.scope) - order.indexOf(b.scope) || a.name.localeCompare(b.name) : a.name.localeCompare(b.name)));
-}
-
 export function HarnessList({ kind }: { kind: ListKind }) {
   const [project, setProject] = useProjectParam();
   const p = project || undefined;
@@ -88,7 +50,7 @@ export function HarnessList({ kind }: { kind: ListKind }) {
   const [edit, setEdit] = useState<{ agent: AgentKind; file: RulesFileInfo } | null>(null);
   const label = (k: AgentKind) => agents?.find((a) => a.kind === k)?.label ?? k;
   const heads = (data?.agents ?? []).map((e) => ({ kind: e.kind, label: label(e.kind) }));
-  const all = data ? rowsOf(kind, data.agents) : [];
+  const all = data ? rowsOf(kind, data.agents, { enabled: t('ext.enabled'), disabled: t('ext.disabled') }) : [];
   const rows = all.filter((r) => matches(query, r.name, r.description, ...Object.values(r.cells).flatMap((c) => c!.map((i) => i.path))));
 
   return (
@@ -220,12 +182,15 @@ function ViewFile({ target, project, onClose }: { target: ViewTarget | null; pro
 
 /** A rules file in an editor; saves only files the server lists. */
 function RulesEditor({ target, project, onClose, onSaved }: { target: { agent: AgentKind; file: RulesFileInfo } | null; project?: string; onClose: () => void; onSaved: () => Promise<void> }) {
-  const { data, loading, error } = useApi(['harness-rules-file', target?.agent, target?.file.path, project], () => api.rulesFile(target!.agent, target!.file.path, project), {
+  const { data, setData, loading, error } = useApi(['harness-rules-file', target?.agent, target?.file.path, project], () => api.rulesFile(target!.agent, target!.file.path, project), {
     enabled: target !== null,
     staleTime: 0,
   });
   const [text, setText] = useState<string | null>(null);
-  const loaded = data && data.path === target?.file.path ? data : undefined;
+  // the cached copy may be older than the file: nothing is edited before the read made on opening
+  const fresh = useRef<string | null>(null);
+  fresh.current = freshRead(fresh.current, target?.file.path, data?.path, loading);
+  const loaded = data && fresh.current === data.path ? data : undefined;
   const value = text ?? loaded?.content ?? '';
   const close = () => {
     setText(null);
@@ -233,7 +198,7 @@ function RulesEditor({ target, project, onClose, onSaved }: { target: { agent: A
     onClose();
   };
   const { run: saveFile, busy, error: saveError, setError: setSaveError } = useAction(async (to: NonNullable<typeof target>) => {
-    await api.saveRulesFile(to.agent, to.file.path, value, project);
+    setData(await api.saveRulesFile(to.agent, to.file.path, value, project));
     await onSaved();
     close();
   });
@@ -260,7 +225,7 @@ function RulesEditor({ target, project, onClose, onSaved }: { target: { agent: A
         <p className="text-xs text-muted">{target?.file.scope === 'project' ? t('rules.editProjectHint') : t('rules.editHint')}</p>
         {error ? <ErrorLine error={error} /> : null}
         {saveError ? <ErrorLine error={saveError} /> : null}
-        {loading && !loaded ? (
+        {!loaded && !error ? (
           <div className="flex justify-center py-6">
             <Spinner />
           </div>
@@ -390,12 +355,15 @@ function ItemEditor({
   onSaved: () => Promise<void>;
   onDeleted: (all: HarnessExtensionsAll) => void;
 }) {
-  const { data, loading, error } = useApi(['harness-ext-file', target?.agent, target?.path, project], () => api.extensionFile(target!.agent, target!.path, project), {
+  const { data, setData, loading, error } = useApi(['harness-ext-file', target?.agent, target?.path, project], () => api.extensionFile(target!.agent, target!.path, project), {
     enabled: target !== null,
     staleTime: 0,
   });
   const [text, setText] = useState<string | null>(null);
-  const loaded = data && data.path === target?.path ? data : undefined;
+  // the cached copy may be older than the file: nothing is edited before the read made on opening
+  const fresh = useRef<string | null>(null);
+  fresh.current = freshRead(fresh.current, target?.path, data?.path, loading);
+  const loaded = data && fresh.current === data.path ? data : undefined;
   const value = text ?? loaded?.content ?? '';
   const close = () => {
     setText(null);
@@ -405,7 +373,7 @@ function ItemEditor({
   const { run: act, busy, error: actError, setError: setActError } = useAction((fn: () => Promise<void>) => fn());
   const save = (to: ViewTarget) =>
     act(async () => {
-      await api.saveExtensionFile(to.agent, to.path, value, project);
+      setData(await api.saveExtensionFile(to.agent, to.path, value, project));
       await onSaved();
       close();
     });
@@ -443,7 +411,7 @@ function ItemEditor({
         <p className="text-xs text-muted">{t('items.editHint')}</p>
         {error ? <ErrorLine error={error} /> : null}
         {actError ? <ErrorLine error={actError} /> : null}
-        {loading && !loaded ? (
+        {!loaded && !error ? (
           <div className="flex justify-center py-6">
             <Spinner />
           </div>

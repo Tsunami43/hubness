@@ -44,6 +44,8 @@ function readModels(): Promise<ModelOption[] | null> {
     const timer = setTimeout(() => finish(null), 30_000);
     p.on('error', () => finish(null));
     p.on('close', () => finish(null));
+    // a CLI that dies right away closes stdin: the write below must not take the hub down (EPIPE)
+    p.stdin!.on('error', () => {});
     p.stdout!.on('data', (d: Buffer) => {
       buf += d.toString();
       let nl: number;

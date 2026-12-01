@@ -107,17 +107,47 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The TUI; when it quits to match the hub's version, install that release and open the
-/// TUI again from the new binary on the same hub.
-fn tui(args: hubness_tui::cli::Args) -> anyhow::Result<()> {
-    match args.run(update::can_follow_hub())? {
-        hubness_tui::Outcome::Quit => Ok(()),
-        hubness_tui::Outcome::FollowHub { version, url } => {
-            let exe = update::follow_hub(&version)?;
-            use std::os::unix::process::CommandExt;
-            Err(std::process::Command::new(&exe).args(["tui", "--url", &url]).exec())
-                .with_context(|| format!("can't start {} again", exe.display()))
+/// TUI again from the new binary on the same hub. A switch that fails (no such release for
+/// this machine, no network, a binary that can't be replaced) is remembered for that hub
+/// version and the TUI opens on the hub again with the reason — never an exit that asks the
+/// same question at the next start.
+fn tui(mut args: hubness_tui::cli::Args) -> anyhow::Result<()> {
+    let mut notice = None;
+    loop {
+        match args.clone().run(update::can_follow_hub(), notice.take())? {
+            hubness_tui::Outcome::Quit => return Ok(()),
+            hubness_tui::Outcome::FollowHub { version, url } => match update::follow_hub(&version) {
+                Ok(exe) => {
+                    use std::os::unix::process::CommandExt;
+                    return Err(std::process::Command::new(&exe).args(restart_args(&url, args.user.as_deref())).exec())
+                        .with_context(|| format!("can't start {} again", exe.display()));
+                }
+                Err(e) => {
+                    hubness_tui::hubs::keep_version(&url, &version);
+                    notice = Some(follow_failed(&version, &e));
+                    args.url = Some(url);
+                }
+            },
         }
     }
+}
+
+/// The arguments the switched binary opens the TUI with: the same hub, the same `--user`.
+fn restart_args(url: &str, user: Option<&str>) -> Vec<String> {
+    let mut a = vec!["tui".to_string(), "--url".to_string(), url.to_string()];
+    if let Some(u) = user.filter(|u| !u.is_empty()) {
+        a.extend(["--user".to_string(), u.to_string()]);
+    }
+    a
+}
+
+/// What the TUI says after a switch to the hub's version failed.
+fn follow_failed(version: &str, e: &anyhow::Error) -> String {
+    format!(
+        "hubness {version} could not be installed here:\n{e:#}\n\nThis TUI stays on {}. It asks again when the hub runs another version; to match this one by hand:\n  {}",
+        env!("CARGO_PKG_VERSION"),
+        hubness_tui::match_command(version),
+    )
 }
 
 fn serve() -> anyhow::Result<()> {
@@ -156,4 +186,27 @@ fn mcp() -> anyhow::Result<()> {
 /// No runtime, no .env: it starts on every git request and only reads its environment.
 fn git_credential_helper(action: &str) -> anyhow::Result<()> {
     Ok(hubness_server::git_auth::credential_helper(action, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switched_binary_opens_the_same_hub_as_the_same_user() {
+        assert_eq!(restart_args("https://hub.example", None), ["tui", "--url", "https://hub.example"]);
+        assert_eq!(restart_args("https://hub.example", Some("")), ["tui", "--url", "https://hub.example"]);
+        assert_eq!(restart_args("https://hub.example", Some("alice")), ["tui", "--url", "https://hub.example", "--user", "alice"]);
+    }
+
+    #[test]
+    fn a_failed_switch_says_why_and_how_to_do_it_by_hand() {
+        let e = anyhow::anyhow!("404").context("can't download the archive");
+        let text = follow_failed("0.5.1", &e);
+        assert!(text.contains("can't download the archive: 404"), "{text}");
+        assert!(text.contains("hubness update --version 0.5.1"), "{text}");
+        // a release from before signing is installed by the installer, not by `hubness update`
+        let old = follow_failed("0.4.9", &e);
+        assert!(old.contains("install.sh") && old.contains("--version 0.4.9") && !old.contains("hubness update"), "{old}");
+    }
 }

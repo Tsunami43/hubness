@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import type { Manifest, ManifestResponse, Project } from '@hubness/shared';
@@ -11,6 +11,9 @@ import { dockerContainers } from './system/monitor.ts';
  */
 
 export const manifestPath = (p: Project) => join(p.path, '.hub', 'hub.yaml');
+
+/** A manifest is a page of links and notes; anything bigger is not one. */
+const MAX_MANIFEST = 256 * 1024;
 
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.map(String).filter(Boolean) : typeof v === 'string' ? [v] : []);
 
@@ -31,6 +34,11 @@ export function readManifest(p: Project): { manifest: Manifest | null; error?: s
   const path = manifestPath(p);
   if (!existsSync(path)) return { manifest: null, exists: false };
   try {
+    // the repository is the agent's to write: a pipe or a device there would block the read
+    // (and the event loop), an endless one would fill the memory
+    const st = statSync(path);
+    if (!st.isFile()) throw new Error('Not a regular file');
+    if (st.size > MAX_MANIFEST) throw new Error(`The manifest is too large (over ${MAX_MANIFEST / 1024} KB)`);
     return { manifest: normalize(parse(readFileSync(path, 'utf8')) ?? {}), exists: true };
   } catch (e) {
     return { manifest: null, exists: true, error: (e as Error).message };

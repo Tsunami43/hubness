@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { MessageCircleQuestion, ShieldAlert, ClipboardList, Settings2 } from 'lucide-react';
+import { filledValues } from '../lib/mcpValues';
+import { MessageCircleQuestion, ShieldAlert, ClipboardList, Settings2, ChevronRight } from 'lucide-react';
 import type { ApprovalDecision, HubEvent } from '@hubness/shared';
 import { Button, inputCls } from './ui';
 import { Markdown } from './Markdown';
 import { relPath, ToolInputDetails } from './EventItem';
 import { t } from '../i18n';
+import { diffLines, lineCount } from '../lib/hubCard';
 
 type Approval = Extract<HubEvent, { kind: 'approval' }>;
 
@@ -92,9 +94,32 @@ export function ApprovalCard({
   );
 }
 
+/** A longer text of a hub change (what is written, or its diff): folded until it is opened, scrolled inside when long. */
+function HubDetail({ detail }: { detail: NonNullable<NonNullable<Approval['hub']>['details']>[number] }) {
+  return (
+    <details className="group rounded-lg border border-line bg-sunken">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-sm [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-4 shrink-0 text-muted transition-transform group-open:rotate-90" />
+        <span className="min-w-0 flex-1 break-words font-mono text-xs">{detail.label}</span>
+        <span className="shrink-0 text-xs text-muted">{t('ap.hubLines', { n: lineCount(detail.text) })}</span>
+      </summary>
+      <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line px-2.5 py-2 font-mono text-xs leading-relaxed">
+        {detail.diff
+          ? diffLines(detail.text).map((l, i) => (
+              <span key={i} className={`block ${l.kind === 'add' ? 'bg-add text-add-fg' : l.kind === 'del' ? 'bg-del text-del-fg' : l.kind === 'gap' ? 'text-muted italic' : ''}`}>
+                {l.text || ' '}
+              </span>
+            ))
+          : detail.text}
+      </pre>
+    </details>
+  );
+}
+
 /**
- * A change to the hub the agent asks for (hub MCP `hub_*` tools): what changes, line by line;
- * allow once, allow this kind for the rest of the session, or decline with a reason.
+ * A change to the hub the agent asks for (hub MCP `hub_*` tools): what changes, line by line,
+ * and what is written in full (folded: `details`); allow once, allow the same kind of change to
+ * the same thing for the rest of the session, or decline with a reason.
  */
 function HubActionCard({
   hub,
@@ -112,7 +137,7 @@ function HubActionCard({
   const fields = hub.fields ?? [];
   const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((f) => [f.name, f.value ?? ''])));
   const missing = fields.some((f) => f.required && !(values[f.name] ?? '').trim());
-  const filled = () => Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''));
+  const filled = () => filledValues(values);
   return (
     <div className="rounded-xl border-2 border-warn/60 bg-surface">
       <div className="flex items-center gap-2 px-3.5 pt-3 text-sm text-muted">
@@ -130,6 +155,14 @@ function HubActionCard({
             ))}
           </ul>
         ) : null}
+        {hub.details?.length ? (
+          <div className="space-y-1.5 pt-0.5">
+            {hub.details.map((d, i) => (
+              <HubDetail key={i} detail={d} />
+            ))}
+          </div>
+        ) : null}
+        {hub.once && !denying ? <p className="text-xs text-muted">{t('ap.hubOnce')}</p> : null}
         {fields.length && !denying ? (
           <div className="space-y-2 pt-1">
             {fields.map((f) => (
@@ -170,7 +203,7 @@ function HubActionCard({
             <Button variant="secondary" onClick={() => setDenying(true)}>
               {t('ap.deny')}
             </Button>
-            {fields.length ? null : (
+            {fields.length || hub.once ? null : (
               <Button className="flex-1" variant="secondary" disabled={busy !== null} onClick={() => void onDecide({ decision: 'allow', remember: true })}>
                 {t('ap.allowSession')}
               </Button>

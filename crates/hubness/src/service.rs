@@ -308,7 +308,8 @@ fn report_started(paths: &Paths, env: &EnvFile, sys: &Systemd) -> anyhow::Result
     println!("hubness is running: {url}");
     println!("  data: {}", env.data_dir(paths).display());
     if accounts(&env.data_dir(paths)) == 0 {
-        println!("  no accounts yet: open to this machine only. Add one (needed for remote use):");
+        println!("  no account yet: the hub answers nothing but the form that creates it. Create it at the");
+        println!("  first visit from this machine, or with:");
         println!("    hubness user add <name>");
     }
     if sys.linger_off() {
@@ -336,7 +337,7 @@ fn status(paths: &Paths) -> anyhow::Result<()> {
     println!("health    {}", if health { "ok" } else { "not answering" });
     println!("url       {url}");
     println!("data      {}", env.data_dir(paths).display());
-    println!("accounts  {}", if n == 0 { "none: open to this machine only".to_string() } else { n.to_string() });
+    println!("accounts  {}", if n == 0 { "none yet: create it with `hubness user add <name>`".to_string() } else { n.to_string() });
     println!("settings  {}", paths.env.display());
     if let Some(latest) = crate::update::cached_newer(true) {
         println!("update    {latest} is available: hubness update");

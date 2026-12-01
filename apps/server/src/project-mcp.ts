@@ -107,7 +107,8 @@ function checkDefinition(transport: McpTransport, command: string, url: string) 
 function mergeValues(id: string, kind: 'env' | 'header', stored: Record<string, string>, given: unknown): Record<string, string> {
   if (given === undefined) return stored;
   if (!given || typeof given !== 'object' || Array.isArray(given)) throw new HttpError(400, `${kind === 'env' ? 'env' : 'headers'}: an object of names and values`);
-  const out = { ...stored };
+  // no prototype: a variable named __proto__ is a key like any other
+  const out: Record<string, string> = Object.assign(Object.create(null), stored);
   for (const [name, value] of Object.entries(given as Record<string, unknown>)) {
     if (!(kind === 'env' ? VAR_RE : HEADER_RE).test(name)) throw new HttpError(400, `${kind === 'env' ? 'Variable' : 'Header'} name ${name} is not valid`);
     if (value === null) {
@@ -120,15 +121,17 @@ function mergeValues(id: string, kind: 'env' | 'header', stored: Record<string, 
   return out;
 }
 
+/** A text field, trimmed. A NUL can't be passed to a process (argv, the system prompt): refused here. */
 function text(v: unknown, field: string, max: number): string {
   const s = typeof v === 'string' ? v.trim() : '';
   if (s.length > max) throw new HttpError(400, `${field}: at most ${max} characters`);
+  if (s.includes('\0')) throw new HttpError(400, `${field}: a NUL character is not allowed`);
   return s;
 }
 
 function args(v: unknown): string[] {
   if (v === undefined) return [];
-  if (!Array.isArray(v) || v.some((a) => typeof a !== 'string' || a.length > 4096) || v.length > 100) throw new HttpError(400, 'args: a list of strings');
+  if (!Array.isArray(v) || v.some((a) => typeof a !== 'string' || a.length > 4096 || a.includes('\0')) || v.length > 100) throw new HttpError(400, 'args: a list of strings');
   return v as string[];
 }
 
@@ -234,7 +237,7 @@ function boundTo(owners: Owner[]): ProjectMcpBinding[] {
 }
 
 function decrypted(id: string, kind: 'env' | 'header', stored: Record<string, string>): Record<string, string> | null {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [name, blob] of Object.entries(stored)) {
     try {
       out[name] = decrypt(NS, `${id}/${kind}/${name}`, blob);

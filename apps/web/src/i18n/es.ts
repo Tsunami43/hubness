@@ -271,6 +271,8 @@ export const es: Record<MessageKey, string> = {
   'ap.hub': 'El agente pide cambiar el hub',
   'ap.allowSession': 'Permitir en esta sesión',
   'ap.hubValues': 'Se envían con tu respuesta solo al hub: el agente no los ve.',
+  'ap.hubLines': 'líneas: {n}',
+  'ap.hubOnce': 'Se pregunta cada vez: cambia lo que todos los agentes leen o pueden hacer.',
 
   // projects
   'projects.title': 'Proyectos',
@@ -1037,7 +1039,12 @@ export const es: Record<MessageKey, string> = {
   'pmcp.title': 'Para proyectos (los guarda el hub)',
   'pmcp.unbind': 'Desvincular',
   'pmcp.value': 'Valor',
-  'pmcp.valuesHint': 'Los valores se guardan cifrados en el servidor y no se vuelven a mostrar; las sesiones de agente los reciben en sus turnos.',
+  'pmcp.valuesHint': 'Los valores se guardan cifrados en el servidor y no se vuelven a mostrar; las sesiones de agente los reciben en sus turnos. El comando, sus argumentos y la URL se guardan tal cual y se muestran: pon los tokens en variables o cabeceras, no ahí.',
+  'pmcp.nameTaken': "El hub ya guarda un servidor con este nombre: elija otro",
+  'pmcp.varName': "NOMBRE",
+  'stale.list': "Esto se cambió en otro lugar (por un agente, por ejemplo) mientras editaba. Recargue para verlo; sus cambios sin guardar aquí se perderán.",
+  'stale.form': "Esto se cambió en otro lugar (por un agente, por ejemplo) mientras editaba. Guardar conserva su versión; Recargar toma la nueva.",
+  'stale.reload': "Recargar",
   'pmcp.where': 'Dónde añadir',
   'pmcp.whereAgents': 'Todos los agentes (sus propias configuraciones)',
   'pmcp.whereHub': 'Para proyectos (lo guarda el hub)',

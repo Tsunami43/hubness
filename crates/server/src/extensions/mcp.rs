@@ -501,6 +501,10 @@ pub(super) fn def_of(b: McpBody) -> ApiResult<(McpDef, Vec<String>)> {
     check_name(&b.name)?;
     let env = string_map(b.env, "env")?;
     let headers = string_map(b.headers, "headers")?;
+    // `Unknown` is only for reading a newer hub's answers: never a transport to write
+    if b.transport == McpTransport::Unknown {
+        return Err(HttpError::bad_request("transport: stdio, http or sse"));
+    }
     let def = match b.transport {
         McpTransport::Stdio => {
             let command = b.command.as_deref().unwrap_or_default().trim().to_string();

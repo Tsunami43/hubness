@@ -33,6 +33,8 @@ use crate::ui::{Theme, block};
 pub struct HarnessScreen {
     initial: Option<String>,
     tabs: Option<Tabs>,
+    /// Why there are no tabs: the agent list could not be read (shown instead of "Loading").
+    error: Option<String>,
 }
 
 /// The screen's own job: the agent list its tabs are made of.
@@ -40,7 +42,7 @@ struct AgentsLoaded(anyhow::Result<AgentsResponse>);
 
 impl HarnessScreen {
     pub fn new(kind: Option<&str>) -> Self {
-        Self { initial: kind.map(String::from), tabs: None }
+        Self { initial: kind.map(String::from), tabs: None, error: None }
     }
 
     /// Build the tabs from the agent list (`GET /api/agents`, in the server's order).
@@ -79,14 +81,23 @@ impl Screen for HarnessScreen {
                     self.build(&agents, ctx);
                 }
             }
-            None => ctx.call(|c| async move { c.agents().await }, AgentsLoaded),
+            None => {
+                self.error = None;
+                ctx.call(|c| async move { c.agents().await }, AgentsLoaded)
+            }
         }
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         match &mut self.tabs {
             Some(t) => t.draw(f, area, ctx),
-            None => f.render_widget(Paragraph::new("Loading the agents…").block(block("Harness", false)), area),
+            None => {
+                let text = match &self.error {
+                    Some(e) => format!("The hub's agents can't be read: {e}\n\nr tries again."),
+                    None => "Loading the agents…".to_string(),
+                };
+                f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block("Harness", false)), area)
+            }
         }
     }
 
@@ -106,11 +117,16 @@ impl Screen for HarnessScreen {
             None => msg,
         };
         let Ok(AgentsLoaded(result)) = msg.take() else { return };
-        if let Some(agents) = ctx.ok(result) {
-            if self.tabs.is_none() {
-                self.build(&agents, ctx);
+        match result {
+            Ok(agents) => {
+                if self.tabs.is_none() {
+                    self.build(&agents, ctx);
+                }
+                self.error = self.tabs.is_none().then(|| "the hub lists no agents".to_string());
+                ctx.shared.agents = Some(agents);
             }
-            ctx.shared.agents = Some(agents);
+            // a hub of another version, or one that doesn't answer: said here, not "Loading" for good
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -129,7 +145,11 @@ impl Screen for HarnessScreen {
     }
 
     fn actions(&self) -> Vec<Action> {
-        self.tabs.as_ref().map(|t| t.actions()).unwrap_or_default()
+        match &self.tabs {
+            Some(t) => t.actions(),
+            None if self.error.is_some() => vec![Action::new("r", "Read the agents again")],
+            None => vec![],
+        }
     }
 
     fn tab_names(&self) -> Vec<String> {
@@ -155,8 +175,10 @@ impl Screen for HarnessScreen {
     }
 
     fn on_action(&mut self, key: &str, ctx: &mut Ctx) {
-        if let Some(t) = &mut self.tabs {
-            t.on_action(key, ctx);
+        match &mut self.tabs {
+            Some(t) => t.on_action(key, ctx),
+            None if key == "r" && self.error.is_some() => self.on_show(ctx),
+            None => {}
         }
     }
 
@@ -238,6 +260,8 @@ fn action_label(id: Id) -> &'static str {
         Id::Login => "Sign in",
         Id::LoginConsole => "Sign in with an API key",
         Id::Logout => "Sign out",
+        // an action of a newer hub: shown with its command, never run from here
+        Id::Unknown => "Action",
     }
 }
 
@@ -249,6 +273,7 @@ fn action_key(id: Id) -> &'static str {
         Id::Login => "L",
         Id::LoginConsole => "K",
         Id::Logout => "o",
+        Id::Unknown => "",
     }
 }
 
@@ -470,6 +495,10 @@ impl AgentTab {
                     items.push((m.id.clone(), format!("{}{}", mark(current == Some(m.id.as_str())), m.id)));
                 }
             }
+            Some(ModelStyle::Unknown) => {
+                ctx.info("this hub sets the default model in a way this TUI doesn't know: use the web app, or a newer TUI");
+                return;
+            }
             None => {
                 ctx.info("this agent's default model can't be set from the hub");
                 return;
@@ -577,6 +606,7 @@ impl AgentTab {
         let protocol = match info.protocol {
             HarnessProtocol::Acp => "ACP",
             HarnessProtocol::Cli => "CLI",
+            HarnessProtocol::Unknown => "?",
         };
         l.push(row("Protocol", format!("{protocol}{pinned}"), W));
 
@@ -634,7 +664,7 @@ impl AgentTab {
                 l.push(Line::from(spans));
             }
             if !signed_in && let Some(login) = self.action(Id::Login) {
-                l.push(cmd(login, Some("l")));
+                l.push(cmd(login, Some(action_key(Id::Login))));
                 if self.action(Id::LoginConsole).is_some() {
                     l.push(Line::styled("  K sign in with an API key (pay per use) instead", t.accent_style()));
                 }
@@ -667,8 +697,8 @@ impl AgentTab {
             }
         }
 
-        // default model / models
-        let edit = info.default_model_edit;
+        // default model / models (a way to set it this TUI doesn't know: shown, not offered)
+        let edit = info.default_model_edit.filter(|e| *e != ModelStyle::Unknown);
         if edit.is_some() && (edit == Some(ModelStyle::Search) || !models.is_empty()) {
             l.push(Line::raw(""));
             let hint = if self.kind == "claude-code" {
@@ -1104,7 +1134,9 @@ impl Screen for AgentTab {
             Ok(task) => self.on_agent_task(task, ctx),
             Err(msg) => {
                 if let Ok(task) = msg.take::<ExtTask>() {
-                    self.ext.on_msg(task, ctx);
+                    // the section on display (none on the overview): a file opened for a
+                    // section the user has left is not put over what they look at now
+                    self.ext.on_msg(task, self.view.checked_sub(1), ctx);
                 }
             }
         }
@@ -1164,6 +1196,44 @@ impl Screen for AgentTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_harness_screen_passes_its_tabs_answers_on() {
+        crate::screens::tabs::forwarding::check(HarnessScreen::new(None), |s, tabs| s.tabs = Some(tabs));
+    }
+
+    #[tokio::test]
+    async fn an_agent_list_that_cant_be_read_is_shown_not_loading_for_good() {
+        let mut ctx = crate::core::test_ctx();
+        let mut screen = HarnessScreen::new(None);
+        screen.on_show(&mut ctx);
+        assert!(screen.error.is_none() && screen.actions().is_empty());
+        screen.on_msg(Msg::new("", AgentsLoaded(Err(anyhow::anyhow!("unexpected response (missing field `label`)")))), &mut ctx);
+        assert!(screen.tabs.is_none());
+        assert!(screen.error.as_deref().is_some_and(|e| e.contains("missing field")));
+        assert_eq!(screen.actions().iter().map(|a| a.key).collect::<Vec<_>>(), ["r"], "r reads them again");
+        screen.on_action("r", &mut ctx);
+        assert!(screen.error.is_none(), "asked again");
+        // a hub that lists no agents is not "loading" either
+        let none = AgentsResponse { agents: vec![], default_kind: "claude-code".into() };
+        screen.on_msg(Msg::new("", AgentsLoaded(Ok(none))), &mut ctx);
+        assert!(screen.tabs.is_none() && screen.error.is_some());
+        // an agent list with a model style of a newer hub still builds the tabs
+        let newer: AgentsResponse = serde_json::from_value(json!({
+            "agents": [{ "kind": "x", "label": "X", "available": true, "detail": "1", "modelStyle": "tree" }], "defaultKind": "x"
+        }))
+        .unwrap();
+        screen.on_msg(Msg::new("", AgentsLoaded(Ok(newer))), &mut ctx);
+        assert!(screen.tabs.is_some() && screen.error.is_none());
+    }
+
+    #[test]
+    fn hints_name_the_keys_that_run() {
+        // the sign-in line of the card names the key of the action, not `l` (that is "right")
+        assert_eq!(action_key(Id::Login), "L");
+        assert_eq!(action_key(Id::Unknown), "", "an action of a newer hub has no key here");
+        assert_eq!(action_label(Id::Unknown), "Action");
+    }
 
     fn window(v: Value) -> LimitWindow {
         let mut v = v;

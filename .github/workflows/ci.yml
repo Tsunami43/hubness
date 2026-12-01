@@ -58,6 +58,11 @@ jobs:
         run: node --disable-warning=ExperimentalWarning --test apps/server/test/contract.test.ts
         env:
           HUBNESS_CONTRACT_SERVER: rust
+      # the release build compiles the web app in (`embed-web`): build and test that code here,
+      # not for the first time on the release tag
+      - run: pnpm --filter @hubness/web run build
+      - run: cargo clippy --locked -p hubness-server -p hubness --all-targets --features embed-web -- -D warnings
+      - run: cargo test --locked -p hubness-server --features embed-web web::
 
   macos:
     name: macOS (build and test)

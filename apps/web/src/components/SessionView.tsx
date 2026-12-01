@@ -4,6 +4,7 @@ import { Archive, ArchiveRestore, FolderInput, Pencil, RotateCcw, Settings2, Tra
 import type { AgentConfig, HubEvent, ProjectSuggestion } from '@hubness/shared';
 import { api } from '../lib/api';
 import { useAction } from '../lib/query';
+import { hubChanged } from '../lib/serverForm';
 import { askDeleteSession } from './deleteSession';
 import { agentLabel, permissionLabel } from '../lib/format';
 import { useLocalStorage, useSessionStream, type SessionScope } from '../lib/hooks';
@@ -338,6 +339,8 @@ export function SessionView({
                     onDecide={async (d) => {
                       try {
                         await api.approve(sessionId, ev.requestId, d);
+                        // the answer comes once the hub change is made: open panels read it again
+                        if (ev.hub && d.decision === 'allow') hubChanged();
                       } catch (e) {
                         setError((e as Error).message);
                       }

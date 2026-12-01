@@ -125,3 +125,13 @@ impl Screen for GroupScreen {
         self.tabs.on_action(key, ctx);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_group_screen_passes_its_tabs_answers_on() {
+        crate::screens::tabs::forwarding::check(GroupScreen::new("g1"), |s, tabs| s.tabs = tabs);
+    }
+}

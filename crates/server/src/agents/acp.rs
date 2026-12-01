@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,8 @@ use crate::runtime::Turn;
 use crate::sessions::truncate;
 
 const OUTPUT_LIMIT: usize = 20_000;
+/// An agent that ignores SIGTERM is killed after this long.
+const KILL_GRACE: Duration = Duration::from_secs(3);
 
 type InfoFn = fn(&Value) -> Option<(String, String)>;
 /// (cmd, args, extra env) that launches an agent's ACP server.
@@ -288,6 +290,9 @@ struct Block {
     text: String,
 }
 
+/// An event for the feed: (uid, body, persist).
+type Put = (String, Value, bool);
+
 #[derive(Default)]
 struct State {
     session_id: Option<String>,
@@ -340,6 +345,8 @@ struct Client {
     run_tag: String,
     mode: PermissionMode,
     pid: Option<u32>,
+    /// The turn's task is over: the process is gone (or was killed), nothing is left to signal.
+    exited: AtomicBool,
 }
 
 impl Client {
@@ -355,74 +362,88 @@ impl Client {
         rx.await.unwrap_or_else(|_| Err(json!({ "message": format!("{} exited", self.spec.label) })))
     }
 
-    fn flush_text(&self, st: &mut State) {
-        if let Some(b) = st.text_block.take() {
-            self.turn.put(&b.uid, json!({ "kind": "text", "text": b.text, "streaming": false }), true);
-        }
+    /// The finished text block, if one is open: its last version for the feed.
+    fn flush_text(st: &mut State) -> Option<Put> {
+        st.text_block.take().map(|b| (b.uid, json!({ "kind": "text", "text": b.text, "streaming": false }), true))
     }
 
-    fn flush_thought(&self, st: &mut State) {
-        if let Some(b) = st.thought_block.take()
-            && !b.text.trim().is_empty()
-        {
-            self.turn.put(&b.uid, json!({ "kind": "thinking", "text": b.text }), true);
+    /// The finished thinking block, if one is open and not blank.
+    fn flush_thought(st: &mut State) -> Option<Put> {
+        st.thought_block.take().filter(|b| !b.text.trim().is_empty()).map(|b| (b.uid, json!({ "kind": "thinking", "text": b.text }), true))
+    }
+
+    /// Write events to the feed. Never with the client's state locked: the feed takes the
+    /// database, and a request that holds the database may be stopping this very agent.
+    fn emit(&self, puts: impl IntoIterator<Item = Put>) {
+        for (uid, body, persist) in puts {
+            self.turn.put(&uid, body, persist);
         }
     }
 
     fn on_update(&self, u: &Value) {
-        let mut st = self.state.lock().expect("acp state");
-        if st.replaying {
-            return;
+        let kind = u["sessionUpdate"].as_str().unwrap_or_default();
+        // the tool's event so far is read before the state is locked (the feed takes the database)
+        let prev_tool = matches!(kind, "tool_call" | "tool_call_update").then(|| {
+            let id = u["toolCallId"].as_str().map(String::from).unwrap_or_else(|| u["toolCallId"].to_string());
+            let prev = self.turn.get(&format!("tool:{id}")).filter(|p| p["kind"] == "tool");
+            (id, prev)
+        });
+        let mut puts: Vec<Put> = vec![];
+        {
+            let mut st = self.state.lock().expect("acp state");
+            if st.replaying {
+                return;
+            }
+            match kind {
+                "agent_message_chunk" => {
+                    puts.extend(Self::flush_thought(&mut st));
+                    let piece = if u["content"]["type"] == "text" { u["content"]["text"].as_str().unwrap_or_default() } else { "" };
+                    if st.text_block.is_none() {
+                        st.block_n += 1;
+                        st.text_block = Some(Block { uid: format!("t:{}:{}", self.run_tag, st.block_n), text: String::new() });
+                    }
+                    let b = st.text_block.as_mut().expect("just set");
+                    b.text.push_str(piece);
+                    puts.push((b.uid.clone(), json!({ "kind": "text", "text": b.text, "streaming": true }), false));
+                }
+                "agent_thought_chunk" => {
+                    puts.extend(Self::flush_text(&mut st));
+                    if st.thought_block.is_none() {
+                        st.block_n += 1;
+                        st.thought_block = Some(Block { uid: format!("th:{}:{}", self.run_tag, st.block_n), text: String::new() });
+                    }
+                    st.thought_block.as_mut().expect("just set").text.push_str(u["content"]["text"].as_str().unwrap_or_default());
+                }
+                "tool_call" | "tool_call_update" => {
+                    let (id, prev) = prev_tool.expect("read above");
+                    puts.extend(Self::flush_text(&mut st));
+                    puts.extend(Self::flush_thought(&mut st));
+                    puts.push(Self::tool_event(&mut st, u, id, prev));
+                }
+                "session_info_update" => {
+                    if let Some((retry, error)) = self.spec.describe_info.and_then(|f| f(u)) {
+                        st.last_provider_error = Some(error);
+                        puts.push((format!("retry:{}", self.run_tag), json!({ "kind": "notice", "level": "info", "text": retry }), true));
+                    }
+                }
+                "plan" => {
+                    let todos: Vec<Value> = u["entries"]
+                        .as_array()
+                        .map(|es| es.iter().map(|e| json!({ "content": e["content"], "status": e["status"] })).collect())
+                        .unwrap_or_default();
+                    let tag = format!("plan:{}", self.run_tag);
+                    let body = json!({ "kind": "tool", "toolId": tag, "name": "TodoWrite", "input": { "todos": todos }, "status": "ok" });
+                    puts.push((tag, body, true));
+                }
+                _ => {}
+            }
         }
-        match u["sessionUpdate"].as_str().unwrap_or_default() {
-            "agent_message_chunk" => {
-                self.flush_thought(&mut st);
-                let piece = if u["content"]["type"] == "text" { u["content"]["text"].as_str().unwrap_or_default() } else { "" };
-                if st.text_block.is_none() {
-                    st.block_n += 1;
-                    st.text_block = Some(Block { uid: format!("t:{}:{}", self.run_tag, st.block_n), text: String::new() });
-                }
-                let b = st.text_block.as_mut().expect("just set");
-                b.text.push_str(piece);
-                self.turn.put(&b.uid, json!({ "kind": "text", "text": b.text, "streaming": true }), false);
-            }
-            "agent_thought_chunk" => {
-                self.flush_text(&mut st);
-                if st.thought_block.is_none() {
-                    st.block_n += 1;
-                    st.thought_block = Some(Block { uid: format!("th:{}:{}", self.run_tag, st.block_n), text: String::new() });
-                }
-                st.thought_block.as_mut().expect("just set").text.push_str(u["content"]["text"].as_str().unwrap_or_default());
-            }
-            "tool_call" | "tool_call_update" => self.on_tool_call(&mut st, u),
-            "session_info_update" => {
-                if let Some((retry, error)) = self.spec.describe_info.and_then(|f| f(u)) {
-                    st.last_provider_error = Some(error);
-                    self.turn.put(&format!("retry:{}", self.run_tag), json!({ "kind": "notice", "level": "info", "text": retry }), true);
-                }
-            }
-            "plan" => {
-                let todos: Vec<Value> = u["entries"]
-                    .as_array()
-                    .map(|es| es.iter().map(|e| json!({ "content": e["content"], "status": e["status"] })).collect())
-                    .unwrap_or_default();
-                let tag = format!("plan:{}", self.run_tag);
-                self.turn.put(
-                    &tag,
-                    json!({ "kind": "tool", "toolId": tag, "name": "TodoWrite", "input": { "todos": todos }, "status": "ok" }),
-                    true,
-                );
-            }
-            _ => {}
-        }
+        self.emit(puts);
     }
 
-    fn on_tool_call(&self, st: &mut State, u: &Value) {
-        self.flush_text(st);
-        self.flush_thought(st);
-        let id = u["toolCallId"].as_str().map(String::from).unwrap_or_else(|| u["toolCallId"].to_string());
+    /// The feed event of a tool call or its update (`prev`: the event so far).
+    fn tool_event(st: &mut State, u: &Value, id: String, prev: Option<Value>) -> Put {
         let uid = format!("tool:{id}");
-        let prev = self.turn.get(&uid).filter(|p| p["kind"] == "tool");
         let has_input = u["rawInput"].as_object().is_some_and(|o| !o.is_empty());
         let title = u.get("title").filter(|t| !t.is_null()).and_then(Value::as_str);
         let mut norm = if has_input {
@@ -472,7 +493,7 @@ impl Client {
             ("status", Some(status)),
             ("output", output),
         ]);
-        self.turn.put(&uid, body, true);
+        (uid, body, true)
     }
 
     fn answer(&self, id: i64, params: &Value, decision: Decision) {
@@ -531,9 +552,10 @@ impl Client {
             drop(st);
             return self.answer(id, &params, d);
         }
-        self.flush_text(&mut st);
+        let text = Self::flush_text(&mut st);
         st.pending.push((id, params.clone()));
         drop(st);
+        self.emit(text);
         let rid = format!("{id}:{}", self.run_tag);
         self.turn.put(
             &format!("ap:{rid}"),
@@ -581,6 +603,8 @@ impl Client {
 
     /// initialize → session → model and mode → prompt → result.
     async fn run(&self) -> Result<(), Value> {
+        // the turn's duration counts from the agent's start, as in the TS server
+        let started = Instant::now();
         let init = self
             .call("initialize", json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } }))
             .await?;
@@ -636,7 +660,6 @@ impl Client {
             (Some(p), true) => format!("{p}\n\n---\n\n"),
             _ => String::new(),
         };
-        let started = Instant::now();
         let text = format!("{head}{preface}{}", self.turn.prompt);
         let mut prompt = vec![json!({ "type": "text", "text": text })];
         if images_supported {
@@ -644,8 +667,7 @@ impl Client {
         }
         let res = self.call("session/prompt", json!({ "sessionId": sid, "prompt": prompt })).await?;
         let mut st = self.state.lock().expect("acp state");
-        self.flush_thought(&mut st);
-        self.flush_text(&mut st);
+        let last: Vec<Put> = Self::flush_thought(&mut st).into_iter().chain(Self::flush_text(&mut st)).collect();
         st.finished = true;
         let stop = res["stopReason"].as_str().unwrap_or_default();
         let body = obj(vec![
@@ -656,6 +678,7 @@ impl Client {
             ("model", st.model.clone().map(Value::String)),
         ]);
         drop(st);
+        self.emit(last);
         self.turn.put(&format!("res:{}", self.run_tag), body, true);
         Ok(())
     }
@@ -764,28 +787,30 @@ impl Client {
     }
 
     fn on_run_error(&self, err: Value) {
-        let mut st = self.state.lock().expect("acp state");
-        self.flush_text(&mut st);
-        if st.stopped {
+        let (text, stopped, provider_error) = {
+            let mut st = self.state.lock().expect("acp state");
+            (Self::flush_text(&mut st), st.stopped, st.last_provider_error.clone())
+        };
+        self.emit(text);
+        if stopped {
             return;
         }
         let msg = err["message"].as_str().map(String::from).unwrap_or_else(|| err.to_string());
-        let text = match &st.last_provider_error {
+        let text = match provider_error {
             Some(p) => format!("{msg}\n{p}"),
             None => msg,
         };
-        drop(st);
         self.turn.put(&format!("err:{}", self.run_tag), json!({ "kind": "notice", "level": "error", "text": text }), true);
     }
 
     /// The process has closed before run() returned: run() waits on calls the agent will never
     /// answer, so its turn ends here (text, Stopped, or the crash).
     fn on_close(&self, code: Option<i32>, tail: &StderrTail) {
-        let (finished, stopped, settled, reason) = {
+        let (text, finished, stopped, settled, reason) = {
             let mut st = self.state.lock().expect("acp state");
-            self.flush_text(&mut st);
-            (st.finished, st.stopped, st.settled, st.stop_reason)
+            (Self::flush_text(&mut st), st.finished, st.stopped, st.settled, st.stop_reason)
         };
+        self.emit(text);
         if stopped {
             self.put_stopped(reason);
         }
@@ -839,9 +864,18 @@ impl RunHandle for Handle {
                 kill_group(pid, libc::SIGTERM);
                 return;
             }
+            let c = c.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+                if c.exited.load(Ordering::SeqCst) {
+                    return;
+                }
                 kill_group(pid, libc::SIGTERM);
+                // an agent that ignores SIGTERM would leave the turn running for good
+                tokio::time::sleep(KILL_GRACE).await;
+                if !c.exited.load(Ordering::SeqCst) {
+                    kill_group(pid, libc::SIGKILL);
+                }
             });
         }
     }
@@ -888,6 +922,7 @@ pub fn start(spec: &'static Spec, turn: Arc<Turn>) -> Result<Started, String> {
         run_tag: base36(jiff::Timestamp::now().as_millisecond() as u64),
         mode,
         pid,
+        exited: AtomicBool::new(false),
     });
     let reader = {
         let c = client.clone();
@@ -902,15 +937,26 @@ pub fn start(spec: &'static Spec, turn: Arc<Turn>) -> Result<Started, String> {
     let done = {
         let c = client.clone();
         tokio::spawn(async move {
-            let closed = async {
+            let mut closed = Box::pin(async {
                 let _ = reader.await;
                 let _ = err_reader.await;
                 child.wait().await.ok()
-            };
+            });
             tokio::select! {
-                result = c.run() => c.on_run_end(result),
-                status = closed => c.on_close(status.and_then(|s| s.code()), &tail),
+                // an answer that arrived before the process went is the turn's result, not a crash
+                biased;
+                result = c.run() => {
+                    c.on_run_end(result);
+                    // told to go (SIGTERM): an agent that stays is killed
+                    if tokio::time::timeout(KILL_GRACE, &mut closed).await.is_err()
+                        && let Some(pid) = c.pid
+                    {
+                        kill_group(pid, libc::SIGKILL);
+                    }
+                }
+                status = &mut closed => c.on_close(status.and_then(|s| s.code()), &tail),
             }
+            c.exited.store(true, Ordering::SeqCst);
         })
     };
     Ok((Arc::new(Handle(client)), done))
@@ -1077,6 +1123,35 @@ pub static GROK: Spec = Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_servers_stdio_always_remote_only_when_the_agent_takes_them() {
+        use crate::mcp::McpServer;
+        let servers = [
+            McpServer {
+                name: "hub".into(),
+                transport: "stdio".into(),
+                command: "node".into(),
+                args: vec!["mcp.js".into()],
+                env: vec![("HUB_URL".into(), "http://x".into())],
+                ..Default::default()
+            },
+            McpServer {
+                name: "docs".into(),
+                transport: "http".into(),
+                url: "https://docs.example/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer t0k".into())],
+                ..Default::default()
+            },
+            McpServer { name: "feed".into(), transport: "sse".into(), url: "https://feed.example/sse".into(), ..Default::default() },
+        ];
+        let hub = json!({ "name": "hub", "command": "node", "args": ["mcp.js"], "env": [{ "name": "HUB_URL", "value": "http://x" }] });
+        let docs = json!({ "type": "http", "name": "docs", "url": "https://docs.example/mcp", "headers": [{ "name": "Authorization", "value": "Bearer t0k" }] });
+        let feed = json!({ "type": "sse", "name": "feed", "url": "https://feed.example/sse", "headers": [] });
+        assert_eq!(mcp_param(&servers, false, false), vec![hub.clone()]);
+        assert_eq!(mcp_param(&servers, true, false), vec![hub.clone(), docs.clone()]);
+        assert_eq!(mcp_param(&servers, true, true), vec![hub, docs, feed]);
+    }
 
     #[test]
     fn tools_normalize_like_the_ts_client() {

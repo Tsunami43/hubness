@@ -5,7 +5,9 @@
 //    a `{"replay":"after-close"}` line keeps the process after stdin closes (Claude Code waiting
 //    for its background tasks): the rest is printed then, `{"replay":"sleep","ms":N}` pauses;
 //  - acp: JSON-RPC — for each client request emit the recorded messages up to the next
-//    response (its id rewritten to the request's); agent requests wait for the client's answer.
+//    response (its id rewritten to the request's); agent requests wait for the client's answer;
+//    a `{"replay":"stream"}` line then streams tool calls without end (an agent in the middle
+//    of its work) until the process is killed.
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -45,6 +47,18 @@ if (process.env.REPLAY_MODE === 'stream') {
   const pump = () => {
     while (pos < fixture.length && waitingFor === null && current !== null) {
       const m = fixture[pos++]!;
+      if (m.replay === 'stream') {
+        let n = 0;
+        const next = () => {
+          const id = `stream_${++n}`;
+          const update = (u: Json) => out({ jsonrpc: '2.0', method: 'session/update', params: { update: { toolCallId: id, ...u } } });
+          update({ sessionUpdate: 'tool_call', title: 'bash', kind: 'execute', status: 'pending', rawInput: { command: `echo ${n}` } });
+          update({ sessionUpdate: 'tool_call_update', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: String(n) } }] });
+          setImmediate(next);
+        };
+        next();
+        return;
+      }
       if (m.method && m.id !== undefined) {
         out(m);
         waitingFor = m.id;

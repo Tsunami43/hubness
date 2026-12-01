@@ -30,6 +30,9 @@ pub fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<
 pub enum ModelStyle {
     Options,
     Search,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One agent in pickers (`GET /api/agents`).
@@ -78,6 +81,9 @@ pub enum HarnessActionId {
     Login,
     LoginConsole,
     Logout,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl HarnessActionId {
@@ -88,6 +94,7 @@ impl HarnessActionId {
             Self::Login => "login",
             Self::LoginConsole => "login-console",
             Self::Logout => "logout",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -137,8 +144,10 @@ pub struct HarnessAccount {
 pub enum VersionStatus {
     UpToDate,
     UpdateAvailable,
-    Unknown,
     NotInstalled,
+    /// Not known — also a status this build doesn't know (a newer hub).
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -222,6 +231,9 @@ pub struct HarnessAuth {
 pub enum HarnessProtocol {
     Acp,
     Cli,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// single — one agent login (sign in / out); providers — model provider credentials.
@@ -230,6 +242,9 @@ pub enum HarnessProtocol {
 pub enum AccountMode {
     Single,
     Providers,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Usage stats the CLI reports about itself.
@@ -298,6 +313,9 @@ pub enum McpTransport {
     Stdio,
     Http,
     Sse,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl McpTransport {
@@ -308,6 +326,7 @@ impl McpTransport {
             Self::Stdio => "stdio",
             Self::Http => "http",
             Self::Sse => "sse",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -318,6 +337,9 @@ impl McpTransport {
 pub enum McpScope {
     User,
     Project,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where an agent has a server, as a matrix cell: `McpScope | 'builtin'`.
@@ -327,6 +349,9 @@ pub enum McpAgentScope {
     User,
     Project,
     Builtin,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl From<McpScope> for McpAgentScope {
@@ -334,6 +359,7 @@ impl From<McpScope> for McpAgentScope {
         match s {
             McpScope::User => Self::User,
             McpScope::Project => Self::Project,
+            McpScope::Unknown => Self::Unknown,
         }
     }
 }
@@ -417,6 +443,9 @@ pub enum ExtensionScope {
     User,
     Project,
     Plugin,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ExtensionScope {
@@ -425,6 +454,7 @@ impl ExtensionScope {
             Self::User => "user",
             Self::Project => "project",
             Self::Plugin => "plugin",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -486,14 +516,16 @@ pub struct HarnessExtensions {
     pub plugins: Vec<PluginInfo>,
     /// How plugins of this agent are installed (commands or a config snippet); None — the
     /// hub reads none.
-    #[serde(rename = "pluginsHowTo")]
+    #[serde(rename = "pluginsHowTo", default)]
     pub plugins_how_to: Option<String>,
-    /// The folders a new subagent / command of this agent is written to.
+    /// The folders a new subagent / command of this agent is written to (a hub before 0.5
+    /// doesn't send them: none).
+    #[serde(default)]
     pub targets: HarnessExtensionTargets,
 }
 
 /// Where new subagents and commands of an agent go.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessExtensionTargets {
     pub agents: ExtensionTargets,
     pub commands: ExtensionTargets,
@@ -501,7 +533,7 @@ pub struct HarnessExtensionTargets {
 
 /// Where a new file goes per scope; None — the agent reads none there (Codex has no
 /// subagents), and `project` also without a project picked.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtensionTargets {
     pub user: Option<String>,
     pub project: Option<String>,
@@ -542,6 +574,9 @@ pub enum McpInstallKind {
     Pypi,
     Docker,
     Remote,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One way to run a catalog server, ready for `POST /api/harness/mcp`.
@@ -578,6 +613,9 @@ pub struct McpCatalogEntry {
 pub enum McpCatalogSource {
     Popular,
     Registry,
+    /// A value this build doesn't know (a newer hub): read, never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -722,5 +760,140 @@ mod tests {
         };
         let v = serde_json::to_value(&row).unwrap();
         assert_eq!((v["builtIn"].clone(), v["agents"].clone()), (json!(true), json!({ "codex": "builtin", "grok": null })));
+    }
+
+    // The shapes a v0.4.9 hub answers with (`packages/shared/src/agents.ts` at that tag): the
+    // TUI opens hubs of other versions, so a field added later must not be required.
+    #[test]
+    fn a_v0_4_9_hubs_agents_decode() {
+        let v = json!({
+            "agents": [
+                { "kind": "claude-code", "label": "Claude Code", "available": true, "detail": "2.1.0", "version": "2.1.0", "signedIn": true, "modelStyle": "options" },
+                { "kind": "opencode", "label": "OpenCode", "available": false, "detail": "not installed", "version": null, "signedIn": null, "modelStyle": "search" }
+            ],
+            "defaultKind": "claude-code"
+        });
+        let a: AgentsResponse = serde_json::from_value(v).unwrap();
+        assert_eq!((a.agents.len(), a.default_kind.as_str(), a.agents[1].model_style), (2, "claude-code", ModelStyle::Search));
+    }
+
+    #[test]
+    fn a_v0_4_9_hubs_harness_decodes() {
+        let v = json!({
+            "checkedAt": "2026-11-20T10:00:00.000Z",
+            "info": {
+                "kind": "claude-code", "label": "Claude Code", "protocol": "cli", "pinned": false,
+                "version": { "installed": "2.1.0", "latest": "2.2.0", "status": "update-available", "source": "npm", "updateCommand": "npm i -g x" },
+                "actions": [
+                    { "id": "update", "command": "npm i -g x", "runnable": true, "interactive": true },
+                    { "id": "login-console", "command": "claude /login", "runnable": true, "interactive": true }
+                ],
+                "accounts": [{ "id": "main", "label": "me@example.com", "detail": null, "loggedIn": true, "active": true }],
+                "auth": { "loggedIn": true, "method": "claude.ai", "plan": "Max", "planDetail": null, "email": "me@example.com", "org": null, "expiresAt": null, "extraUsage": false },
+                "accountMode": "single",
+                "limits": [
+                    { "id": "weekly_all", "group": "weekly", "scope": null, "utilization": 41, "resetsAt": "2026-11-24T00:00:00.000Z" },
+                    { "id": "five_hour", "utilization": 12.5, "resetsAt": null }
+                ],
+                "limitsAsOf": "2026-11-20T09:58:00.000Z",
+                "models": [{ "id": "default", "label": "Default" }, { "id": "opus", "label": "Opus", "description": "Most capable", "resolved": "claude-opus-5-5" }],
+                "defaultModel": null, "defaultModelEdit": "options",
+                "usage": { "sessions": 12, "prompts": 340, "tokens": "1.2M" }
+            }
+        });
+        let h: HarnessOneResponse = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            (h.info.actions.len(), h.info.version.status, h.info.limits.as_ref().map(Vec::len)),
+            (2, VersionStatus::UpdateAvailable, Some(2))
+        );
+        // an agent that reports less: no auth, limits or usage
+        let bare = json!({
+            "checkedAt": "2026-11-20T10:00:00.000Z",
+            "info": {
+                "kind": "grok", "label": "Grok", "protocol": "acp", "pinned": true,
+                "version": { "installed": null, "latest": null, "status": "not-installed", "source": "—", "updateCommand": null },
+                "actions": [], "accounts": [], "auth": null, "accountMode": "providers", "limits": null, "limitsAsOf": null,
+                "models": [], "defaultModel": null, "defaultModelEdit": null, "usage": null
+            }
+        });
+        assert!(serde_json::from_value::<HarnessOneResponse>(bare).is_ok());
+    }
+
+    #[test]
+    fn a_v0_4_9_hubs_mcp_matrix_decodes() {
+        let v = json!({
+            "servers": [
+                { "name": "hubness", "transport": "stdio", "command": null, "args": [], "env": [], "url": null, "headers": [], "builtIn": true,
+                  "agents": { "claude-code": "builtin", "codex": "builtin" }, "entries": [] },
+                { "name": "docs", "transport": "http", "command": null, "args": [], "env": [], "url": "https://docs.example/mcp", "headers": ["Authorization"],
+                  "builtIn": false, "agents": { "claude-code": "user", "codex": null },
+                  "entries": [{ "agent": "claude-code", "scope": "user", "source": "/home/u/.claude.json", "enabled": true }] }
+            ],
+            "agents": [
+                { "kind": "claude-code", "label": "Claude Code", "supported": true, "configPath": "/home/u/.claude.json", "transports": ["stdio", "http", "sse"], "error": null },
+                { "kind": "codex", "label": "Codex", "supported": true, "configPath": "/home/u/.codex/config.toml", "transports": ["stdio"], "error": null }
+            ]
+        });
+        let m: McpResponse = serde_json::from_value(v).unwrap();
+        assert_eq!((m.servers.len(), m.agents.len(), m.servers[1].agents["claude-code"]), (2, 2, Some(McpAgentScope::User)));
+    }
+
+    #[test]
+    fn a_v0_4_9_hubs_skills_decode() {
+        let v = json!({
+            "skills": [{
+                "name": "review", "description": "Review a diff",
+                "agents": { "claude-code": "user", "codex": null },
+                "entries": [{ "agent": "claude-code", "scope": "user", "path": "/home/u/.claude/skills/review" }]
+            }],
+            "agents": [
+                { "kind": "claude-code", "label": "Claude Code", "supported": true, "dir": "/home/u/.claude/skills" },
+                { "kind": "grok", "label": "Grok", "supported": false, "dir": null }
+            ]
+        });
+        let s: SkillsResponse = serde_json::from_value(v).unwrap();
+        assert_eq!((s.skills.len(), s.agents.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_v0_4_9_hubs_extensions_decode() {
+        // no `pluginsHowTo` and no `targets`: both came with 0.5
+        let v = json!({
+            "kind": "claude-code",
+            "skills": [{ "name": "review", "description": "Review a diff", "path": "/home/u/.claude/skills/review", "scope": "user" }],
+            "rules": [{ "label": "CLAUDE.md", "path": "/home/u/.claude/CLAUDE.md", "scope": "user", "exists": true, "size": 120, "preview": "# Rules" }],
+            "agents": [{ "name": "tester", "description": "Runs tests", "model": null, "path": "/home/u/.claude/agents/tester.md", "scope": "user" }],
+            "commands": [{ "name": "ship", "description": "", "path": "/p/.claude/commands/ship.md", "scope": "project" }],
+            "plugins": [{ "name": "lint", "version": "1.0.0", "enabled": true, "path": "/home/u/.claude/plugins/lint", "scope": "plugin" }]
+        });
+        let e: HarnessExtensions = serde_json::from_value(v).unwrap();
+        assert_eq!((e.skills.len(), e.plugins_how_to, e.targets), (1, None, HarnessExtensionTargets::default()));
+    }
+
+    // A newer hub may name a value this build doesn't know: it is read as `Unknown`, the rest
+    // of the answer (and the screen) stays.
+    #[test]
+    fn values_of_a_newer_hub_are_read_as_unknown() {
+        assert_eq!(serde_json::from_value::<ModelStyle>(json!("tree")).unwrap(), ModelStyle::Unknown);
+        assert_eq!(serde_json::from_value::<HarnessActionId>(json!("repair")).unwrap(), HarnessActionId::Unknown);
+        assert_eq!(serde_json::from_value::<VersionStatus>(json!("yanked")).unwrap(), VersionStatus::Unknown);
+        assert_eq!(serde_json::from_value::<HarnessProtocol>(json!("mcp")).unwrap(), HarnessProtocol::Unknown);
+        assert_eq!(serde_json::from_value::<AccountMode>(json!("teams")).unwrap(), AccountMode::Unknown);
+        assert_eq!(serde_json::from_value::<McpTransport>(json!("ws")).unwrap(), McpTransport::Unknown);
+        assert_eq!(serde_json::from_value::<McpScope>(json!("managed")).unwrap(), McpScope::Unknown);
+        assert_eq!(serde_json::from_value::<McpAgentScope>(json!("managed")).unwrap(), McpAgentScope::Unknown);
+        assert_eq!(serde_json::from_value::<ExtensionScope>(json!("managed")).unwrap(), ExtensionScope::Unknown);
+        assert_eq!(serde_json::from_value::<McpInstallKind>(json!("cargo")).unwrap(), McpInstallKind::Unknown);
+        assert_eq!(serde_json::from_value::<McpCatalogSource>(json!("curated")).unwrap(), McpCatalogSource::Unknown);
+        // the known values are untouched, and no writable list offers the unknown one
+        assert_eq!(serde_json::from_value::<McpTransport>(json!("sse")).unwrap(), McpTransport::Sse);
+        assert!(!McpTransport::ALL.contains(&McpTransport::Unknown));
+        assert_eq!(HarnessActionId::parse("unknown"), None);
+        let agents: AgentsResponse = serde_json::from_value(json!({
+            "agents": [{ "kind": "x", "label": "X", "available": true, "detail": "1", "modelStyle": "tree" }],
+            "defaultKind": "x"
+        }))
+        .unwrap();
+        assert_eq!(agents.agents[0].model_style, ModelStyle::Unknown);
     }
 }

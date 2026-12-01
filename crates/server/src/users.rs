@@ -227,7 +227,8 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         (Some("show" | "list"), 1) => match account {
             Some(u) => println!("{}\t{}", u.username, u.created_at),
-            None => println!("no account: the hub is open to this machine only (create it with `hubness user add <name>`)"),
+            // on stderr: nothing on stdout says "no account" to a script (install.sh)
+            None => eprintln!("no account yet: the hub answers nothing but the form that creates it (or: `hubness user add <name>`)"),
         },
         _ => anyhow::bail!("{USAGE}"),
     }

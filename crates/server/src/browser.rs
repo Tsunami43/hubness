@@ -737,7 +737,7 @@ async fn navigate(cdp: &Cdp, sid: &str, hub_session: &str, url: &str, preview_fo
         preview_key = preview::preview_key_by_port(pp);
         // a hub with accounts: the proxy of that port lets this browser in by its pass — not
         // a hub credential (see `auth::preview_pass`), and the proxy strips it again
-        let pass = json!({ "name": crate::auth::PREVIEW_COOKIE, "value": crate::auth::preview_pass(pp), "url": to, "httpOnly": true });
+        let pass = json!({ "name": crate::auth::preview_cookie(pp), "value": crate::auth::preview_pass(pp), "url": to, "httpOnly": true });
         let _ = cdp.send("Network.setCookie", pass, Some(sid)).await;
         alias = Some((from, to));
     }

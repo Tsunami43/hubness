@@ -70,6 +70,14 @@ pnpm test     # server tests
 Node.js 24+, pnpm 11 and Rust 1.91+. See [CLAUDE.md](CLAUDE.md) for the architecture and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
+> **The TypeScript server (`pnpm dev`, `pnpm start`) is for development only.** It has no
+> authentication: anything that reaches its port drives the whole API. That includes the
+> agents it runs — a sandboxed one too, the sandbox shares the host network — so an agent can
+> answer its own approval cards there, also the ones that guard changes to the hub itself
+> (`hub_*` tools). Run agents you do not fully trust only on the installed hub (`hubness`,
+> the Rust server): it requires its account on every request, and an agent's own token opens
+> nothing but its session's tool calls.
+
 ## License
 
 [MIT](LICENSE)

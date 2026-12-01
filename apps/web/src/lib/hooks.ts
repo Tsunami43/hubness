@@ -4,6 +4,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import { qk, useApi } from './query';
 import type { GlobalStreamMsg, HubEvent, Pane, Session, SessionStreamMsg } from '@hubness/shared';
 import { api } from './api';
+import { isHubChange } from './hubChanges';
+import { hubChanged } from './serverForm';
 
 /** Live session: snapshot + upsert of events from SSE. */
 export function useSessionStream(sessionId: string | undefined) {
@@ -17,8 +19,9 @@ export function useSessionStream(sessionId: string | undefined) {
     setSession(null);
     setEvents(new Map());
     setPane(null);
+    const later: ReturnType<typeof setTimeout>[] = [];
     // the server sends a snapshot on every (re)connect, so a hub restart heals the view
-    return liveStream(
+    const stop = liveStream(
       `/api/sessions/${sessionId}/stream`,
       (data) => {
       const msg = JSON.parse(data) as SessionStreamMsg;
@@ -32,10 +35,20 @@ export function useSessionStream(sessionId: string | undefined) {
         setSession(msg.session);
       } else if (msg.type === 'event') {
         setEvents((prev) => new Map(prev).set(msg.event.uid, msg.event));
+        // an agent's change to the hub went through: open panels read it again. The event comes
+        // when the change starts, so once more a little later for the ones that take a moment
+        if (isHubChange(msg.event)) {
+          hubChanged();
+          later.push(setTimeout(hubChanged, 2000));
+        }
       }
       },
       { onOpen: () => setConnected(true), onDown: () => setConnected(false) },
     );
+    return () => {
+      stop();
+      later.forEach(clearTimeout);
+    };
   }, [sessionId]);
 
   // sorted once per change of the map, not on every render of the view

@@ -22,10 +22,15 @@ PNPM_VERSION="11.29.0"
 # Where releases live: $RELEASES/latest/download/VERSION and $RELEASES/download/v<version>/…
 RELEASES="${HUBNESS_RELEASE_URL:-https://github.com/$REPO/releases}"
 SOURCE_REPO="${HUBNESS_SOURCE_REPO:-https://github.com/$REPO}"
-# The minisign key a release's SHA256SUMS is signed with (RELEASING.md); checked when minisign
-# is installed. `hubness update` always checks it (the same key is built into the binary).
+# The minisign key a release's SHA256SUMS is signed with (RELEASING.md). This script checks the
+# signature only when minisign is installed: without it a download is checked against the
+# checksum published next to it and nothing more. `hubness update` always checks the signature
+# (the same key is built into the binary).
 RELEASE_KEY="${HUBNESS_RELEASE_PUBKEY:-RWQ2A2s/FLFrSZ6Yve3Txl6ua8DSuOz2BtnqG+WzGZoUT2MKT50RsBHC}"
 # tests swap systemctl for a fake (the hubness binary honors the same variable), and minisign
+# The first release with a signed SHA256SUMS (FIRST_SIGNED in crates/core/src/version.rs): from
+# it on a release without its signature is not installed when minisign is here to check it.
+FIRST_SIGNED="0.5.0"
 SYSTEMCTL="${HUBNESS_SYSTEMCTL:-systemctl}"
 MINISIGN="${HUBNESS_MINISIGN:-minisign}"
 
@@ -112,7 +117,29 @@ parse_args() {
     shift
   done
   VERSION="${VERSION#v}"
+  check_version
   if [ "${HUBNESS_TUI_ONLY:-0}" = 1 ]; then START=no; fi
+}
+
+# A version goes into URLs and file names: digits, letters, dots, dashes and a plus only.
+check_version() {
+  case "$VERSION" in
+    *[!0-9A-Za-z.+-]*) die "not a version: $VERSION (e.g. 0.5.0)" ;;
+  esac
+}
+
+# signed_release VERSION: is it FIRST_SIGNED or newer (a pre-release of FIRST_SIGNED came before it)?
+signed_release() {
+  awk -v v="$1" -v first="$FIRST_SIGNED" 'BEGIN {
+    pre = (v ~ /-/)
+    sub(/[-+].*/, "", v)
+    if (split(v, a, ".") != 3 || split(first, b, ".") != 3) exit 1
+    for (i = 1; i <= 3; i++) {
+      if (a[i] !~ /^[0-9]+$/) exit 1
+      if (a[i] + 0 != b[i] + 0) exit !(a[i] + 0 > b[i] + 0)
+    }
+    exit pre
+  }'
 }
 
 # ---------------------------------------------------------------- downloads
@@ -151,20 +178,22 @@ target_triple() {
 }
 
 # check_release DIR_URL FILE: $TMP/FILE matches its line of the release's SHA256SUMS, and
-# SHA256SUMS carries the release signature (checked with minisign when it is installed;
-# releases made before signing have only the checksum).
+# SHA256SUMS carries the release signature — checked only when minisign is installed. Releases
+# before FIRST_SIGNED have no signature; a later one without it is refused (with minisign).
 check_release() {
   fetch "$1/SHA256SUMS" "$TMP/SHA256SUMS" || die "can't download the checksums $1/SHA256SUMS"
-  if fetch "$1/SHA256SUMS.minisig" "$TMP/SHA256SUMS.minisig" 2>/dev/null; then
-    if have "$MINISIGN"; then
-      "$MINISIGN" -V -q -P "$RELEASE_KEY" -m "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" >/dev/null 2>&1 ||
-        die "the signature of SHA256SUMS doesn't match the hubness release key: not installing"
-      ok "signature verified"
-    else
-      warn "minisign is not installed: the release signature is not checked here (hubness update checks it)"
-    fi
+  if ! have "$MINISIGN"; then
+    warn "minisign is not installed: the release signature is NOT checked. The download is only compared"
+    warn "with the checksum published next to it, which proves it arrived intact, not who made it."
+    warn "To check it: install minisign and run this again (or run: hubness update, which always checks)."
+  elif fetch "$1/SHA256SUMS.minisig" "$TMP/SHA256SUMS.minisig" 2>/dev/null; then
+    "$MINISIGN" -V -q -P "$RELEASE_KEY" -m "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" >/dev/null 2>&1 ||
+      die "the signature of SHA256SUMS doesn't match the hubness release key: not installing"
+    ok "signature verified"
+  elif signed_release "$VERSION"; then
+    die "hubness $VERSION has no signature ($1/SHA256SUMS.minisig): releases from $FIRST_SIGNED on are signed, not installing"
   else
-    warn "hubness $VERSION is not signed (a release made before signing): only its checksum is checked"
+    warn "hubness $VERSION is not signed (a release made before $FIRST_SIGNED): only its checksum is checked"
   fi
   want=$(awk -v f="$2" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")
   [ -n "$want" ] || die "$2 is not listed in SHA256SUMS"
@@ -183,6 +212,7 @@ install_release() {
     VERSION=$(tr -d ' \r\n' <"$TMP/VERSION")
     VERSION="${VERSION#v}"
     [ -n "$VERSION" ] || die "the release has an empty VERSION file"
+    check_version
   fi
   # "-full": the name from when there was also a client build
   name="hubness-$VERSION-$target-full"
@@ -332,7 +362,8 @@ setup_hub() {
   esac
   step "Starting the hub (data: $DATA_DIR)"
   "$hub" server start --data-dir "$DATA_DIR" </dev/null || return 1
-  if has_tty && [ -z "$("$hub" user list 2>/dev/null)" ]; then
+  # `user show` prints the account on stdout, and nothing there when the hub has none
+  if has_tty && [ -z "$("$hub" user show 2>/dev/null)" ]; then
     ask "Create an account now? Username, empty to skip" ""
     if [ -n "$answer" ]; then
       "$hub" user add "$answer" </dev/tty || warn "no account created: run hubness user add $answer"

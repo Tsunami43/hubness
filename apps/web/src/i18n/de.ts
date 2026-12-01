@@ -271,6 +271,8 @@ export const de: Record<MessageKey, string> = {
   'ap.hub': 'Der Agent möchte den Hub ändern',
   'ap.allowSession': 'Für diese Sitzung erlauben',
   'ap.hubValues': 'Gehen mit Ihrer Antwort nur an den Hub: der Agent sieht sie nicht.',
+  'ap.hubLines': 'Zeilen: {n}',
+  'ap.hubOnce': 'Wird jedes Mal gefragt: Es ändert, was alle Agenten lesen oder dürfen.',
 
   // projects
   'projects.title': 'Projekte',
@@ -1037,7 +1039,12 @@ export const de: Record<MessageKey, string> = {
   'pmcp.title': 'Für Projekte (vom Hub verwahrt)',
   'pmcp.unbind': 'Lösen',
   'pmcp.value': 'Wert',
-  'pmcp.valuesHint': 'Werte werden verschlüsselt auf dem Server gespeichert und nie wieder angezeigt; Agent-Sitzungen erhalten sie für ihre Züge.',
+  'pmcp.valuesHint': 'Werte werden verschlüsselt auf dem Server gespeichert und nie wieder angezeigt; Agent-Sitzungen erhalten sie für ihre Züge. Befehl, Argumente und URL werden unverändert gespeichert und angezeigt: Tokens gehören in Variablen oder Header, nicht dorthin.',
+  'pmcp.nameTaken': "Der Hub hält bereits einen Server mit diesem Namen: Wählen Sie einen anderen",
+  'pmcp.varName': "NAME",
+  'stale.list': "Das wurde anderswo geändert (etwa von einem Agenten), während Sie bearbeitet haben. Neu laden, um es zu sehen; Ihre ungespeicherten Änderungen hier gehen verloren.",
+  'stale.form': "Das wurde anderswo geändert (etwa von einem Agenten), während Sie bearbeitet haben. Speichern behält Ihre Version, Neu laden übernimmt die neue.",
+  'stale.reload': "Neu laden",
   'pmcp.where': 'Wohin',
   'pmcp.whereAgents': 'Alle Agenten (ihre eigenen Konfigurationen)',
   'pmcp.whereHub': 'Für Projekte (vom Hub verwahrt)',

@@ -473,6 +473,8 @@ async fn proxy(req: Request<Incoming>, own_port: u16, key: String, target: Targe
         return Ok(Response::from_parts(parts, Body::empty()));
     }
     let (mut parts, body) = res.into_parts();
+    // the app shares the hub's host (cookies ignore the port): it never sets the hub's cookies
+    crate::auth::strip_set_cookies(&mut parts.headers);
     if let Some(loc) = header(&parts.headers, "location").map(|l| preview_location(l, &host, port))
         && let Ok(v) = HeaderValue::from_str(&loc)
     {
@@ -676,7 +678,14 @@ mod tests {
         let app_port = app(|head, mut s| async move {
             let body = head.replace("\r\n", "|");
             let _ = s
-                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: hubness_session=planted; Path=/api\r\nSet-Cookie: own=1\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
                 .await;
         })
         .await;
@@ -687,12 +696,15 @@ mod tests {
         assert_eq!(preview_key_by_port(port).as_deref(), Some("t:1"));
 
         let pass = crate::auth::preview_pass(port);
-        let cookies = format!("Cookie: a=1; hubness_session=SECRET-SESSION; hubness_preview={pass}; b=2\r\n");
+        let cookies = format!("Cookie: a=1; hubness_session=SECRET-SESSION; hubness_preview_{port}={pass}; b=2\r\n");
         let out = ask(port, &format!("GET /assets/app.js?x=1 HTTP/1.1\r\nHost: example\r\n{cookies}Connection: close\r\n\r\n")).await;
         assert!(out.contains("GET /assets/app.js?x=1 HTTP/1.1|"), "{out}");
         assert!(out.to_lowercase().contains(&format!("|host: localhost:{app_port}|")), "{out}");
         assert!(out.to_lowercase().contains("|cookie: a=1; b=2|"), "the app's own cookies go through: {out}");
         assert!(!out.contains("SECRET-SESSION") && !out.contains(&pass), "the hub's session and the preview pass do not: {out}");
+        // and back: the app's cookies reach the browser, a cookie of the hub's name does not
+        let head = out.split("\r\n\r\n").next().unwrap_or_default().to_lowercase();
+        assert!(head.contains("set-cookie: own=1") && !head.contains("planted"), "{out}");
 
         // the same on the way to a WebSocket (the handshake is forwarded as a request)
         let ws =

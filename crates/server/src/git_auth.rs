@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use hubness_core::{
@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::db::now;
 use crate::error::{ApiResult, HttpError};
-use crate::git_providers::{js_trim, parse_remote};
+use crate::git_providers::js_trim;
 use crate::secrets;
 
 /// AAD namespace (the "project id" of `secrets::encrypt`): a row copied to another host won't decrypt.
@@ -204,6 +204,23 @@ fn secret_in(v: Option<&str>, kind: GitLoginKind) -> ApiResult<String> {
     Ok(secret.to_string())
 }
 
+/// `kv` key of a login whose author the person emptied: a check no longer fills it from the
+/// account (the same key in db/credentials.ts).
+pub(crate) fn author_cleared_key(id: &str) -> String {
+    format!("git-login.author-cleared.{id}")
+}
+
+/// The person emptied the author (or gave one again): an emptied author stays empty.
+fn set_author_cleared(db: &Connection, id: &str, cleared: bool) -> rusqlite::Result<()> {
+    let key = author_cleared_key(id);
+    if cleared {
+        db.execute("INSERT INTO kv (key, value, updated_at) VALUES (?, 'true', ?) ON CONFLICT(key) DO NOTHING", (key, now()))?;
+    } else {
+        db.execute("DELETE FROM kv WHERE key = ?", [key])?;
+    }
+    Ok(())
+}
+
 /// Make it the host's default (the previous one stops being it).
 fn make_default(db: &Connection, id: &str, host: &str) -> rusqlite::Result<()> {
     db.execute("UPDATE git_logins SET is_default = 0 WHERE host = ? AND id != ?", (host, id))?;
@@ -280,6 +297,12 @@ pub fn update(db: &Connection, data_dir: &Path, id: &str, b: &GitLoginInput) -> 
             "UPDATE git_logins SET name = ?, author_name = ?, author_email = ? WHERE id = ?",
             (&name, &author_name, &author_email, id),
         )?;
+        // an author the person emptied is not filled again by the next check
+        if !author_name.is_empty() || !author_email.is_empty() {
+            set_author_cleared(db, id, false)?;
+        } else if !row.author_name.is_empty() || !row.author_email.is_empty() {
+            set_author_cleared(db, id, true)?;
+        }
         if let Some(blob) = &blob {
             // a new login is a new question: what the last check said no longer holds
             db.execute(
@@ -300,6 +323,7 @@ pub fn delete(db: &Connection, id: &str) -> ApiResult<Vec<GitLoginInfo>> {
     if let Some(row) = get(db, id)? {
         crate::db::tx(db, || -> ApiResult<()> {
             db.execute("DELETE FROM git_logins WHERE id = ?", [id])?;
+            db.execute("DELETE FROM kv WHERE key = ?", [author_cleared_key(id)])?;
             ensure_default(db, &row.host)?;
             Ok(())
         })?;
@@ -451,9 +475,10 @@ pub fn bind_login(db: &Connection, project_id: &str, login_id: &str) -> rusqlite
 
 /// The author to write into a repository whose `origin` is on this host.
 pub fn author_for(db: &Connection, owner: Option<Owner>, host: &str) -> rusqlite::Result<Option<(String, String)>> {
+    // half an author (a name with somebody else's e-mail) is worse than none
     Ok(resolve_login(db, owner, host)?
         .login
-        .filter(|l| !l.author_name.is_empty() || !l.author_email.is_empty())
+        .filter(|l| !l.author_name.is_empty() && !l.author_email.is_empty())
         .map(|l| (l.author_name, l.author_email)))
 }
 
@@ -477,29 +502,65 @@ pub(crate) enum Pick<'a> {
     Login(Option<&'a Row>),
 }
 
+static HTTPS_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)^(https?)://(?:[^@/]+@)?([A-Za-z0-9_.-]+)(?::([0-9]+))?(?:/(.*))?$").unwrap());
+static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^127(\.[0-9]{1,3}){3}$").unwrap());
+static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)[?#].*$").unwrap());
+
+/// `localhost` and 127.x.x.x: the only hosts a login goes to over plain http (nobody listens in between).
+pub fn is_loopback(host: &str) -> bool {
+    host == "localhost" || LOOPBACK.is_match(host)
+}
+
+/// Where a login may go: an https address (http on this machine only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpsTarget {
+    pub host: String,
+    /// `host`, or `host:port` for a port that is not the scheme's own.
+    pub key: String,
+    /// The repository's path on the host, without `.git` and the slashes around it.
+    pub path: String,
+    pub https: bool,
+}
+
+/// `host` or `host:port` of an address: a port that is the scheme's own (or not a number) is left out.
+fn host_key(host: &str, port: Option<&str>, https: bool) -> String {
+    match port.and_then(|p| p.parse::<u64>().ok()) {
+        Some(p) if p != if https { 443 } else { 80 } => format!("{host}:{p}"),
+        _ => host.to_string(),
+    }
+}
+
+pub fn https_target(url: &str) -> Option<HttpsTarget> {
+    let m = HTTPS_URL.captures(js_trim(url))?;
+    let https = m[1].eq_ignore_ascii_case("https");
+    let host = m[2].to_lowercase();
+    if !https && !is_loopback(&host) {
+        return None;
+    }
+    let key = host_key(&host, m.get(3).map(|p| p.as_str()), https);
+    let path = QUERY.replace(m.get(4).map_or("", |p| p.as_str()), "");
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).to_string();
+    Some(HttpsTarget { host, key, path, https })
+}
+
 /// `-c` options and environment that make git use the stored logins for these remote
 /// URLs. The first empty `credential.helper` clears helpers from every config level
 /// (including the repository's own), so the login isn't also passed to them on
-/// `store`. Nothing is returned when no login is stored for these hosts, and git
+/// `store`. A login goes only to the address a remote names: over https (http on this machine
+/// only), to that port. Nothing is returned when no login is stored for these hosts, and git
 /// keeps the user's own helpers.
 pub(crate) fn git_auth_for(db: &Connection, data_dir: &Path, urls: &[String], pick: Pick) -> ApiResult<GitAuth> {
-    let mut hosts: Vec<String> = urls
-        .iter()
-        .filter(|u| {
-            let t = js_trim(u).to_ascii_lowercase();
-            t.starts_with("http://") || t.starts_with("https://")
-        })
-        .filter_map(|u| parse_remote(u).map(|r| r.host))
-        .filter(|h| !h.is_empty())
-        .collect();
-    hosts.sort();
-    hosts.dedup();
     let mut creds = BTreeMap::new();
     let mut keys = None;
-    for host in hosts {
+    for t in urls.iter().filter_map(|u| https_target(u)) {
+        if creds.contains_key(&t.key) {
+            continue;
+        }
         let row = match &pick {
-            Pick::Owner(o) => resolve_login(db, *o, &host)?.login,
-            Pick::Login(l) => l.filter(|l| l.host == host).cloned(),
+            Pick::Owner(o) => resolve_login(db, *o, &t.host)?.login,
+            Pick::Login(l) => l.filter(|l| l.host == t.host).cloned(),
         };
         let Some(r) = row else { continue };
         if keys.is_none() {
@@ -507,7 +568,7 @@ pub(crate) fn git_auth_for(db: &Connection, data_dir: &Path, urls: &[String], pi
         }
         // secret key rotated without the old one: behave as if nothing is stored
         if let Ok(password) = secrets::decrypt(keys.as_ref().expect("keys"), NS, &r.host, &r.secret) {
-            creds.insert(host, Login { username: r.username, password });
+            creds.insert(t.key, Login { username: r.username, password });
         }
     }
     if creds.is_empty() {
@@ -539,10 +600,69 @@ pub struct AgentAccess {
     pub context: String,
 }
 
-/// The logins an agent's turn may use: the owners' bindings marked `agents`, each host once
-/// (the first owner wins). Git gets them through `GIT_CONFIG_*` for exactly those hosts: an
-/// empty helper first clears the user's own helpers for that host, other hosts keep theirs.
+static SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\s*([A-Za-z0-9_.-]+)").unwrap());
+static URL_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:url|pushurl)\s*=\s*(.*)$").unwrap());
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s[#;].*$").unwrap());
+
+/// The remote URLs in the text of a git config file (`[remote "x"] url = …`, `pushurl = …`).
+pub fn remote_urls_in_config(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut remote = false;
+    for raw in text.split('\n') {
+        let line = js_trim(raw);
+        if let Some(m) = SECTION.captures(line) {
+            remote = m[1].eq_ignore_ascii_case("remote");
+            continue;
+        }
+        let Some(m) = URL_LINE.captures(line).filter(|_| remote) else { continue };
+        let url = COMMENT.replace(&m[1], "");
+        let url = js_trim(&url);
+        let url = url.strip_prefix('"').and_then(|u| u.strip_suffix('"')).map_or(url, js_trim);
+        if !url.is_empty() {
+            out.push(url.to_string());
+        }
+    }
+    out
+}
+
+/// The remote URLs of a repository, read from its config file without starting git (a turn's
+/// start can't wait). A linked worktree's config is its main repository's.
+pub fn repo_remote_urls(dir: &Path) -> Vec<String> {
+    let read = || -> std::io::Result<String> {
+        let mut git_dir: PathBuf = dir.join(".git");
+        if git_dir.is_file() {
+            let pointer = std::fs::read_to_string(&git_dir)?;
+            git_dir = dir.join(js_trim(pointer.trim_start_matches("gitdir:")));
+            if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+                git_dir = git_dir.join(js_trim(&common));
+            }
+        }
+        std::fs::read_to_string(git_dir.join("config"))
+    };
+    read().map(|text| remote_urls_in_config(&text)).unwrap_or_default()
+}
+
+/// The remote URLs of a project's repository (see `repo_remote_urls`).
+fn project_remote_urls(db: &Connection, project_id: &str) -> Vec<String> {
+    let path: Option<String> = db.query_row("SELECT path FROM projects WHERE id = ?", [project_id], |r| r.get(0)).optional().ok().flatten();
+    path.map(|p| repo_remote_urls(Path::new(&p))).unwrap_or_default()
+}
+
+// a repository path that can stand in a config key as it is
+static KEY_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.~%+-]+(/[A-Za-z0-9_.~%+-]+)*$").unwrap());
+
+/// The logins an agent's turn may use: the owners' bindings marked `agents`. Git gets them
+/// through `GIT_CONFIG_*`, scoped by URL: an empty helper first clears the user's own helpers
+/// for that address, other hosts keep theirs.
+/// - each host once (the first owner wins), also on the ports the projects' remotes name
+///   (git matches the port exactly);
+/// - a repository whose project uses another login for that host — or none for agents — gets
+///   its own answer for its path, so a group session pushes each member with its own login.
 pub fn agent_git_access(db: &Connection, data_dir: &Path, owners: &[Owner]) -> ApiResult<AgentAccess> {
+    let allowed = |o: Owner, host: &str| -> rusqlite::Result<Option<Row>> {
+        let r = resolve_login(db, Some(o), host)?;
+        Ok(r.login.filter(|_| r.agents && r.source != GitLoginSource::Default))
+    };
     let mut picked: Vec<(String, Row)> = vec![];
     for o in owners {
         let mut hosts: Vec<String> = bindings_of(db, *o)?.into_iter().map(|b| b.host).collect();
@@ -553,11 +673,7 @@ pub fn agent_git_access(db: &Connection, data_dir: &Path, owners: &[Owner]) -> A
             if picked.iter().any(|(h, _)| *h == host) {
                 continue;
             }
-            let r = resolve_login(db, Some(*o), &host)?;
-            if let Some(login) = r.login
-                && r.agents
-                && r.source != GitLoginSource::Default
-            {
+            if let Some(login) = allowed(*o, &host)? {
                 picked.push((host, login));
             }
         }
@@ -565,26 +681,75 @@ pub fn agent_git_access(db: &Connection, data_dir: &Path, owners: &[Owner]) -> A
     if picked.is_empty() {
         return Ok(AgentAccess::default());
     }
+    // URL scopes (what follows `https://`) and whose login answers there: hosts first, then the
+    // repositories — git lets a longer match replace a shorter one, in this order
+    let mut wide: Vec<(String, Option<Row>)> = picked.iter().map(|(h, l)| (h.clone(), Some(l.clone()))).collect();
+    let mut repos: Vec<(String, Option<Row>)> = vec![];
+    for o in owners {
+        let Owner::Project(project) = o else { continue };
+        for t in project_remote_urls(db, project).iter().filter_map(|u| https_target(u)) {
+            let Some(host) = picked.iter().find(|(h, _)| *h == t.host).map(|(_, l)| l.clone()).filter(|_| t.https) else { continue };
+            if !wide.iter().any(|(scope, _)| *scope == t.key) {
+                wide.push((t.key.clone(), Some(host.clone())));
+            }
+            let own = allowed(*o, &t.host)?;
+            if own.as_ref().is_some_and(|l| l.id == host.id) || !KEY_PATH.is_match(&t.path) {
+                continue;
+            }
+            for scope in [format!("{}/{}", t.key, t.path), format!("{}/{}.git", t.key, t.path)] {
+                if !repos.iter().any(|(s, _)| *s == scope) {
+                    repos.push((scope, own.clone()));
+                }
+            }
+        }
+    }
     let keys = secrets::keys(data_dir)?;
     let mut env = vec![];
     let mut lines = vec![];
+    // the logins already in the environment: its id and its number (`None` — it can't be decrypted)
+    let mut index: Vec<(String, Option<usize>)> = vec![];
     let mut n: i64 = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-    let mut i = 0usize;
-    for (host, login) in picked {
-        let Ok(password) = secrets::decrypt(&keys, NS, &login.host, &login.secret) else { continue };
-        env.push((format!("HUB_GIT_USER_{i}"), login.username.clone()));
-        env.push((format!("HUB_GIT_PASS_{i}"), password));
-        for value in [String::new(), agent_helper(i)] {
-            env.push((format!("GIT_CONFIG_KEY_{n}"), format!("credential.https://{host}.helper")));
+    let hosts = wide.len();
+    for (at, (scope, login)) in wide.into_iter().chain(repos).enumerate() {
+        let i = match &login {
+            None => None,
+            Some(login) => {
+                let known = index.iter().find(|(id, _)| *id == login.id).map(|(_, i)| *i);
+                let i = known.unwrap_or_else(|| {
+                    let i = secrets::decrypt(&keys, NS, &login.host, &login.secret).ok().map(|password| {
+                        let i = index.len();
+                        env.push((format!("HUB_GIT_USER_{i}"), login.username.clone()));
+                        env.push((format!("HUB_GIT_PASS_{i}"), password));
+                        i
+                    });
+                    index.push((login.id.clone(), i));
+                    i
+                });
+                // a login the secret key no longer opens: as if it were not there
+                let Some(i) = i else { continue };
+                Some(i)
+            }
+        };
+        for value in std::iter::once(String::new()).chain(i.map(agent_helper)) {
+            env.push((format!("GIT_CONFIG_KEY_{n}"), format!("credential.https://{scope}.helper")));
             env.push((format!("GIT_CONFIG_VALUE_{n}"), value));
             n += 1;
         }
-        let who = if login.account.is_empty() { &login.username } else { &login.account };
-        let name = if login.name.is_empty() { String::new() } else { format!(" ({})", login.name.replace('\n', " ")) };
-        lines.push(format!("- {host} — as `{who}`{name}"));
-        i += 1;
+        // told once per host and per repository (not per port or spelling)
+        let repo = at >= hosts;
+        if (repo && scope.ends_with(".git")) || (!repo && !picked.iter().any(|(h, _)| *h == scope)) {
+            continue;
+        }
+        lines.push(match &login {
+            Some(login) => {
+                let who = if login.account.is_empty() { &login.username } else { &login.account }.replace(['`', '\r', '\n'], "");
+                let name = if login.name.is_empty() { String::new() } else { format!(" ({})", login.name.replace('\n', " ")) };
+                format!("- {scope} — as `{who}`{name}")
+            }
+            None => format!("- {scope} — no login for agents (this repository's own choice)"),
+        });
     }
-    if i == 0 {
+    if lines.is_empty() {
         return Ok(AgentAccess::default());
     }
     env.push(("GIT_CONFIG_COUNT".into(), n.to_string()));
@@ -648,15 +813,21 @@ pub fn credential_helper(action: &str, input: &mut impl Read, output: &mut impl 
             fields.insert(&line[..i], &line[i + 1..]);
         }
     }
-    if !matches!(fields.get("protocol").copied(), Some("https" | "http")) {
+    // a login goes over https (plain http on this machine only), to the very port the hub named
+    let protocol = fields.get("protocol").copied().unwrap_or("");
+    let host = fields.get("host").copied().unwrap_or("").to_lowercase();
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (name, Some(port)),
+        _ => (host.as_str(), None),
+    };
+    if protocol != "https" && !(protocol == "http" && is_loopback(name)) {
         return Ok(());
     }
-    let host = fields.get("host").copied().unwrap_or("").to_lowercase();
-    let host = PORT.replace(&host, "");
+    let key = host_key(name, port, protocol == "https");
     // malformed: answer nothing, git reports the access error itself
     let creds: BTreeMap<String, Login> =
         std::env::var(CREDENTIALS_ENV).ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
-    if let Some(c) = creds.get(host.as_ref()) {
+    if let Some(c) = creds.get(&key) {
         write!(output, "username={}\npassword={}\n", c.username, c.password)?;
     }
     Ok(())
@@ -1012,5 +1183,180 @@ mod tests {
         assert!(out.is_empty());
         credential_helper("get", &mut "protocol=ssh\nhost=x\n".as_bytes(), &mut out).unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_login_goes_over_https_to_the_port_the_remote_names() {
+        let t = |url: &str| https_target(url).map(|t| (t.host, t.key, t.path, t.https));
+        let some = |host: &str, key: &str, path: &str, https: bool| Some((host.to_string(), key.to_string(), path.to_string(), https));
+        assert_eq!(t("https://Git.Example.com/acme/api.git"), some("git.example.com", "git.example.com", "acme/api", true));
+        assert_eq!(t("https://me@git.example.com:8443/acme/api/"), some("git.example.com", "git.example.com:8443", "acme/api", true));
+        assert_eq!(t("https://git.example.com:443/x.git").unwrap().1, "git.example.com", "the scheme's own port");
+        assert_eq!(t("http://git.example.com/acme/api.git"), None, "plain http to another machine: no login");
+        assert_eq!(t("http://127.0.0.1:3000/r.git").unwrap().1, "127.0.0.1:3000");
+        assert_eq!(t("http://localhost/r.git").unwrap().1, "localhost");
+        assert_eq!(t("git@git.example.com:acme/api.git"), None);
+
+        // the helper answers for exactly the address the hub named (one test: it reads the process environment)
+        let creds =
+            r#"{"git.example.com:8443":{"username":"alice","password":"tok3n"},"127.0.0.1:3000":{"username":"l","password":"local"}}"#;
+        // SAFETY: no other test of this crate reads or writes this variable
+        unsafe { std::env::set_var(CREDENTIALS_ENV, creds) };
+        let fill = |protocol: &str, host: &str| {
+            let mut out = vec![];
+            credential_helper("get", &mut format!("protocol={protocol}\nhost={host}\n").as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(fill("https", "git.example.com:8443"), "username=alice\npassword=tok3n\n");
+        assert_eq!(fill("https", "GIT.example.com:8443"), "username=alice\npassword=tok3n\n");
+        assert_eq!(fill("https", "git.example.com"), "", "another port of the host");
+        assert_eq!(fill("https", "git.example.com:9000"), "");
+        assert_eq!(fill("http", "git.example.com:8443"), "", "never over plain http");
+        assert_eq!(fill("https", "sub.git.example.com:8443"), "");
+        assert_eq!(fill("http", "127.0.0.1:3000"), "username=l\npassword=local\n", "this machine");
+        unsafe { std::env::remove_var(CREDENTIALS_ENV) };
+    }
+
+    #[test]
+    fn remote_urls_are_read_from_a_config_file() {
+        let text = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://git.example.com:8443/acme/api.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tpushurl = \"https://git.example.com:8443/acme/api.git\" # same\n[branch \"main\"]\n\tremote = origin\n[url \"x\"]\n\tinsteadOf = y\n";
+        assert_eq!(remote_urls_in_config(text), ["https://git.example.com:8443/acme/api.git", "https://git.example.com:8443/acme/api.git"]);
+    }
+
+    /// What git would answer for an address with the turn's variables: the scopes are matched
+    /// the way git does (host and port exactly, the path by whole segments, the longest wins).
+    fn answer(access: &AgentAccess, host: &str, path: &str) -> String {
+        let get = |k: &str| access.env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        let n: usize = get("GIT_CONFIG_COUNT").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut best: Option<(usize, String)> = None;
+        for i in 0..n {
+            let key = get(&format!("GIT_CONFIG_KEY_{i}")).unwrap();
+            let scope = key.strip_prefix("credential.https://").and_then(|k| k.strip_suffix(".helper")).unwrap();
+            let (scope_host, scope_path) = scope.split_once('/').unwrap_or((scope, ""));
+            let fits = scope_host == host && (scope_path.is_empty() || path == scope_path || path.starts_with(&format!("{scope_path}/")));
+            if fits && best.as_ref().is_none_or(|(len, _)| scope.len() >= *len) {
+                best = Some((scope.len(), get(&format!("GIT_CONFIG_VALUE_{i}")).unwrap()));
+            }
+        }
+        let helper = best.map(|(_, v)| v).unwrap_or_default();
+        (0..4).find(|i| helper == agent_helper(*i)).and_then(|i| get(&format!("HUB_GIT_PASS_{i}"))).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_agents_login_per_port_and_per_repository_of_a_group_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let login = |name: &str, secret: &str| {
+            let b = GitLoginInput {
+                host: Some("git.example.com".into()),
+                name: Some(name.into()),
+                username: Some(name.to_lowercase()),
+                kind: Some(GitLoginKind::Token),
+                secret: Some(secret.into()),
+                ..Default::default()
+            };
+            create(&db, &data, &b).unwrap().id
+        };
+        let (one, two) = (login("One", "tok-one"), login("Two", "tok-two"));
+        let project = |name: &str, remote: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/config"), format!("[remote \"origin\"]\n\turl = {remote}\n")).unwrap();
+            db.execute(
+                "INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, 't', 't')",
+                (name, name, crate::paths::to_string(&dir)),
+            )
+            .unwrap();
+            name.to_string()
+        };
+        let api = project("api", "https://git.example.com:8443/acme/api.git");
+        let web = project("web", "https://git.example.com:8443/acme/web.git");
+        let docs = project("docs", "https://git.example.com:8443/acme/docs");
+        db.execute("INSERT INTO project_groups (id, name, created_at, updated_at) VALUES ('g', 'G', 't', 't')", []).unwrap();
+        for p in [&api, &web, &docs] {
+            db.execute("INSERT INTO group_members (group_id, project_id) VALUES ('g', ?)", [p]).unwrap();
+        }
+        let bind = |project: &str, login_id: &str, agents: bool| {
+            set_bindings(&db, Owner::Project(project), &[BindingInput { login_id: login_id.into(), agents: Some(agents) }]).unwrap()
+        };
+
+        // a project session: the host's login also answers on the remote's port
+        bind(&api, &one, true);
+        let single = agent_git_access(&db, &data, &[Owner::Project(&api)]).unwrap();
+        assert_eq!(answer(&single, "git.example.com:8443", "acme/api.git"), "tok-one");
+        assert_eq!(answer(&single, "git.example.com", "acme/api.git"), "tok-one");
+        assert_eq!(answer(&single, "git.example.com:9000", "acme/api.git"), "", "a port no remote names");
+        assert_eq!(single.context.lines().filter(|l| l.starts_with("- ")).collect::<Vec<_>>(), ["- git.example.com — as `one` (One)"]);
+
+        // a group session: api pushes as One, web as Two, docs (bound, but not for agents) with nothing
+        bind(&web, &two, true);
+        bind(&docs, &two, false);
+        let owners = [Owner::Group("g"), Owner::Project(&api), Owner::Project(&web), Owner::Project(&docs)];
+        let access = agent_git_access(&db, &data, &owners).unwrap();
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/api.git"), "tok-one");
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/web.git"), "tok-two");
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/web"), "tok-two");
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/web/info/refs"), "tok-two");
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/docs"), "", "its own binding is not for agents");
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/docs.git"), "");
+        assert_eq!(answer(&access, "git.example.com:8443", "acme/other.git"), "tok-one", "the rest of the host: the first owner's login");
+        assert!(access.context.contains("\n- git.example.com:8443/acme/web — as `two` (Two)"));
+        assert!(access.context.contains("\n- git.example.com:8443/acme/docs — no login for agents"));
+        let config: String = access.env.iter().filter(|(k, _)| k.starts_with("GIT_CONFIG_")).map(|(_, v)| v.as_str()).collect();
+        assert!(!config.contains("tok-"), "the secrets are only in their own variables");
+        // the same keys, in the same order, as git-auth.ts gives (hosts, their ports, then the repositories)
+        let keys: Vec<&str> = access.env.iter().filter(|(k, _)| k.starts_with("GIT_CONFIG_KEY_")).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "credential.https://git.example.com.helper",
+                "credential.https://git.example.com.helper",
+                "credential.https://git.example.com:8443.helper",
+                "credential.https://git.example.com:8443.helper",
+                "credential.https://git.example.com:8443/acme/web.helper",
+                "credential.https://git.example.com:8443/acme/web.helper",
+                "credential.https://git.example.com:8443/acme/web.git.helper",
+                "credential.https://git.example.com:8443/acme/web.git.helper",
+                "credential.https://git.example.com:8443/acme/docs.helper",
+                "credential.https://git.example.com:8443/acme/docs.git.helper",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_emptied_author_is_remembered_until_one_is_given_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let b = GitLoginInput {
+            host: Some("github.com".into()),
+            username: Some("me".into()),
+            kind: Some(GitLoginKind::Token),
+            secret: Some("ghp".into()),
+            author_name: Some("Me".into()),
+            author_email: Some("me@example.com".into()),
+            ..Default::default()
+        };
+        let id = create(&db, tmp.path(), &b).unwrap().id;
+        let cleared =
+            || db.query_row("SELECT COUNT(*) FROM kv WHERE key = ?", [author_cleared_key(&id)], |r| r.get::<_, i64>(0)).unwrap() == 1;
+        let author = |name: &str, email: &str| GitLoginInput {
+            author_name: Some(name.into()),
+            author_email: Some(email.into()),
+            ..Default::default()
+        };
+        assert!(!cleared());
+        update(&db, tmp.path(), &id, &author("", "")).unwrap();
+        assert!(cleared(), "emptied by the person");
+        update(&db, tmp.path(), &id, &GitLoginInput { name: Some("Home".into()), ..author("", "") }).unwrap();
+        assert!(cleared(), "the form saved again as it is");
+        update(&db, tmp.path(), &id, &author("Me", "me@example.com")).unwrap();
+        assert!(!cleared());
+        update(&db, tmp.path(), &id, &author("", "")).unwrap();
+        delete(&db, &id).unwrap();
+        assert!(!cleared(), "gone with the login");
     }
 }

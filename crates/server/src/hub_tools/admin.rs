@@ -3,10 +3,11 @@
 //! new empty repository, a clone, a group and who is in it. Changes go through the same approval
 //! card (`super::ask`).
 
-use hubness_core::{HubActionInfo, HubToolResult, PermissionMode, Project, ProjectGroup};
+use hubness_core::{HubActionDetail, HubActionInfo, HubToolResult, PermissionMode, Project, ProjectGroup};
 use serde_json::{Value, json};
 
-use super::{Args, Run, Values, Work, ask, db_work, str_prop};
+use super::text::{self, MAX_CARD_TEXT, cut_note, details_or_none, line_diff, mask_url, one_line, text_line, utf16_len};
+use super::{Args, AskOptions, Run, Values, Work, ask, db_work, str_prop, to, waiting_of};
 use crate::agents::AGENTS;
 use crate::catalog::{self, GroupFields};
 use crate::db::groups;
@@ -184,12 +185,8 @@ fn list(v: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-/// Lines joined into one (`\s*\n\s*` → one space), like the TS `oneLine`.
-fn one_line(t: &str) -> String {
-    t.split('\n').map(str::trim).collect::<Vec<_>>().join(" ").trim().to_string()
-}
-
-/// One line of at most `n` characters (… when cut), "(empty)" for nothing.
+/// One line of at most `n` characters for an answer the agent reads (… when cut), "(empty)"
+/// for nothing.
 fn short(t: &str, n: usize) -> String {
     let one = one_line(t);
     if one.chars().count() > n {
@@ -199,6 +196,28 @@ fn short(t: &str, n: usize) -> String {
     } else {
         one
     }
+}
+
+fn bad<T>(message: impl Into<String>) -> ApiResult<T> {
+    Err(HttpError::bad_request(message))
+}
+
+const INSTRUCTIONS_MAX: usize = 20_000;
+/// Imports of one session that may wait for an answer at once: each holds a clone of a repository.
+const MAX_IMPORTS_WAITING: usize = 2;
+/// The SKILL.md files an import card shows in full; the rest are named.
+const MAX_IMPORT_SHOWN: usize = 10;
+
+/// A text the card must show whole: one too long for it is refused, never approved unseen.
+fn card_text(field: &str, text: &str) -> ApiResult<()> {
+    if utf16_len(text) > MAX_CARD_TEXT {
+        return bad(format!("{field}: at most {MAX_CARD_TEXT} characters through this tool (the person can edit a longer one in the hub)"));
+    }
+    Ok(())
+}
+
+fn skill_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// By id, else by exact name, else the first by name in any case.
@@ -237,16 +256,33 @@ fn agent_of(v: Option<&Value>) -> ApiResult<String> {
         .ok_or_else(|| HttpError::bad_request(format!("agent: one of {}", AGENTS.iter().map(|a| a.kind()).collect::<Vec<_>>().join(", "))))
 }
 
+/// The agents named (each once), or every agent.
 fn agents_of(v: Option<&Value>) -> ApiResult<Vec<String>> {
     let given = list(v);
     if given.is_empty() {
         return Ok(AGENTS.iter().map(|a| a.kind().to_string()).collect());
     }
-    given.iter().map(|k| agent_of(Some(&Value::String(k.clone())))).collect()
+    let mut out: Vec<String> = vec![];
+    for k in &given {
+        let kind = agent_of(Some(&Value::String(k.clone())))?;
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    Ok(out)
 }
 
-fn info(action: &str, title: String, lines: Vec<String>) -> HubActionInfo {
-    HubActionInfo { action: action.into(), title, lines, remembered: None, fields: None }
+fn info(action: &str, title: String, lines: Vec<String>, details: Vec<HubActionDetail>) -> HubActionInfo {
+    HubActionInfo { action: action.into(), title, lines, details: details_or_none(details), ..Default::default() }
+}
+
+/// A card that is asked every time: "for this session" is not offered.
+fn once(info: HubActionInfo) -> HubActionInfo {
+    HubActionInfo { once: Some(true), ..info }
+}
+
+fn detail(label: impl Into<String>, text: impl Into<String>) -> HubActionDetail {
+    HubActionDetail { label: label.into(), text: text.into(), diff: None }
 }
 
 /// A change that needs the whole state (async work, the data folder).
@@ -259,6 +295,17 @@ where
 }
 
 const MODES: [&str; 4] = ["ask", "acceptEdits", "bypass", "plan"];
+
+fn import_dir(data_dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    data_dir.join("tmp").join("skill-imports").join(id)
+}
+
+/// The ids of projects, sorted, for a "for this session" key.
+fn ids(ps: &[Project]) -> String {
+    let mut l: Vec<&str> = ps.iter().map(|p| p.id.as_str()).collect();
+    l.sort_unstable();
+    l.join(",")
+}
 
 // ---------- the calls ----------
 
@@ -292,22 +339,30 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
             let session = a.get("sessionInstructions").and_then(Value::as_str).map(str::to_string);
             let default = a.get("defaultInstructions").and_then(Value::as_str).map(str::to_string);
             let mut lines = vec![];
+            let mut details = vec![];
             if !mode.is_empty() {
                 lines.push(format!("new sessions start in: {mode}"));
             }
             if let Some(t) = &session {
-                lines.push(format!("instructions for every session: {}", short(t, 300)));
+                lines.push(text_line("instructions for every session", t, &mut details));
             }
             if let Some(t) = &default {
-                lines.push(format!("instructions new projects start with: {}", short(t, 300)));
+                lines.push(text_line("instructions new projects start with", t, &mut details));
             }
             if lines.is_empty() {
                 return Ok(Some(HubToolResult::error(
                     "Nothing to change: give defaultPermission, sessionInstructions or defaultInstructions.",
                 )));
             }
+            // everything is checked before the person is asked: an allowed change is made whole, or not at all
             if !mode.is_empty() && !MODES.contains(&mode.as_str()) {
                 return Ok(Some(HubToolResult::error("defaultPermission: ask, acceptEdits, bypass or plan")));
+            }
+            if session.as_ref().is_some_and(|t| utf16_len(t) > INSTRUCTIONS_MAX) {
+                return bad(format!("sessionInstructions: at most {INSTRUCTIONS_MAX} characters"));
+            }
+            if default.as_ref().is_some_and(|t| utf16_len(t) > INSTRUCTIONS_MAX) {
+                return bad(format!("defaultInstructions: at most {INSTRUCTIONS_MAX} characters"));
             }
             let run = db_work(move |db, _| {
                 if let Some(m) = PermissionMode::parse(&mode) {
@@ -321,7 +376,8 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                 }
                 Ok("The hub's settings are changed: new sessions get them.".into())
             });
-            ask(state, session_id, info("settings.update", "Change the hub's settings".into(), lines), run).await
+            // the permission mode of every new session, the instructions every session reads: asked each time
+            ask(state, session_id, once(info("settings.update", "Change the hub's settings".into(), lines, details)), run, to("")).await
         }
         "hub_skills" => {
             let skill = s(a.get("skill"));
@@ -352,23 +408,46 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
         }
         "hub_skill_create" => {
             let name = s(a.get("name"));
+            if !skill_name_ok(&name) {
+                return bad("name: letters, digits, - and _ only (at most 64)");
+            }
+            let description = s(a.get("description"));
+            if description.is_empty() {
+                return bad("description: say when the agent should use the skill");
+            }
+            if description.chars().count() > 1024 {
+                return bad("description: at most 1024 characters");
+            }
             let agents = agents_of(a.get("agents"))?;
             let body = a.get("body").and_then(Value::as_str).unwrap_or("").to_string();
-            let description = s(a.get("description"));
+            card_text("body", &body)?;
             let lines = vec![
-                short(&description, 300),
+                cut_note(&description, text::LINE_MAX),
                 format!("for: {}", agents.join(", ")),
                 format!("{} lines of instructions", body.split('\n').count()),
             ];
+            // the file as it is written, whole: every session of those agents may read it
+            let details = vec![detail(format!("{name}/SKILL.md"), extensions::hub_skill_markdown(&name, &description, &body))];
             let title = format!("Write the skill {name}");
+            let target = name.clone();
             let run = db_work(move |_, cfg| {
                 extensions::hub_skill_create(&cfg.data_dir, &name, &description, &body, &agents)?;
                 Ok(format!("Wrote the skill {name} for {}: new sessions of those agents have it.", agents.join(", ")))
             });
-            ask(state, session_id, info("skill.create", title, lines), run).await
+            ask(state, session_id, once(info("skill.create", title, lines, details)), run, to(target)).await
         }
         "hub_skill_import" => {
-            let preview = extensions::hub_skill_import_preview(&state.config().data_dir, &s(a.get("url"))).await?;
+            let agents = agents_of(a.get("agents"))?;
+            // each import waiting for an answer holds a clone: a session may keep only a few
+            if waiting_of(session_id, "skill.import") >= MAX_IMPORTS_WAITING {
+                return Err(HttpError::new(
+                    429,
+                    "Earlier skill imports of this session still wait for the person: they are answered first.",
+                ));
+            }
+            let data_dir = state.config().data_dir.clone();
+            let preview = extensions::hub_skill_import_preview(&data_dir, &s(a.get("url"))).await?;
+            let dir = import_dir(&data_dir, &preview.id);
             let wanted = list(a.get("skills"));
             let chosen: Vec<_> = if wanted.is_empty() {
                 preview.skills.clone()
@@ -376,6 +455,7 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                 preview.skills.iter().filter(|k| wanted.contains(&k.name)).cloned().collect()
             };
             if chosen.is_empty() {
+                let _ = std::fs::remove_dir_all(&dir);
                 let named = if wanted.is_empty() { String::new() } else { format!(" named {}", wanted.join(", ")) };
                 let found = preview.skills.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ");
                 return Ok(Some(HubToolResult::error(format!(
@@ -383,10 +463,30 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                     if found.is_empty() { "none" } else { &found }
                 ))));
             }
-            let agents = agents_of(a.get("agents"))?;
-            let mut lines = vec![preview.url.clone()];
-            lines.extend(chosen.iter().map(|k| format!("{} — {}", k.name, short(&k.description, 160))));
+            let mut lines = vec![mask_url(&preview.url)];
+            lines.extend(chosen.iter().map(|k| format!("{} — {}", k.name, cut_note(&k.description, 160))));
             lines.push(format!("for: {}", agents.join(", ")));
+            // what the agents will read, whole (the first skills; the rest are named, and can be imported by name to be read)
+            let details: Vec<HubActionDetail> = chosen
+                .iter()
+                .take(MAX_IMPORT_SHOWN)
+                .map(|k| {
+                    let text = std::fs::read_to_string(dir.join("repo").join(&k.path).join("SKILL.md")).unwrap_or_default();
+                    let len = utf16_len(&text);
+                    if len > MAX_CARD_TEXT {
+                        let units: Vec<u16> = text.encode_utf16().take(MAX_CARD_TEXT).collect();
+                        detail(format!("{}/SKILL.md ({MAX_CARD_TEXT} of {len} characters)", k.name), String::from_utf16_lossy(&units))
+                    } else {
+                        detail(format!("{}/SKILL.md", k.name), text)
+                    }
+                })
+                .collect();
+            if chosen.len() > MAX_IMPORT_SHOWN {
+                lines.push(format!(
+                    "SKILL.md of the first {MAX_IMPORT_SHOWN} is below; {} more are not shown",
+                    chosen.len() - MAX_IMPORT_SHOWN
+                ));
+            }
             let names: Vec<String> = chosen.iter().map(|k| k.name.clone()).collect();
             let title = format!("Import {} skill(s)", names.len());
             let id = preview.id.clone();
@@ -394,22 +494,39 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                 extensions::hub_skill_import(&cfg.data_dir, &id, &names, &agents)?;
                 Ok(format!("Imported {} for {}.", names.join(", "), agents.join(", ")))
             });
-            ask(state, session_id, info("skill.import", title, lines), run).await
+            let opts = AskOptions {
+                target: preview.url.clone(),
+                drop: Some(Box::new(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                })),
+            };
+            ask(state, session_id, once(info("skill.import", title, lines, details)), run, opts).await
         }
         "hub_skill_connect" => {
             let name = s(a.get("skill"));
+            if !skill_name_ok(&name) {
+                return bad("name: letters, digits, - and _ only (at most 64)");
+            }
             let kind = agent_of(a.get("agent"))?;
             let remove = a.get("remove") == Some(&Value::Bool(true));
+            let m = extensions::hub_skills();
+            let Some(row) = m.skills.iter().find(|k| k.name == name) else {
+                return Err(HttpError::not_found("Skill not found"));
+            };
+            if remove && row.agents.get(&kind).copied().flatten().is_none() {
+                return Err(HttpError::not_found("This agent does not have the skill"));
+            }
             let (action, title) = if remove {
                 ("skill.disconnect", format!("Take the skill {name} away from {kind}"))
             } else {
                 ("skill.connect", format!("Give the skill {name} to {kind}"))
             };
+            let target = format!("{kind} {name}");
             let run = db_work(move |_, cfg| {
                 extensions::hub_skill_connect(&cfg.data_dir, &name, &kind, remove)?;
                 Ok(if remove { format!("{kind} no longer has {name}.") } else { format!("{kind} has {name} now.") })
             });
-            ask(state, session_id, info(action, title, vec![]), run).await
+            ask(state, session_id, info(action, title, vec![], vec![]), run, to(target)).await
         }
         "hub_rules" => {
             let kind = agent_of(a.get("agent"))?;
@@ -433,7 +550,11 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
             let kind = agent_of(a.get("agent"))?;
             let path = s(a.get("path"));
             let content = a.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+            card_text("content", &content)?;
             let now = extensions::hub_read_rules(&kind, &path)?;
+            if now.exists && now.content == content {
+                return Ok(Some(HubToolResult::text(format!("{path} already has this content: nothing to change."))));
+            }
             let n = content.split('\n').count();
             let lines = vec![
                 path.clone(),
@@ -443,69 +564,98 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                     format!("new file, {n} lines")
                 },
             ];
+            // what changes in the file, line by line (a new file: all of it): every session of that agent reads it
+            let diff = if now.exists { line_diff(&now.content, &content) } else { String::new() };
+            let details = vec![if diff.is_empty() {
+                detail(if now.exists { "New content" } else { "Content" }, content.clone())
+            } else {
+                HubActionDetail { label: "Changes".into(), text: diff, diff: Some(true) }
+            }];
             let title = format!("Rewrite the rules file of {kind}");
+            let target = path.clone();
             let run = db_work(move |_, _| {
                 extensions::hub_save_rules(&kind, &path, &content)?;
                 Ok(format!("Wrote {path}: new {kind} sessions read it."))
             });
-            ask(state, session_id, info("rules.write", title, lines), run).await
+            ask(state, session_id, once(info("rules.write", title, lines, details)), run, to(target)).await
         }
         "hub_project_create" => {
             let name = s(a.get("name"));
+            // (what is left of the name as a folder: letters, digits and _ at least)
+            if !name.chars().any(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return bad("Name is required");
+            }
             let group_ref = s(a.get("group"));
             let group = if group_ref.is_empty() { None } else { Some(pick_group(&groups::list(&*state.db()?)?, &group_ref)?) };
             let lines = group.as_ref().map(|g| vec![format!("in the group {}", g.name)]).unwrap_or_default();
-            let title = format!("Create the project {name}");
+            let title = format!("Create the project {}", cut_note(&name, 120));
             let group_id = group.map(|g| g.id);
+            let target = format!("{} {name}", group_id.as_deref().unwrap_or("-"));
             let run = state_work(move |st| async move {
                 let p = catalog::create_repo(&st, Some(&name), group_id.as_deref()).await?;
                 Ok(format!("Created the project {} ({}).", p.name, p.path))
             });
-            ask(state, session_id, info("project.create", title, lines), run).await
+            ask(state, session_id, info("project.create", title, lines, vec![]), run, to(target)).await
         }
         "hub_project_clone" => {
             let url = s(a.get("url"));
+            if !crate::git_providers::is_clone_url(&url) {
+                return bad("Use an https://, ssh:// or git@host:path repository URL");
+            }
             let name = s(a.get("name"));
             let group_ref = s(a.get("group"));
             let group = if group_ref.is_empty() { None } else { Some(pick_group(&groups::list(&*state.db()?)?, &group_ref)?) };
-            let mut lines = vec![url.clone()];
+            let mut lines = vec![mask_url(&url)];
             if !name.is_empty() {
-                lines.push(format!("folder: {name}"));
+                lines.push(format!("folder: {}", cut_note(&name, 120)));
             }
             if let Some(g) = &group {
                 lines.push(format!("in the group {}", g.name));
             }
             let group_id = group.map(|g| g.id);
+            let target = format!("{} {name} {url}", group_id.as_deref().unwrap_or("-"));
             let run = state_work(move |st| async move {
                 let name = (!name.is_empty()).then_some(name);
                 let job = catalog::clone_repo(&st, &url, name.as_deref(), group_id.as_deref(), None, &crate::runs::TermSize::default())?;
                 Ok(format!("Cloning ({}): the project appears when it finishes — hub_projects shows it.", job.title))
             });
-            ask(state, session_id, info("project.clone", "Clone a repository as a new project".into(), lines), run).await
+            ask(state, session_id, info("project.clone", "Clone a repository as a new project".into(), lines, vec![]), run, to(target))
+                .await
         }
         "hub_group_create" => {
             let name = s(a.get("name"));
+            if name.is_empty() {
+                return bad("Name is required");
+            }
+            if utf16_len(&name) > 120 {
+                return bad("name is too long (max 120)");
+            }
             let description = s(a.get("description"));
+            if utf16_len(&description) > 4000 {
+                return bad("description is too long (max 4000)");
+            }
             let all = catalog::list_projects(&*state.db()?)?;
             let members = list(a.get("projects")).iter().map(|p| pick_project(&all, p)).collect::<ApiResult<Vec<_>>>()?;
             let mut lines = vec![];
+            let mut details = vec![];
             if !description.is_empty() {
-                lines.push(short(&description, 300));
+                lines.push(text_line("Description", &description, &mut details));
             }
             if !members.is_empty() {
                 lines.push(format!("projects: {}", members.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
             }
             let title = format!("Create the group {name}");
-            let ids: Vec<String> = members.into_iter().map(|p| p.id).collect();
+            let target = format!("{name} {}", ids(&members));
+            let project_ids: Vec<String> = members.into_iter().map(|p| p.id).collect();
             let run = db_work(move |db, cfg| {
                 let g = catalog::create_group(
                     db,
                     cfg,
-                    GroupFields { name: Some(name), description: Some(description), project_ids: Some(ids), ..Default::default() },
+                    GroupFields { name: Some(name), description: Some(description), project_ids: Some(project_ids), ..Default::default() },
                 )?;
                 Ok(format!("Created the group {}.", g.group.name))
             });
-            ask(state, session_id, info("group.create", title, lines), run).await
+            ask(state, session_id, info("group.create", title, lines, details), run, to(target)).await
         }
         "hub_group_members" => {
             let (g, all) = {
@@ -526,6 +676,8 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                 lines.push(format!("take out: {}", names(&remove)));
             }
             let title = format!("Change who is in the group {}", g.name);
+            // a group session sees every project of the group: the very same projects only are remembered
+            let target = format!("{} +{} -{}", g.id, ids(&add), ids(&remove));
             let run = db_work(move |db, cfg| {
                 let now = groups::get(db, &g.id)?.unwrap_or(g);
                 let mut ids: Vec<String> = vec![];
@@ -543,7 +695,7 @@ pub(super) async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: 
                 let members = r.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
                 Ok(format!("The group {} has {} now.", r.group.name, if members.is_empty() { "no projects" } else { &members }))
             });
-            ask(state, session_id, info("group.members", title, lines), run).await
+            ask(state, session_id, info("group.members", title, lines, vec![]), run, to(target)).await
         }
         _ => return Ok(None),
     };

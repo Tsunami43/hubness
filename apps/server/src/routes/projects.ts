@@ -29,7 +29,7 @@ import {
   updateProject,
 } from '../catalog.ts';
 import { createManifest, manifestResponse } from '../manifest.ts';
-import { stopProjectProcesses } from '../runs.ts';
+import { composeStopsDone, stopProjectProcesses } from '../runs.ts';
 import { stopContainer } from '../environments.ts';
 import { createGitLogin, deleteGitLogin, ghLogin, gitLoginInfo, gitLoginsOf, listGitLogins, setGitLoginBindings, updateGitLogin } from '../git-auth.ts';
 import { checkGitLogin, gitLoginAvatar } from '../git-login-check.ts';
@@ -37,7 +37,7 @@ import { remoteHosts, syncAuthor } from '../git.ts';
 import { createMcpServer, deleteMcpServer, listMcpServers, mcpBindings, setMcpBindings, updateMcpServer } from '../project-mcp.ts';
 import { createSsh, deleteSsh, listSsh, setSshBindings, SshBindings, sshBindings, SshCreate, SshPatch, testSsh, updateSsh } from '../ssh.ts';
 import { HttpError } from '../errors.ts';
-import { isActive, stopSession } from '../runtime.ts';
+import { isActive, removeSessionLog, stopSession } from '../runtime.ts';
 import { parseBody, PermissionModeSchema, shortText, TermSizeSchema } from './http.ts';
 
 /** Projects and groups, hub settings, the project manifest, git logins per host. */
@@ -71,7 +71,7 @@ const GitLoginNew = z.object({
   isDefault: z.boolean().optional(),
 });
 const GitLoginPatch = GitLoginNew.partial();
-const GitLoginBindings = z.object({ bindings: z.array(z.object({ loginId: z.string(), agents: z.boolean().optional() })).max(100) });
+const GitLoginBindings = z.object({ bindings: z.array(z.object({ loginId: z.string(), agents: z.boolean().nullish() })).max(100) });
 const GhLogin = TermSizeSchema.extend({ host: z.string(), loginId: z.string().optional() });
 // lengths and name rules are checked by project-mcp with specific messages
 const McpValues = z.record(z.string(), z.string().nullable());
@@ -114,10 +114,15 @@ projectRoutes.delete('/projects/:id', async (c) => {
   if (dir && c.req.query('confirm') !== basename(dir)) throw new HttpError(400, 'confirm must be the name of the project folder');
   stopProjectProcesses(id);
   // agents that only linger after their answer (background tasks) go with the project
-  for (const s of sessions.list({ projectId: id, archived: 'all' })) stopSession(s.id);
+  const gone = sessions.list({ projectId: id, archived: 'all' });
+  for (const s of gone) stopSession(s.id);
   await stopContainer(id);
+  // a compose stop reads its file from the folder: let it end before the folder goes
+  if (dir) await composeStopsDone(id);
   if (dir) deleteFolder(dir);
   removeProject(id, isActive);
+  // the sessions went with the project: so does their raw agent output
+  for (const s of gone) removeSessionLog(s.id);
   return c.json({ ok: true, deleted: dir });
 });
 
@@ -144,7 +149,10 @@ projectRoutes.delete('/groups/:id', (c) => {
   // read before the group's sessions are gone; agents lingering after their answer go with it
   const lingering = sessions.list({ groupId: id, archived: 'all' });
   deleteGroup(id, isActive);
-  for (const s of lingering) stopSession(s.id);
+  for (const s of lingering) {
+    stopSession(s.id);
+    removeSessionLog(s.id);
+  }
   return c.json({ ok: true });
 });
 /** Aggregated context the agent will receive in a group session (preview). */

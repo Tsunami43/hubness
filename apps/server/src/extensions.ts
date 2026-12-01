@@ -1,5 +1,5 @@
-import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
 import type {
   CommandInfo,
   ExtensionCreateInput,
@@ -131,6 +131,30 @@ const isDir = (p: string) => {
   }
 };
 
+/** The real path of `path`, or of its nearest folder that exists (a file not written yet). */
+function realOf(path: string): string | null {
+  for (let p = path; ; p = dirname(p)) {
+    try {
+      return realpathSync(p);
+    } catch {
+      if (dirname(p) === p) return null;
+    }
+  }
+}
+
+/**
+ * Whether `path` really lies in the project folder. A repository can carry symlinks
+ * (`.claude/agents/x.md -> ~/.bashrc`): what leads out of the project is neither listed nor written.
+ */
+function inProject(root: string, path: string): boolean {
+  const base = realOf(root);
+  const real = realOf(path);
+  return Boolean(base && real) && (real === base || real!.startsWith(base + sep));
+}
+
+/** The files of a subagent / command folder the hub may show and change: all of a user folder, of a project one those inside the project. */
+const allowed = (d: ExtensionDir, root: string | null) => (path: string) => d.scope !== 'project' || !root || inProject(root, path);
+
 function skillsIn({ dir, scope }: ExtensionDir): SkillInfo[] {
   return names(dir).flatMap((n) => {
     const path = join(dir, n, 'SKILL.md');
@@ -140,27 +164,31 @@ function skillsIn({ dir, scope }: ExtensionDir): SkillInfo[] {
   });
 }
 
-function agentsIn({ dir, scope }: ExtensionDir): SubagentInfo[] {
+function agentsIn(d: ExtensionDir, root: string | null): SubagentInfo[] {
+  const { dir, scope } = d;
+  const ok = allowed(d, root);
   return names(dir).flatMap((n) => {
     const path = join(dir, n);
-    if (!n.endsWith('.md') || !isFile(path)) return [];
+    if (!n.endsWith('.md') || !isFile(path) || !ok(path)) return [];
     const { fields } = parseFrontmatter(readHead(path));
     return [{ name: fields.name || n.slice(0, -3), description: cut(fields.description ?? '', 1000), model: fields.model || null, path, scope }];
   });
 }
 
-function commandsIn({ dir, scope }: ExtensionDir): CommandInfo[] {
+function commandsIn(d: ExtensionDir, root: string | null): CommandInfo[] {
+  const { dir, scope } = d;
+  const ok = allowed(d, root);
   const one = (path: string, name: string): CommandInfo => {
     const { fields, body } = parseFrontmatter(readHead(path));
     return { name, description: cut(fields.description || firstLine(body), 1000), path, scope };
   };
   return names(dir).flatMap((n) => {
     const path = join(dir, n);
-    if (n.endsWith('.md') && isFile(path)) return [one(path, n.slice(0, -3))];
+    if (n.endsWith('.md') && isFile(path)) return ok(path) ? [one(path, n.slice(0, -3))] : [];
     // a sub-folder is a namespace: frontend/review.md → frontend:review
     if (isDir(path))
       return names(path)
-        .filter((m) => m.endsWith('.md') && isFile(join(path, m)))
+        .filter((m) => m.endsWith('.md') && isFile(join(path, m)) && ok(join(path, m)))
         .map((m) => one(join(path, m), `${n}:${m.slice(0, -3)}`));
     return [];
   });
@@ -206,8 +234,8 @@ export function extensionsOf(kind: string, projectDir: string | null): HarnessEx
     kind,
     skills: [...layout.skills, ...(more.skills ?? [])].flatMap(skillsIn),
     rules: rulesOf(layout),
-    agents: [...layout.agents.flatMap(agentsIn), ...(more.agents ?? [])],
-    commands: layout.commands.flatMap(commandsIn),
+    agents: [...layout.agents.flatMap((d) => agentsIn(d, projectDir)), ...(more.agents ?? [])],
+    commands: layout.commands.flatMap((d) => commandsIn(d, projectDir)),
     plugins: more.plugins ?? [],
   };
 }
@@ -268,8 +296,15 @@ function toTrash(path: string, kind: string): void {
   }
 }
 
-/** A frontmatter value: JSON-quoted (valid YAML) unless it is plain enough as is. */
-const yamlValue = (v: string) => (/^[A-Za-z0-9_-][A-Za-z0-9 _./-]*$/.test(v) && !v.endsWith(' ') ? v : JSON.stringify(v));
+/** Plain words YAML reads as something else than the string (null, booleans in both YAML versions, numbers). */
+const YAML_WORD = /^(null|true|false|yes|no|on|off|y|n|nan|inf|infinity)$/i;
+
+/**
+ * A frontmatter value: plain only when YAML reads it back as the same string — it starts with a
+ * letter (a leading `-` opens a list, a digit may be a number or a date) and is no YAML word;
+ * JSON-quoted (valid YAML) otherwise. `yaml_value` in items.rs is the same.
+ */
+export const yamlValue = (v: string) => (/^[A-Za-z][A-Za-z0-9 _./-]*$/.test(v) && !v.endsWith(' ') && !YAML_WORD.test(v) ? v : JSON.stringify(v));
 
 /**
  * A new subagent or command: `<name>.md` with frontmatter in the target folder of `scope` of
@@ -285,13 +320,18 @@ export function createItem(type: 'agents' | 'commands', input: ExtensionCreateIn
   if (input.scope === 'project' && !projectDir) throw new HttpError(400, 'Pick a project for a project subagent or command');
   if (!input.agents.length) throw new HttpError(400, 'Pick at least one agent');
   const what = type === 'agents' ? 'subagents' : 'commands';
+  // every file in the way is named: `replace` swaps them all
+  const taken: { label: string; file: string }[] = [];
   const files = [...new Set(input.agents)].map((kind) => {
     const agent = agentOr404(kind);
     const layout = layoutOf(agent.kind, projectDir);
     const dir = targetDir(layout[type], input.scope);
     if (!dir) throw new HttpError(400, `${agent.label} has no ${input.scope === 'project' ? 'project ' : ''}${what}`);
     const file = join(dir, `${name}.md`);
-    if (existsSync(file) && !input.replace) throw new HttpError(409, `${agent.label} already has “${name}” (${file}) — pass replace to swap it (the old one goes to the hub trash)`);
+    // a project's folder may be a symlink out of the project (a cloned repository): nothing is written through it
+    if (input.scope === 'project' && projectDir && !inProject(projectDir, dir))
+      throw new HttpError(409, `${dir} leads out of the project folder — the hub does not write there`);
+    if (existsSync(file) && !input.replace) taken.push({ label: agent.label, file });
     const fields: [string, string][] =
       type === 'commands'
         ? input.description.trim()
@@ -310,6 +350,9 @@ export function createItem(type: 'agents' | 'commands', input: ExtensionCreateIn
     const text = `${head}${input.body.trim()}\n`;
     return { kind: agent.kind, file, text };
   });
+  if (taken.length === 1) throw new HttpError(409, `${taken[0]!.label} already has “${name}” (${taken[0]!.file}) — pass replace to swap it (the old one goes to the hub trash)`);
+  if (taken.length)
+    throw new HttpError(409, `${taken.map((x) => x.label).join(', ')} already have “${name}” (${taken.map((x) => x.file).join(', ')}) — pass replace to swap them (the old ones go to the hub trash)`);
   for (const f of files) {
     if (existsSync(f.file)) toTrash(f.file, f.kind);
     writeConfig(f.file, f.text, false);

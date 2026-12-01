@@ -14,7 +14,8 @@ import { tailscaleHosts } from './tailscale.ts';
 /** The name of a Host header: lower case, without the port, the IPv6 brackets or a final dot. */
 export function hostName(host: string): string {
   const h = host.trim().toLowerCase();
-  const name = h.startsWith('[') ? h.slice(1, h.indexOf(']')) : h.replace(/:\d*$/, '');
+  // brackets that never close are no address
+  const name = h.startsWith('[') ? (h.includes(']') ? h.slice(1, h.indexOf(']')) : '') : h.replace(/:\d*$/, '');
   return name.replace(/\.$/, '');
 }
 

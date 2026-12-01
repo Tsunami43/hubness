@@ -270,6 +270,8 @@ export const en = {
   'ap.hub': 'The agent asks to change the hub',
   'ap.allowSession': 'Allow for this session',
   'ap.hubValues': 'Sent with your answer to the hub only: the agent doesn\'t see them.',
+  'ap.hubLines': 'lines: {n}',
+  'ap.hubOnce': 'Asked every time: it changes what every agent reads or may do.',
 
   // projects
   'projects.title': 'Projects',
@@ -1036,7 +1038,12 @@ export const en = {
   'pmcp.title': 'For projects (kept by the hub)',
   'pmcp.unbind': 'Detach',
   'pmcp.value': 'Value',
-  'pmcp.valuesHint': 'Values are stored encrypted on the server and never shown again; agent sessions get them for their turns.',
+  'pmcp.valuesHint': 'Values are stored encrypted on the server and never shown again; agent sessions get them for their turns. The command, its arguments and the URL are stored as written and shown: keep tokens in variables or headers, not there.',
+  'pmcp.nameTaken': "The hub already keeps a server with this name: choose another name",
+  'pmcp.varName': "NAME",
+  'stale.list': "This was changed elsewhere (by an agent, for example) while you were editing. Reload to see it; your unsaved edits here will be dropped.",
+  'stale.form': "This was changed elsewhere (by an agent, for example) while you were editing. Save keeps your version; Reload takes the new one.",
+  'stale.reload': "Reload",
   'pmcp.where': 'Where to add',
   'pmcp.whereAgents': 'Every agent (their own configs)',
   'pmcp.whereHub': 'For projects (kept by the hub)',

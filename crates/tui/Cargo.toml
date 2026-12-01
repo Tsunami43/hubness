@@ -22,4 +22,5 @@ syntect.workspace = true
 two-face.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tui-term.workspace = true
+unicode-width.workspace = true
 vt100.workspace = true

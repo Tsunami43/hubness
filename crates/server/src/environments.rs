@@ -99,9 +99,8 @@ fn uid() -> u32 {
 }
 
 /// What to hide: other projects, hub data, keys and credentials, the Docker socket.
-fn hidden_paths(db: &Connection, config: &Config, scope_repos: &[String]) -> rusqlite::Result<Vec<PathBuf>> {
+fn hidden_paths_in(h: &Path, db: &Connection, config: &Config, scope_repos: &[String]) -> rusqlite::Result<Vec<PathBuf>> {
     let in_scope = |p: &str| scope_repos.iter().any(|r| r == p || r.starts_with(&format!("{p}/")) || p.starts_with(&format!("{r}/")));
-    let h = home();
     let mut list: Vec<PathBuf> = vec![config.projects_dir.clone()];
     list.extend(groups::list(db)?.into_iter().filter_map(|g| g.folder).map(PathBuf::from));
     list.extend(
@@ -110,6 +109,11 @@ fn hidden_paths(db: &Connection, config: &Config, scope_repos: &[String]) -> rus
     list.push(config.data_dir.clone());
     list.push(config.hub_home.clone());
     list.push(paths::resolve(".env"));
+    // the service's settings (hub.env): nothing of the hub's is the agent's to read
+    list.push(h.join(".config/hubness"));
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        list.push(xdg.join("hubness"));
+    }
     for d in [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", ".netrc", ".git-credentials", ".mozilla", ".pki"] {
         list.push(h.join(d));
     }
@@ -120,8 +124,11 @@ fn hidden_paths(db: &Connection, config: &Config, scope_repos: &[String]) -> rus
     list.extend([PathBuf::from("/var/run/docker.sock"), PathBuf::from("/run/docker.sock"), PathBuf::from(format!("/run/user/{}", uid()))]);
     let mut seen = HashSet::new();
     let existing: Vec<PathBuf> = list.into_iter().filter(|p| p.exists() && seen.insert(p.clone())).collect();
-    // don't mount folders nested in an already hidden one: the mount point would reveal another project's name
-    let nested = |p: &Path| existing.iter().any(|q| q != p && p.starts_with(q));
+    // don't mount folders nested in an already hidden one: the mount point would reveal another
+    // project's name — unless a repository of the scope lies between the two (it is shown again
+    // inside the hidden folder, and what is hidden inside the repository stays hidden)
+    let shown_between = |p: &Path, q: &Path| scope_repos.iter().map(Path::new).any(|r| r.starts_with(q) && p != r && p.starts_with(r));
+    let nested = |p: &Path| existing.iter().any(|q| q != p && p.starts_with(q) && !shown_between(p, q));
     Ok(existing.iter().filter(|p| !nested(p)).cloned().collect())
 }
 
@@ -139,6 +146,11 @@ pub fn bwrap_args_for(db: &Connection, config: &Config, repos: &[String], cwd: &
 
 /// bwrap arguments with the agents' folders of home `h` (tests pass a temporary one: building
 /// the mounts creates the agents' runtime folders).
+///
+/// bwrap mounts in the order given and a mount covers what was mounted under it before: the
+/// mounts are sorted so a folder comes before what lies in it, whatever its kind. A repository
+/// inside a hidden folder is shown again, and a repository that holds hidden or read-only paths
+/// (a project in the home folder) never brings them back.
 fn bwrap_args_in(
     h: &Path,
     db: &Connection,
@@ -157,21 +169,20 @@ fn bwrap_args_in(
     if !interactive {
         args.push(s("--new-session"));
     }
-    for p in hidden_paths(db, config, repos)? {
+    // (where it is mounted, its arguments)
+    let mut mounts: Vec<(String, Vec<String>)> = Vec::new();
+    for p in hidden_paths_in(h, db, config, repos)? {
         let shown = paths::to_string(&p);
-        if p.is_dir() {
-            args.extend([s("--tmpfs"), shown]);
-        } else {
-            args.extend([s("--ro-bind"), s("/dev/null"), shown]);
-        }
+        let hide = if p.is_dir() { vec![s("--tmpfs"), shown.clone()] } else { vec![s("--ro-bind"), s("/dev/null"), shown.clone()] };
+        mounts.push((shown, hide));
     }
     for (flag, p) in agent_mounts(h, config) {
         let shown = paths::to_string(&p);
-        args.extend([s(flag), shown.clone(), shown]);
+        mounts.push((shown.clone(), vec![s(flag), shown.clone(), shown]));
     }
     // interactive shell history is separate (the host one with typed commands is not visible)
+    let hist = config.data_dir.join("shell-history");
     if interactive {
-        let hist = config.data_dir.join("shell-history");
         for (dir, target) in [("fish", ".local/share/fish"), ("zsh", ".local/share/zsh")] {
             let target = h.join(target);
             // a mount point can't be created on a read-only system — only existing folders
@@ -180,18 +191,24 @@ fn bwrap_args_in(
             }
             let dir = hist.join(dir);
             let _ = std::fs::create_dir_all(&dir);
-            args.extend([s("--bind"), paths::to_string(&dir), paths::to_string(&target)]);
+            mounts.push((paths::to_string(&target), vec![s("--bind"), paths::to_string(&dir), paths::to_string(&target)]));
         }
         // bound as is (HISTFILE lives there): it must exist even without fish/zsh folders
         let _ = std::fs::create_dir_all(&hist);
-        let h = paths::to_string(&hist);
-        args.extend([s("--bind"), h.clone(), h, s("--setenv"), s("HISTFILE"), paths::to_string(&hist.join("bash_history"))]);
+        let at = paths::to_string(&hist);
+        mounts.push((at.clone(), vec![s("--bind"), at.clone(), at]));
     }
     for r in repos {
-        args.extend([s("--bind"), r.clone(), r.clone()]);
+        mounts.push((r.clone(), vec![s("--bind"), r.clone(), r.clone()]));
     }
     if !repos.iter().any(|r| r == cwd) {
-        args.extend([s("--bind"), s(cwd), s(cwd)]);
+        mounts.push((s(cwd), vec![s("--bind"), s(cwd), s(cwd)]));
+    }
+    // a stable sort: for the same path the later mount still wins
+    mounts.sort_by(|a, b| a.0.cmp(&b.0));
+    args.extend(mounts.into_iter().flat_map(|(_, m)| m));
+    if interactive {
+        args.extend([s("--setenv"), s("HISTFILE"), paths::to_string(&hist.join("bash_history"))]);
     }
     args.extend([s("--chdir"), s(cwd)]);
     Ok(args)
@@ -687,6 +704,60 @@ mod tests {
             let st = Command::new(cmd).args(full).status().unwrap();
             assert!(st.success(), "the other project is invisible inside, the scope is writable");
             assert!(mine.join("ok").exists());
+        }
+    }
+
+    #[test]
+    fn a_project_that_holds_hidden_paths_does_not_bring_them_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let h = root.join("home");
+        for d in [".ssh", ".config/hubness", ".claude/projects"] {
+            std::fs::create_dir_all(h.join(d)).unwrap();
+        }
+        std::fs::write(h.join(".ssh/id_ed25519"), "PRIVATE KEY").unwrap();
+        std::fs::write(h.join(".config/hubness/hub.env"), "HUBNESS_SECRET_KEY=service-secret").unwrap();
+        std::fs::write(h.join(".claude/settings.json"), "{}").unwrap();
+        let cfg = Config::new(0, "127.0.0.1".into(), &root.join("data"), &root.join("hub"), &root.join("web"));
+        cfg.ensure_dirs().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        // the project is the home folder itself (a dotfiles repository)
+        let home_s = paths::to_string(&h);
+        let args = bwrap_args_in(&h, &conn, &cfg, std::slice::from_ref(&home_s), &home_s, false).unwrap();
+        let at = |flag: &str, p: &Path| args.windows(2).position(|w| w[0] == flag && w[1] == paths::to_string(p));
+        let project = at("--bind", &h).expect("the project is writable");
+        for d in [".ssh", ".config/hubness"] {
+            assert!(at("--tmpfs", &h.join(d)).is_some_and(|i| i > project), "{d} is hidden after the project folder is mounted");
+        }
+        assert!(at("--ro-bind", &h.join(".claude")).is_some_and(|i| i > project), "the agents' config stays read-only");
+        assert!(at("--bind", &h.join(".claude/projects")) > at("--ro-bind", &h.join(".claude")), "and their state writable in it");
+
+        // the usual layout: the repository lies in the hidden hub folder and is shown again in it,
+        // and a hidden folder inside a repository is not skipped as "nested in a hidden one"
+        let inner = cfg.projects_dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let inner_s = paths::to_string(&inner);
+        let usual = bwrap_args_in(&h, &conn, &cfg, std::slice::from_ref(&inner_s), &inner_s, false).unwrap();
+        let pos = |flag: &str, p: &Path| usual.windows(2).position(|w| w[0] == flag && w[1] == paths::to_string(p));
+        assert!(pos("--bind", &inner) > pos("--tmpfs", &cfg.hub_home) && pos("--tmpfs", &cfg.hub_home).is_some());
+        let hub_s = paths::to_string(&cfg.hub_home);
+        let whole = bwrap_args_in(&h, &conn, &cfg, std::slice::from_ref(&hub_s), &hub_s, false).unwrap();
+        let projects_hidden = whole.windows(2).position(|w| w[0] == "--tmpfs" && w[1] == paths::to_string(&cfg.projects_dir));
+        let hub_shown = whole.windows(2).position(|w| w[0] == "--bind" && w[1] == hub_s);
+        assert!(projects_hidden > hub_shown && hub_shown.is_some(), "other projects stay hidden inside a scope that is the hub folder");
+
+        if sandbox_available() {
+            let run = |script: &str| {
+                let (cmd, full) = Wrap { bwrap: Some(args.clone()) }.apply("sh", vec!["-c".into(), script.into()]);
+                Command::new(cmd).args(full).env("H", &h).output().unwrap()
+            };
+            let out = run("cat \"$H/.ssh/id_ed25519\" \"$H/.config/hubness/hub.env\" 2>/dev/null; echo x >> \"$H/.claude/settings.json\"");
+            assert!(!out.status.success(), "the config is not writable");
+            let seen = String::from_utf8_lossy(&out.stdout);
+            assert!(!seen.contains("PRIVATE KEY") && !seen.contains("service-secret"), "{seen}");
+            assert_eq!(std::fs::read_to_string(h.join(".claude/settings.json")).unwrap(), "{}");
+            assert!(run("echo x > \"$H/notes.txt\" && echo x >> \"$H/.claude/projects/s.jsonl\"").status.success());
         }
     }
 

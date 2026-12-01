@@ -114,7 +114,9 @@ async function avatar(host: string, probe: Probe, raw: string): Promise<{ type: 
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   // the login goes with the request only to the host that just accepted it — never to a
   // picture server (avatars.githubusercontent.com, gravatar)
-  const own = apiHostOf(url) === apiHostOf(new URL(probe.url)) || apiHostOf(url) === host;
+  // … and never over plain http when the API itself was asked over https
+  const safe = url.protocol === 'https:' || url.protocol === new URL(probe.url).protocol;
+  const own = safe && (apiHostOf(url) === apiHostOf(new URL(probe.url)) || apiHostOf(url) === host);
   try {
     const res = await get(url.href, own ? probe.headers : {});
     const type = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();

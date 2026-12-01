@@ -79,10 +79,23 @@ fn write_config(file: &Path, text: &str, backup: bool) -> ApiResult<()> {
         }
     }
     let tmp = PathBuf::from(format!("{}.hubness-{}.tmp", p(&real), std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    std::fs::rename(&tmp, &real)?;
-    Ok(())
+    // born with the file's mode: a config with secrets (0600) is never readable by others, not
+    // even for the moment before a chmod; a stale temp file of a crashed write is not reused
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        // the umask may have taken bits off the mode asked for
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        drop(f);
+        std::fs::rename(&tmp, &real)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 fn read_json_file(file: &Path) -> ApiResult<Option<Map<String, Value>>> {
@@ -422,6 +435,11 @@ pub(crate) fn hub_skill_create(data_dir: &Path, name: &str, description: &str, b
     skills::skill_create(data_dir, b, None).map(|_| ())
 }
 
+/// The SKILL.md a new skill is written as (what the approval card shows).
+pub(crate) fn hub_skill_markdown(name: &str, description: &str, body: &str) -> String {
+    skills::skill_markdown(name, description, body)
+}
+
 pub(crate) async fn hub_skill_import_preview(data_dir: &Path, url: &str) -> ApiResult<SkillImportPreview> {
     skills::skill_import_preview(data_dir, url).await
 }
@@ -455,6 +473,30 @@ pub(crate) fn hub_save_rules(kind: &str, path: &str, content: &str) -> ApiResult
 mod tests {
     use super::*;
     use hubness_core::McpTransport;
+
+    #[test]
+    fn a_config_is_rewritten_with_its_mode_and_no_temp_file_is_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("claude.json");
+        std::fs::write(&file, "{}\n").expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        // a temp file a crashed write left behind, readable by everybody: never reused
+        let stale = dir.path().join(format!("claude.json.hubness-{}.tmp", std::process::id()));
+        std::fs::write(&stale, "old").expect("stale");
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        write_config(&file, "{\"a\":1}\n", true).expect("write_config");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "{\"a\":1}\n");
+        assert_eq!(std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777, 0o600);
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir.path()).expect("dir").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["claude.json", "claude.json.hubness.bak"]);
+        // a new file: the default mode
+        let new = dir.path().join("sub").join("new.md");
+        write_config(&new, "x", false).expect("new");
+        assert_eq!(std::fs::metadata(&new).expect("meta").permissions().mode() & 0o777, 0o644);
+    }
 
     #[test]
     fn frontmatter_subset() {

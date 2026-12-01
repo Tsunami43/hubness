@@ -191,6 +191,26 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<()> {
         });
         put_event(db, &id, &ev)?;
     }
+    expire_hub_cards(db)?;
+    Ok(())
+}
+
+/// A change to the hub an agent asked for waits in the hub's memory: after a restart nothing
+/// waits anymore, whatever the session was doing (an idle one too — its card may have been
+/// asked outside a turn, or left by a stopped one).
+pub fn expire_hub_cards(db: &Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut st =
+            db.prepare(r#"SELECT session_id, data FROM events WHERE data LIKE '%"status":"pending"%' AND data LIKE '%"hub":%'"#)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (session_id, data) in rows {
+        let Ok(mut e) = serde_json::from_str::<HubEvent>(&data) else { continue };
+        if e["kind"] == "approval" && e["status"] == "pending" && e["hub"].is_object() {
+            e["status"] = "expired".into();
+            put_event(db, &session_id, &e)?;
+        }
+    }
     Ok(())
 }
 
@@ -232,5 +252,30 @@ mod tests {
         let statuses: Vec<_> = evs.iter().filter(|e| e["kind"] == "approval").map(|e| e["status"].as_str().unwrap().to_string()).collect();
         assert_eq!(statuses, ["allowed", "expired"]);
         assert_eq!(evs.last().unwrap()["text"], INTERRUPTED_NOTICE);
+    }
+
+    #[test]
+    fn after_a_restart_a_pending_hub_card_of_any_session_expires_and_other_events_stay() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let agent = AgentConfig { kind: "codex".into(), model: None, permission_mode: None, account: None };
+        let s =
+            create(&db, New { id: None, project_id: None, group_id: None, workspace_id: None, title: "idle", agent: &agent, cwd: None })
+                .unwrap();
+        let ap = |uid: &str, seq: i64, status: &str, hub: Option<serde_json::Value>| {
+            let mut e = serde_json::json!({ "kind": "approval", "requestId": uid, "toolName": "t", "input": {}, "status": status, "uid": uid, "seq": seq, "ts": now() });
+            if let Some(hub) = hub {
+                e["hub"] = hub;
+            }
+            e
+        };
+        let hub = |line: &str| Some(serde_json::json!({ "action": "ssh.bind", "title": "Attach", "lines": [line] }));
+        put_event(&db, &s.id, &ap("ap:hub:1", 1, "pending", hub(""))).unwrap();
+        put_event(&db, &s.id, &ap("ap:hub:2", 2, "allowed", hub(r#""status":"pending""#))).unwrap();
+        // (a permission request of the agent itself is the turn's: an idle session has none to expire here)
+        put_event(&db, &s.id, &ap("ap:own", 3, "pending", None)).unwrap();
+        recover_interrupted(&db).unwrap();
+        let statuses: Vec<_> = events(&db, &s.id).unwrap().iter().map(|e| e["status"].as_str().unwrap().to_string()).collect();
+        assert_eq!(statuses, ["expired", "allowed", "pending"]);
     }
 }

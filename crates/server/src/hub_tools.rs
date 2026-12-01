@@ -5,17 +5,24 @@
 //! are the server's.
 //!
 //! Every change asks in the session's feed (an approval card with `hub`), whatever the agent's
-//! permission mode. "For this session" on the card allows that kind of change without asking
-//! until the hub restarts. A change waits for its answer outside the HTTP call: the call
-//! returns `{ pending }` and the MCP server polls `GET /sessions/:id/hub/:requestId`. No tool
-//! returns a secret's value or a private key.
+//! permission mode. The card shows what is written in full (`details`: the text, or its diff) —
+//! nothing is approved unseen. "For this session" on the card allows the same kind of change to
+//! the same thing (that project, that connection…) without asking until the hub restarts; a
+//! card with values to fill in, and a change that gives agents more than they have (`once`),
+//! always ask. A change waits for its answer outside the HTTP call: the call returns
+//! `{ pending }` and the MCP server polls `GET /sessions/:id/hub/:requestId`; it expires with
+//! the turn it was asked in. No tool returns a secret's value or a private key, and what a tool
+//! reads about other projects leaves out what may hold one (a server's arguments, the query of
+//! an address).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{LazyLock, Mutex};
 
-use hubness_core::{GitLoginSource, HubActionField, HubActionInfo, HubToolResult, Project, ProjectGroup, SessionStatus, SshConnection};
+use hubness_core::{
+    GitLoginSource, HubActionDetail, HubActionField, HubActionInfo, HubToolResult, Project, ProjectGroup, SessionStatus, SshConnection,
+};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
@@ -27,6 +34,10 @@ type Args = Map<String, Value>;
 
 /// The rest of the hub: agents and settings, skills, rules, projects and groups.
 mod admin;
+/// The texts of the cards: summaries, diffs, masked addresses.
+mod text;
+
+use text::{cut_note, details_or_none, mask_url, one_line, text_line, utf16_len};
 
 // ---------- the list ----------
 
@@ -182,7 +193,7 @@ fn base_tools() -> Value {
                     ("url", str_prop("By hand, http / sse: the address.")),
                     ("env", json!({ "type": "object", "additionalProperties": { "type": "string" }, "description": "Variables the person gave in the chat (others are asked on the card)." })),
                     ("headers", json!({ "type": "object", "additionalProperties": { "type": "string" }, "description": "Headers the person gave in the chat." })),
-                    ("ask", json!({ "type": "array", "items": { "type": "string" }, "description": "By hand: names of variables to ask the person for on the card." })),
+                    ("ask", json!({ "type": "array", "items": { "type": "string" }, "description": "By hand: names of the values to ask the person for on the card — variables of a command, headers (X-API-Key, Authorization) of an http / sse server." })),
                     ("description", str_prop("What it is and what it reaches: \"Grafana of production: metrics, Loki logs of the API\". Agents read it.")),
                     ("note", str_prop("What it is for in this project.")),
                 ], true)
@@ -209,8 +220,9 @@ fn base_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "server": str_prop("The server: its name or id."),
-                    "ask": { "type": "array", "items": { "type": "string" }, "description": "Variable names to ask the person for." },
+                    "ask": { "type": "array", "items": { "type": "string" }, "description": "Names of the values to ask the person for: variables of a command, headers of an http / sse server." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Variables the person gave in the chat." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Headers the person gave in the chat (http / sse servers)." },
                     "description": str_prop("New description.")
                 },
                 "required": ["server"]
@@ -312,6 +324,14 @@ impl Owner {
             Owner::Group(g) => format!("group {}", g.name),
         }
     }
+
+    /// The owner in a "for this session" key.
+    fn key(&self) -> String {
+        match self {
+            Owner::Project(p) => format!("project:{}", p.id),
+            Owner::Group(g) => format!("group:{}", g.id),
+        }
+    }
 }
 
 /// The project or group a tool works on: the one named, else the session's.
@@ -346,11 +366,6 @@ fn project_of(db: &Connection, session_id: &str, a: &Args) -> ApiResult<Project>
 
 fn connection(db: &Connection, r: Option<&Value>) -> ApiResult<SshConnection> {
     pick(&crate::ssh::list(db)?, &s(r), "SSH connection")
-}
-
-/// Newlines (and the blanks around them) become one space.
-fn one_line(t: &str) -> String {
-    t.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 // ---------- reading ----------
@@ -391,7 +406,7 @@ async fn context(state: &AppState, session_id: &str, a: &Args) -> ApiResult<Stri
                 "id {} · folder {}{}",
                 p.id,
                 p.path,
-                p.repo_url.as_ref().map(|r| format!(" · remote {r}")).unwrap_or_default()
+                p.repo_url.as_ref().map(|r| format!(" · remote {}", mask_url(r))).unwrap_or_default()
             ));
             let in_groups: Vec<String> = groups::list(&db)?.into_iter().filter(|g| g.project_ids.contains(&p.id)).map(|g| g.name).collect();
             if !in_groups.is_empty() {
@@ -505,7 +520,13 @@ async fn context(state: &AppState, session_id: &str, a: &Args) -> ApiResult<Stri
 fn projects_text(db: &Connection) -> ApiResult<String> {
     let mut out = vec!["# Projects".to_string()];
     for p in catalog::list_projects(db)? {
-        out.push(format!("- {} — id {} — {}{}", p.name, p.id, p.path, p.repo_url.map(|r| format!(" — {r}")).unwrap_or_default()));
+        out.push(format!(
+            "- {} — id {} — {}{}",
+            p.name,
+            p.id,
+            p.path,
+            p.repo_url.map(|r| format!(" — {}", mask_url(&r))).unwrap_or_default()
+        ));
     }
     let gs = groups::list(db)?;
     if !gs.is_empty() {
@@ -553,13 +574,64 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
+/// How a server runs, in full: for the card of a new one (the person allows that very command)
+/// and the public catalog.
 fn how_run(transport: &str, command: &str, args: &[String], url: &str) -> String {
     if transport == "stdio" {
         let parts: Vec<&str> = std::iter::once(command).chain(args.iter().map(String::as_str)).filter(|x| !x.is_empty()).collect();
         format!("stdio: {}", parts.join(" "))
     } else {
-        format!("{transport}: {url}")
+        format!("{transport}: {}", mask_url(url))
     }
+}
+
+/// How a server the hub keeps runs, without what may hold a secret: the command alone (no
+/// arguments), the address without its query.
+fn how_run_brief(x: &hubness_core::ProjectMcpServer) -> String {
+    if x.transport.as_str() == "stdio" {
+        format!("stdio: {}", x.command)
+    } else {
+        format!("{}: {}", x.transport.as_str(), mask_url(&x.url))
+    }
+}
+
+fn var_name_ok(n: &str) -> bool {
+    let mut chars = n.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && n.len() <= 128
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn header_name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 128 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The names and the values given for a server's variables or headers, as `project_mcp.rs`
+/// takes them: checked before the person is asked.
+fn check_mcp_values(kind: &str, names: &[String], given: &[(String, String)]) -> ApiResult<()> {
+    for n in names.iter().chain(given.iter().map(|(k, _)| k)) {
+        let ok = if kind == "env" { var_name_ok(n) } else { header_name_ok(n) };
+        if !ok {
+            return Err(HttpError::bad_request(format!("{} name {n} is not valid", if kind == "env" { "Variable" } else { "Header" })));
+        }
+    }
+    for (n, v) in given {
+        if utf16_len(v) > 8192 || v.contains(['\r', '\n', '\0']) {
+            return Err(HttpError::bad_request(format!("{n}: one line of at most 8192 characters")));
+        }
+    }
+    Ok(())
+}
+
+/// The names asked for, each once, in their order.
+fn unique(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for n in names {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 fn catalog_text(entries: &[hubness_core::McpCatalogEntry]) -> String {
@@ -641,6 +713,21 @@ type Work = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 type Values = BTreeMap<String, String>;
 /// The change itself, run once allowed (with the card's values).
 type Run = Box<dyn FnOnce(AppState, Values) -> Work + Send>;
+/// Called when a change is declined or expires: what was prepared for it is dropped.
+type Dropper = Box<dyn FnOnce() + Send>;
+
+/// What a change is asked with, besides its card.
+#[derive(Default)]
+struct AskOptions {
+    /// What the change is made to (a project, a connection, a file): "for this session" allows
+    /// the same kind of change to it alone.
+    target: String,
+    drop: Option<Dropper>,
+}
+
+fn to(target: impl Into<String>) -> AskOptions {
+    AskOptions { target: target.into(), drop: None }
+}
 
 #[derive(PartialEq)]
 enum State {
@@ -655,17 +742,22 @@ enum State {
 struct Pending {
     session_id: String,
     action: String,
+    /// The "for this session" key (the kind of change and its target); `None` — never remembered.
+    key: Option<String>,
     run: Option<Run>,
+    drop: Option<Dropper>,
     state: State,
     result: Option<HubToolResult>,
     /// Asked during a turn: when that turn is gone before the answer, the change expires.
     in_turn: bool,
+    /// The hub it was asked in: its feed gets the card's last word when the turn ends.
+    app: AppState,
 }
 
 #[derive(Default)]
 struct Hub {
     pending: HashMap<String, Pending>,
-    /// Kinds of change allowed "for this session", per session (until the hub restarts).
+    /// Changes allowed "for this session" (`<action> <target>`), per session (until the hub restarts).
     remembered: HashMap<String, HashSet<String>>,
 }
 
@@ -686,13 +778,19 @@ fn approval_event(id: &str, info: &HubActionInfo, status: &str) -> Value {
     json!({ "kind": "approval", "requestId": id, "toolName": format!("hub_{}", info.action), "input": {}, "status": status, "hub": info })
 }
 
-/// Ask the person (or not, when this kind is remembered); the change runs once allowed.
-async fn ask(state: &AppState, session_id: &str, info: HubActionInfo, run: Run) -> HubToolResult {
+/// How many changes of this kind a session has waiting for the person.
+fn waiting_of(session_id: &str, action: &str) -> usize {
+    hub().pending.values().filter(|p| p.session_id == session_id && p.action == action && p.state == State::Waiting).count()
+}
+
+/// Ask the person (or not, when this change is remembered); the change runs once allowed.
+async fn ask(state: &AppState, session_id: &str, info: HubActionInfo, run: Run, opts: AskOptions) -> HubToolResult {
     let id = format!("hub:{}", uuid_v4());
     let in_turn = state.runtime.is_active(session_id);
-    // a card with values to fill in always asks: nothing is remembered for them
+    // a card with values to fill in, and a change marked `once`, always ask: nothing is remembered for them
     let has_fields = info.fields.as_ref().is_some_and(|f| !f.is_empty());
-    let remembered = !has_fields && hub().remembered.get(session_id).is_some_and(|set| set.contains(&info.action));
+    let key = (!has_fields && info.once != Some(true)).then(|| format!("{} {}", info.action, opts.target));
+    let remembered = key.as_ref().is_some_and(|k| hub().remembered.get(session_id).is_some_and(|set| set.contains(k)));
     if remembered {
         let info = HubActionInfo { remembered: Some(true), ..info };
         runtime::feed_put(state, session_id, &format!("ap:{id}"), approval_event(&id, &info, "allowed"));
@@ -703,10 +801,13 @@ async fn ask(state: &AppState, session_id: &str, info: HubActionInfo, run: Run) 
         Pending {
             session_id: session_id.into(),
             action: info.action.clone(),
+            key,
             run: Some(run),
+            drop: opts.drop,
             state: State::Waiting,
             result: None,
             in_turn,
+            app: state.clone(),
         },
     );
     runtime::feed_put(state, session_id, &format!("ap:{id}"), approval_event(&id, &info, "pending"));
@@ -718,24 +819,40 @@ fn uuid_v4() -> String {
     crate::db::new_id()
 }
 
+/// Is another request of the session (a hub change, or a permission the agent asked) still
+/// waiting for the person?
+fn still_waiting(state: &AppState, session_id: &str) -> bool {
+    let Ok(db) = state.db() else { return false };
+    repo::events(&db, session_id).is_ok_and(|all| all.iter().any(|e| e["kind"] == "approval" && e["status"] == "pending"))
+}
+
 /// The person's answer to a hub change (`POST /sessions/:id/approvals/hub:…`); false — nothing
 /// waits under that id.
 pub async fn respond(state: &AppState, session_id: &str, request_id: &str, d: &crate::agents::ApprovalDecision) -> bool {
     let allow = d.decision == crate::agents::Decision::Allow;
-    let run = {
+    // its session is gone (deleted with its project or group): nothing is changed for it
+    let exists = state.db().ok().and_then(|db| repo::get(&db, session_id).ok().flatten()).is_some();
+    let (run, dropped) = {
         let mut h = hub();
         let Some(p) = h.pending.get_mut(request_id) else { return false };
         if p.session_id != session_id || p.state != State::Waiting {
             return false;
         }
-        let action = p.action.clone();
+        if !exists {
+            drop(h);
+            forget(session_id);
+            return false;
+        }
         if allow {
             p.state = State::Running;
             let run = p.run.take();
-            if d.remember == Some(true) {
-                h.remembered.entry(session_id.to_string()).or_default().insert(action);
+            let key = p.key.clone();
+            if d.remember == Some(true)
+                && let Some(key) = key
+            {
+                h.remembered.entry(session_id.to_string()).or_default().insert(key);
             }
-            run
+            (run, None)
         } else {
             let reason = d.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
             p.result = Some(HubToolResult::error(format!(
@@ -743,9 +860,13 @@ pub async fn respond(state: &AppState, session_id: &str, request_id: &str, d: &c
                 reason.map(|r| format!(": {r}")).unwrap_or_default()
             )));
             p.state = State::Done;
-            None
+            p.run = None;
+            (None, p.drop.take())
         }
     };
+    if let Some(dropped) = dropped {
+        dropped();
+    }
     let uid = format!("ap:{request_id}");
     if allow {
         runtime::feed_patch(state, session_id, &uid, json!({ "status": "allowed" }));
@@ -765,40 +886,76 @@ pub async fn respond(state: &AppState, session_id: &str, request_id: &str, d: &c
         }
         runtime::feed_patch(state, session_id, &uid, patch);
     }
-    runtime::feed_set_status(state, session_id, SessionStatus::Running);
+    // the session goes on only when nothing else waits for the person (another card, the agent's own request)
+    if !still_waiting(state, session_id) {
+        runtime::feed_set_status(state, session_id, SessionStatus::Running);
+    }
     true
+}
+
+const EXPIRED: &str = "The session stopped before the person answered.";
+
+/// Take the waiting changes `which` picks out of the game: their outcome (for a poll still to
+/// come) is the refusal, what was prepared for them is dropped, and their cards say "expired".
+fn expire(which: impl Fn(&str, &Pending) -> bool) {
+    let gone: Vec<(String, String, AppState, Option<Dropper>)> = {
+        let mut h = hub();
+        h.pending
+            .iter_mut()
+            .filter(|(id, p)| p.state == State::Waiting && which(id, p))
+            .map(|(id, p)| {
+                p.state = State::Done;
+                p.result = Some(HubToolResult::error(EXPIRED));
+                p.run = None;
+                (id.clone(), p.session_id.clone(), p.app.clone(), p.drop.take())
+            })
+            .collect()
+    };
+    for (id, session_id, app, dropped) in gone {
+        if let Some(dropped) = dropped {
+            dropped();
+        }
+        runtime::feed_patch(&app, &session_id, &format!("ap:{id}"), json!({ "status": "expired" }));
+    }
+}
+
+/// The session's turn is over (answered, stopped, its process gone): the changes it still
+/// waited for expire.
+pub fn end_turn(session_id: &str) {
+    expire(|_, p| p.session_id == session_id);
 }
 
 /// `GET /sessions/:id/hub/:requestId`: the change's outcome, or still waiting (asked in a turn
 /// that is gone: it expires).
 pub fn poll(state: &AppState, session_id: &str, request_id: &str) -> ApiResult<HubToolResult> {
-    let expired = {
-        let mut h = hub();
+    let stale = {
+        let h = hub();
         let Some(p) = h.pending.get(request_id).filter(|p| p.session_id == session_id) else {
             return Err(HttpError::not_found("No such hub request"));
         };
-        if p.state == State::Done && p.result.is_some() {
-            return Ok(h.pending.remove(request_id).and_then(|p| p.result).unwrap_or_default());
-        }
-        if p.state == State::Waiting && p.in_turn && !state.runtime.is_active(session_id) {
-            h.pending.remove(request_id);
-            true
-        } else {
-            false
-        }
+        p.state == State::Waiting && p.in_turn
     };
-    if expired {
-        runtime::feed_patch(state, session_id, &format!("ap:{request_id}"), json!({ "status": "expired" }));
-        return Ok(HubToolResult::error("The session stopped before the person answered."));
+    if stale && !state.runtime.is_active(session_id) {
+        expire(|id, _| id == request_id);
+    }
+    let mut h = hub();
+    if h.pending.get(request_id).is_some_and(|p| p.state == State::Done && p.result.is_some()) {
+        return Ok(h.pending.remove(request_id).and_then(|p| p.result).unwrap_or_default());
     }
     Ok(HubToolResult::pending(request_id))
 }
 
 /// Forget a session's "for this session" choices and its waiting changes (the session is deleted).
 pub fn forget(session_id: &str) {
-    let mut h = hub();
-    h.remembered.remove(session_id);
-    h.pending.retain(|_, p| p.session_id != session_id);
+    let dropped: Vec<Dropper> = {
+        let mut h = hub();
+        h.remembered.remove(session_id);
+        let ids: Vec<String> = h.pending.iter().filter(|(_, p)| p.session_id == session_id).map(|(id, _)| id.clone()).collect();
+        ids.iter().filter_map(|id| h.pending.remove(id)).filter(|p| p.state == State::Waiting).filter_map(|p| p.drop).collect()
+    };
+    for d in dropped {
+        d();
+    }
 }
 
 // ---------- the call ----------
@@ -831,22 +988,41 @@ fn db_work_v(f: impl FnOnce(&Connection, &crate::Config, Values) -> ApiResult<St
     })
 }
 
-/// The given name / description / instructions, in the order the TS server lists them.
-fn text_patch(a: &Args) -> Vec<(&'static str, String)> {
-    ["name", "description", "instructions"]
-        .into_iter()
-        .filter_map(|k| a.get(k).and_then(Value::as_str).map(|v| (k, v.to_string())))
-        .collect()
+/// The given name / description / instructions of a project or group, in the order the TS
+/// server lists them, checked as `catalog.rs` takes them.
+fn text_patch(a: &Args) -> ApiResult<Vec<(&'static str, String)>> {
+    let mut patch = vec![];
+    for (k, max) in [("name", 120), ("description", 4000), ("instructions", 20_000)] {
+        let Some(v) = a.get(k).and_then(Value::as_str) else { continue };
+        if utf16_len(v) > max {
+            return Err(HttpError::bad_request(format!("{k} is too long (max {max})")));
+        }
+        patch.push((k, v.to_string()));
+    }
+    if patch.iter().any(|(k, v)| *k == "name" && v.trim().is_empty()) {
+        return Err(HttpError::bad_request("Name is required"));
+    }
+    Ok(patch)
 }
 
-fn patch_lines(patch: &[(&str, String)]) -> Vec<String> {
-    patch
-        .iter()
-        .map(|(k, v)| {
-            let short: String = one_line(v).chars().take(300).collect();
-            format!("{k}: {}", if short.is_empty() { "(empty)".to_string() } else { short })
-        })
-        .collect()
+/// A port given by the agent: 1–65535, or none.
+fn port_of(v: Option<&Value>) -> ApiResult<Option<u16>> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|p| p.fract() == 0.0 && (1.0..=65535.0).contains(p))
+            .map(|p| Some(p as u16))
+            .ok_or_else(|| HttpError::bad_request("port: 1-65535")),
+    }
+}
+
+fn check_note(note: &str) -> ApiResult<()> {
+    if utf16_len(note) > 2000 { Err(HttpError::bad_request("note: at most 2000 characters")) } else { Ok(()) }
+}
+
+fn card(action: &str, title: String, lines: Vec<String>, details: Vec<HubActionDetail>) -> HubActionInfo {
+    HubActionInfo { action: action.into(), title, lines, details: details_or_none(details), ..Default::default() }
 }
 
 async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> ApiResult<HubToolResult> {
@@ -860,22 +1036,19 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 (owner(&db, session_id, a)?, connection(&db, a.get("connection"))?)
             };
             let note = s(a.get("note"));
-            let desc = if c.description.is_empty() { String::new() } else { format!(" — {}", one_line(&c.description)) };
+            check_note(&note)?;
+            let mut details = vec![];
+            let desc = if c.description.is_empty() { String::new() } else { format!(" — {}", cut_note(&c.description, text::LINE_MAX)) };
             let mut lines = vec![format!("{}@{}:{}{desc}", c.username, c.host, c.port)];
             if !note.is_empty() {
-                lines.push(format!("Note: {note}"));
+                lines.push(text_line("Note", &note, &mut details));
             }
             let tested = !c.host_keys.trim().is_empty();
             if !tested {
                 lines.push("Not tested yet: agents get it after a test.".into());
             }
-            let info = HubActionInfo {
-                action: "ssh.bind".into(),
-                title: format!("Attach SSH {} to {}", c.name, o.name()),
-                lines,
-                remembered: None,
-                fields: None,
-            };
+            let info = card("ssh.bind", format!("Attach SSH {} to {}", c.name, o.name()), lines, details);
+            let target = format!("{} {}", o.key(), c.id);
             let run = db_work(move |db, _| {
                 let mut list: Vec<Value> = crate::ssh::bindings(db, o.ssh())?
                     .into_iter()
@@ -895,7 +1068,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                     }
                 ))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_ssh_unbind" => {
             let (o, c, attached) = {
@@ -908,13 +1081,8 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
             if !attached {
                 return Ok(HubToolResult::text(format!("{} is not attached to {}.", c.name, o.name())));
             }
-            let info = HubActionInfo {
-                action: "ssh.unbind".into(),
-                title: format!("Detach SSH {} from {}", c.name, o.name()),
-                lines: vec![],
-                remembered: None,
-                fields: None,
-            };
+            let info = card("ssh.unbind", format!("Detach SSH {} from {}", c.name, o.name()), vec![], vec![]);
+            let target = format!("{} {}", o.key(), c.id);
             let run = db_work(move |db, _| {
                 let list: Vec<Value> = crate::ssh::bindings(db, o.ssh())?
                     .into_iter()
@@ -924,24 +1092,36 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 crate::ssh::set_bindings(db, o.ssh(), bindings_input(list)?)?;
                 Ok(format!("Detached {} from {}.", c.name, o.name()))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_ssh_create" => {
-            let port = a.get("port").filter(|p| p.is_number()).cloned();
-            let (name, host, username, description) = (s(a.get("name")), s(a.get("host")), s(a.get("username")), s(a.get("description")));
-            let shown_port = port.as_ref().map(|p| p.to_string()).unwrap_or_else(|| "22".into());
+            let port = port_of(a.get("port"))?;
+            let username = s(a.get("username"));
+            let user_ok = !username.is_empty()
+                && username.len() <= 64
+                && !username.starts_with('-')
+                && username.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if !user_ok {
+                return Err(HttpError::bad_request("username: latin letters, digits, dots, dashes and underscores"));
+            }
+            let name = crate::ssh::check_name(&s(a.get("name")))?;
+            let host = crate::ssh::check_host(&s(a.get("host")))?;
+            let description = s(a.get("description"));
+            if utf16_len(&description) > 4000 {
+                return Err(HttpError::bad_request("description: at most 4000 characters"));
+            }
+            if crate::ssh::list(&*state.db()?)?.iter().any(|c| c.name.to_lowercase() == name.to_lowercase()) {
+                return Err(HttpError::bad_request(format!("An SSH connection named {name} exists")));
+            }
+            let shown_port = port.unwrap_or(22);
+            let mut details = vec![];
             let mut lines = vec![format!("{username}@{host}:{shown_port}")];
             if !description.is_empty() {
-                lines.push(description.clone());
+                lines.push(text_line("Description", &description, &mut details));
             }
             lines.push("The hub generates a new key for it.".into());
-            let info = HubActionInfo {
-                action: "ssh.create".into(),
-                title: format!("Add SSH connection {name}"),
-                lines,
-                remembered: None,
-                fields: None,
-            };
+            let info = card("ssh.create", format!("Add SSH connection {name}"), lines, details);
+            let target = format!("{name} {username}@{host}:{shown_port}");
             let body = json!({ "name": name, "host": host, "port": port, "username": username, "description": description });
             let run = db_work(move |db, cfg| {
                 let input: crate::ssh::Input = serde_json::from_value(body).map_err(|e| HttpError::bad_request(e.to_string()))?;
@@ -955,17 +1135,17 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                     c.name, c.username, c.name
                 ))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_ssh_test" => {
             let c = connection(&*state.db()?, a.get("connection"))?;
-            let info = HubActionInfo {
-                action: "ssh.test".into(),
-                title: format!("Connect to {} and trust its host key", c.name),
-                lines: vec![format!("{}@{}:{}", c.username, c.host, c.port)],
-                remembered: None,
-                fields: None,
-            };
+            let info = card(
+                "ssh.test",
+                format!("Connect to {} and trust its host key", c.name),
+                vec![format!("{}@{}:{}", c.username, c.host, c.port)],
+                vec![],
+            );
+            let target = c.id.clone();
             let run: Run = Box::new(move |state: AppState, _: Values| {
                 Box::pin(async move {
                     let r = crate::ssh::test(&state, &c.id).await.map_err(|e| e.message)?;
@@ -978,21 +1158,18 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                     ))
                 }) as Work
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_project_update" => {
             let p = project_of(&*state.db()?, session_id, a)?;
-            let patch = text_patch(a);
+            let patch = text_patch(a)?;
             if patch.is_empty() {
                 return Ok(HubToolResult::error("Nothing to change: give name, description or instructions."));
             }
-            let info = HubActionInfo {
-                action: "project.update".into(),
-                title: format!("Change project {}", p.name),
-                lines: patch_lines(&patch),
-                remembered: None,
-                fields: None,
-            };
+            let mut details = vec![];
+            let lines = patch.iter().map(|(k, v)| text_line(k, v, &mut details)).collect();
+            let info = card("project.update", format!("Change project {}", p.name), lines, details);
+            let target = p.id.clone();
             let run = db_work(move |db, _| {
                 let get = |k: &str| patch.iter().find(|(x, _)| *x == k).map(|(_, v)| v.clone());
                 let keys = patch.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ");
@@ -1003,21 +1180,18 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 )?;
                 Ok(format!("Project {} changed ({keys}).", r.name))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_group_update" => {
             let g = pick(&groups::list(&*state.db()?)?, &s(a.get("group")), "group")?;
-            let patch = text_patch(a);
+            let patch = text_patch(a)?;
             if patch.is_empty() {
                 return Ok(HubToolResult::error("Nothing to change: give name, description or instructions."));
             }
-            let info = HubActionInfo {
-                action: "group.update".into(),
-                title: format!("Change group {}", g.name),
-                lines: patch_lines(&patch),
-                remembered: None,
-                fields: None,
-            };
+            let mut details = vec![];
+            let lines = patch.iter().map(|(k, v)| text_line(k, v, &mut details)).collect();
+            let info = card("group.update", format!("Change group {}", g.name), lines, details);
+            let target = g.id.clone();
             let run = db_work(move |db, cfg| {
                 let get = |k: &str| patch.iter().find(|(x, _)| *x == k).map(|(_, v)| v.clone());
                 let keys = patch.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ");
@@ -1034,20 +1208,27 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 )?;
                 Ok(format!("Group {} changed ({keys}).", r.group.name))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_run_add" => {
             let p = project_of(&*state.db()?, session_id, a)?;
             let (name, command) = (s(a.get("name")), s(a.get("command")));
-            let port = a.get("port").filter(|p| p.is_number()).cloned();
-            let line = format!("{name}: {command}{}", port.as_ref().map(|p| format!(" (port {p})")).unwrap_or_default());
-            let info = HubActionInfo {
-                action: "run.add".into(),
-                title: format!("Add a run command to {}", p.name),
-                lines: vec![line],
-                remembered: None,
-                fields: None,
+            let port = port_of(a.get("port"))?;
+            if name.is_empty() || utf16_len(&name) > 60 {
+                return Err(HttpError::bad_request("Name is required (max 60)"));
+            }
+            if command.is_empty() || utf16_len(&command) > 2000 {
+                return Err(HttpError::bad_request("Command is required"));
+            }
+            // the command in full: it is what the person allows
+            let line = format!("{name}: {}{}", one_line(&command), port.map(|p| format!(" (port {p})")).unwrap_or_default());
+            let details = if command.contains('\n') {
+                vec![HubActionDetail { label: "Command".into(), text: command.clone(), diff: None }]
+            } else {
+                vec![]
             };
+            let info = card("run.add", format!("Add a run command to {}", p.name), vec![line], details);
+            let target = p.id.clone();
             let body = json!({ "name": name, "command": command, "port": port });
             let run = db_work(move |db, _| {
                 let fields: crate::runs::RunFields = serde_json::from_value(body).map_err(|e| HttpError::bad_request(e.to_string()))?;
@@ -1055,7 +1236,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 let r = crate::runs::create_run(db, &p, &fields)?;
                 Ok(format!("Added the run command {} to {}.", r.config.name, p.name))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_mcp_catalog" => {
             let q = s(a.get("query"));
@@ -1082,11 +1263,18 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                         .map(|id| format!("group {}", groups_all.iter().find(|g| &g.id == id).map(|g| g.name.as_str()).unwrap_or(id))),
                 );
                 let desc = if x.description.is_empty() { String::new() } else { format!(" — {}", one_line(&x.description)) };
-                let vars = if x.env.is_empty() { String::new() } else { format!(" — variables: {}", x.env.join(", ")) };
+                let mut vars = vec![];
+                if !x.env.is_empty() {
+                    vars.push(format!("variables: {}", x.env.join(", ")));
+                }
+                if !x.headers.is_empty() {
+                    vars.push(format!("headers: {}", x.headers.join(", ")));
+                }
+                let vars = if vars.is_empty() { String::new() } else { format!(" — {}", vars.join("; ")) };
                 out.push(format!(
                     "- `{}` — {}{desc}{vars} — attached to: {}",
                     x.name,
-                    how_run(x.transport.as_str(), &x.command, &x.args, &x.url),
+                    how_run_brief(x),
                     if where_.is_empty() { "nothing".to_string() } else { where_.join(", ") }
                 ));
             }
@@ -1166,27 +1354,71 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 name = s(a.get("name"));
                 description = s(a.get("description"));
                 catalog_id = String::new();
-                for n in string_list(a.get("ask")) {
+                // a remote server takes its values as headers (X-API-Key, Authorization), a command as variables
+                let kind = if transport == "stdio" { "env" } else { "header" };
+                let given = if kind == "env" { &given_env } else { &given_headers };
+                for n in unique(string_list(a.get("ask"))) {
+                    if given.iter().any(|(k, _)| k == &n) {
+                        continue;
+                    }
                     fields.push(HubActionField {
                         name: n,
                         description: String::new(),
                         secret: true,
                         required: true,
                         value: None,
-                        kind: Some("env".into()),
+                        kind: Some(kind.into()),
                     });
                 }
             }
+            // checked as project_mcp.rs takes them, before the person is asked
             if name.is_empty() {
                 return Ok(HubToolResult::error("Give it a name."));
             }
+            let bad = |m: &str| Err(HttpError::bad_request(m));
+            if name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return bad("Name: 1–64 letters, digits, - or _");
+            }
+            if name.eq_ignore_ascii_case("hub") {
+                return Err(HttpError::bad_request(format!("Name: {name} is the hub's own server")));
+            }
+            if !["stdio", "http", "sse"].contains(&transport.as_str()) {
+                return bad("transport: stdio, http or sse");
+            }
+            if utf16_len(&command) > 1000 {
+                return bad("command: at most 1000 characters");
+            }
+            if utf16_len(&url) > 2000 {
+                return bad("url: at most 2000 characters");
+            }
+            if transport == "stdio" && command.is_empty() {
+                return bad("Command is required for a stdio server");
+            }
+            let lower = url.to_ascii_lowercase();
+            let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+            if transport != "stdio" && !rest.is_some_and(|r| !r.is_empty() && !r.chars().any(char::is_whitespace)) {
+                return bad("URL: an http:// or https:// address");
+            }
+            if args.len() > 100 || args.iter().any(|x| utf16_len(x) > 4096) {
+                return bad("args: a list of strings");
+            }
+            if utf16_len(&description) > 4000 {
+                return bad("description: at most 4000 characters");
+            }
+            let names_of = |kind: &str| -> Vec<String> {
+                fields.iter().filter(|f| (f.kind.as_deref() == Some("header")) == (kind == "header")).map(|f| f.name.clone()).collect()
+            };
+            check_mcp_values("env", &names_of("env"), &given_env)?;
+            check_mcp_values("header", &names_of("header"), &given_headers)?;
             if crate::project_mcp::find(&*state.db()?, &name)?.is_some() {
                 return Ok(HubToolResult::error(format!("The hub already keeps an MCP server named {name}: hub_mcp_bind attaches it.")));
             }
             let note = s(a.get("note"));
+            check_note(&note)?;
+            let mut details = vec![];
             let mut lines = vec![how_run(&transport, &command, &args, &url)];
             if !description.is_empty() {
-                lines.push(description.clone());
+                lines.push(text_line("Description", &description, &mut details));
             }
             let given: Vec<(String, String)> = given_env.iter().chain(given_headers.iter()).cloned().collect();
             // as `{ ...env, ...headers }`: a name given twice shows once, in its first place, with the last value
@@ -1200,15 +1432,14 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
             let secret = |n: &str| secret_vars.as_ref().is_none_or(|vs| vs.iter().find(|(x, _)| x == n).is_none_or(|(_, sec)| *sec));
             lines.extend(given_lines(&merged, secret));
             if let Some(t) = &target {
-                lines.push(format!("Attach to {}{}", t.name(), if note.is_empty() { String::new() } else { format!(" — {note}") }));
+                let note = if note.is_empty() { String::new() } else { format!(" — {}", cut_note(&note, text::LINE_MAX)) };
+                lines.push(format!("Attach to {}{note}", t.name()));
             }
             let info = HubActionInfo {
-                action: "mcp.add".into(),
-                title: format!("Add MCP server {name}"),
-                lines,
-                remembered: None,
                 fields: fields_or_none(fields.clone()),
+                ..card("mcp.add", format!("Add MCP server {name}"), lines, details)
             };
+            let key = format!("{} {name}", target.as_ref().map_or("-".to_string(), Owner::key));
             let run = db_work_v(move |db, cfg, values| {
                 let (env, headers) = filled(&fields, &values)?;
                 let input = crate::project_mcp::Input {
@@ -1236,7 +1467,7 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                     None => format!("Added the MCP server {} (attached to nothing yet: hub_mcp_bind).", x.name),
                 })
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(key)).await)
         }
         "hub_mcp_bind" => {
             let (o, x) = {
@@ -1244,25 +1475,22 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
                 (owner(&db, session_id, a)?, mcp_server(&db, a.get("server"))?)
             };
             let note = s(a.get("note"));
-            let mut lines = vec![how_run(x.transport.as_str(), &x.command, &x.args, &x.url)];
+            check_note(&note)?;
+            let mut details = vec![];
+            let mut lines = vec![how_run_brief(&x)];
             if !x.description.is_empty() {
-                lines.push(x.description.clone());
+                lines.push(cut_note(&x.description, text::LINE_MAX));
             }
             if !note.is_empty() {
-                lines.push(format!("Note: {note}"));
+                lines.push(text_line("Note", &note, &mut details));
             }
-            let info = HubActionInfo {
-                action: "mcp.bind".into(),
-                title: format!("Attach MCP server {} to {}", x.name, o.name()),
-                lines,
-                remembered: None,
-                fields: None,
-            };
+            let info = card("mcp.bind", format!("Attach MCP server {} to {}", x.name, o.name()), lines, details);
+            let target = format!("{} {}", o.key(), x.id);
             let run = db_work(move |db, _| {
                 crate::project_mcp::bind(db, o.ssh(), &x.id, &note)?;
                 Ok(format!("Attached {} to {}: agent sessions there get its tools from their next message.", x.name, o.name()))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_mcp_unbind" => {
             let (o, x, attached) = {
@@ -1275,74 +1503,84 @@ async fn dispatch(state: &AppState, session_id: &str, tool: &str, a: &Args) -> A
             if !attached {
                 return Ok(HubToolResult::text(format!("{} is not attached to {}.", x.name, o.name())));
             }
-            let info = HubActionInfo {
-                action: "mcp.unbind".into(),
-                title: format!("Detach MCP server {} from {}", x.name, o.name()),
-                lines: vec![],
-                remembered: None,
-                fields: None,
-            };
+            let info = card("mcp.unbind", format!("Detach MCP server {} from {}", x.name, o.name()), vec![], vec![]);
+            let target = format!("{} {}", o.key(), x.id);
             let run = db_work(move |db, _| {
                 crate::project_mcp::unbind(db, o.ssh(), &x.id)?;
                 Ok(format!("Detached {} from {}.", x.name, o.name()))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_mcp_set" => {
             let x = mcp_server(&*state.db()?, a.get("server"))?;
             let given_env = strings(a.get("env"));
-            let fields: Vec<HubActionField> = string_list(a.get("ask"))
+            let given_headers = strings(a.get("headers"));
+            // a remote server takes its values as headers, a command as variables
+            let kind = if x.transport.as_str() == "stdio" { "env" } else { "header" };
+            let (given, kept) = if kind == "env" { (&given_env, &x.env) } else { (&given_headers, &x.headers) };
+            let fields: Vec<HubActionField> = unique(string_list(a.get("ask")))
                 .into_iter()
-                .filter(|n| !given_env.iter().any(|(k, _)| k == n))
+                .filter(|n| !given.iter().any(|(k, _)| k == n))
                 .map(|n| HubActionField {
-                    description: if x.env.contains(&n) { "A new value".into() } else { String::new() },
+                    description: if kept.contains(&n) { "A new value".into() } else { String::new() },
                     name: n,
                     secret: true,
                     required: true,
                     value: None,
-                    kind: Some("env".into()),
+                    kind: Some(kind.into()),
                 })
                 .collect();
             let description = a.get("description").and_then(Value::as_str).map(str::to_string);
-            if fields.is_empty() && given_env.is_empty() && description.is_none() {
-                return Ok(HubToolResult::error("Nothing to change: give ask, env or description."));
+            if fields.is_empty() && given_env.is_empty() && given_headers.is_empty() && description.is_none() {
+                return Ok(HubToolResult::error("Nothing to change: give ask, env, headers or description."));
             }
-            let mut lines = given_lines(&given_env, |_| true);
+            let asked: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+            check_mcp_values("env", if kind == "env" { &asked } else { &[] }, &given_env)?;
+            check_mcp_values("header", if kind == "header" { &asked } else { &[] }, &given_headers)?;
+            if description.as_ref().is_some_and(|d| utf16_len(d.trim()) > 4000) {
+                return Err(HttpError::bad_request("description: at most 4000 characters"));
+            }
+            let mut details = vec![];
+            let mut merged: Vec<(String, String)> = vec![];
+            for (k, v) in given_env.iter().chain(given_headers.iter()).cloned() {
+                match merged.iter_mut().find(|(x, _)| *x == k) {
+                    Some(e) => e.1 = v,
+                    None => merged.push((k, v)),
+                }
+            }
+            let mut lines = given_lines(&merged, |_| true);
             if let Some(d) = &description {
-                let short = one_line(d);
-                lines.push(format!("description: {}", if short.is_empty() { "(empty)".to_string() } else { short }));
+                lines.push(text_line("description", d, &mut details));
             }
             let info = HubActionInfo {
-                action: "mcp.set".into(),
-                title: format!("Change MCP server {}", x.name),
-                lines,
-                remembered: None,
                 fields: fields_or_none(fields.clone()),
+                ..card("mcp.set", format!("Change MCP server {}", x.name), lines, details)
             };
+            let target = x.id.clone();
             let run = db_work_v(move |db, cfg, values| {
-                let (env, _) = filled(&fields, &values)?;
-                let input =
-                    crate::project_mcp::Input { env: Some(object(given_env.into_iter().chain(env))), description, ..Default::default() };
+                let (env, headers) = filled(&fields, &values)?;
+                let input = crate::project_mcp::Input {
+                    env: Some(object(given_env.into_iter().chain(env))),
+                    headers: Some(object(given_headers.into_iter().chain(headers))),
+                    description,
+                    ..Default::default()
+                };
                 crate::project_mcp::update(db, &cfg.data_dir, &x.id, input)?;
                 Ok(format!("Changed {}: agent sessions get the new values from their next message.", x.name))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         "hub_mcp_remove" => {
             let x = mcp_server(&*state.db()?, a.get("server"))?;
             let n = x.project_ids.len() + x.group_ids.len();
-            let info = HubActionInfo {
-                action: "mcp.remove".into(),
-                title: format!("Remove MCP server {} from the hub", x.name),
-                lines: if n > 0 { vec![format!("Attached to {n} project(s) / group(s): they lose it.")] } else { vec![] },
-                remembered: None,
-                fields: None,
-            };
+            let lines = if n > 0 { vec![format!("Attached to {n} project(s) / group(s): they lose it.")] } else { vec![] };
+            let info = card("mcp.remove", format!("Remove MCP server {} from the hub", x.name), lines, vec![]);
+            let target = x.id.clone();
             let run = db_work(move |db, _| {
                 crate::project_mcp::delete(db, &x.id)?;
                 Ok(format!("Removed {}.", x.name))
             });
-            Ok(ask(state, session_id, info, run).await)
+            Ok(ask(state, session_id, info, run, to(target)).await)
         }
         other => Ok(match admin::dispatch(state, session_id, other, a).await? {
             Some(r) => r,
@@ -1358,12 +1596,6 @@ fn bindings_input(list: Vec<Value>) -> ApiResult<Vec<crate::ssh::BindingInput>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn one_line_joins_lines() {
-        assert_eq!(one_line("a\n  b \n\n c"), "a b c");
-        assert_eq!(one_line("  x  "), "x");
-    }
 
     #[test]
     fn the_list_names_every_tool_once() {

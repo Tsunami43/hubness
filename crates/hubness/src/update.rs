@@ -129,7 +129,7 @@ fn install_release(base: &str, wanted: &str, exe: &Path) -> anyhow::Result<()> {
     let url = format!("{base}/download/v{wanted}/{name}");
     println!("downloading {name}");
     let sums = signed_sums(&format!("{base}/download/v{wanted}"), wanted, &release_keys())?;
-    let archive = fetch(&url, None).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
+    let archive = fetch(&url, None, MAX_ARCHIVE).with_context(|| format!("can't download {url} (is {wanted} released for {TARGET}?)"))?;
     verify(&archive, &sums, &name)?;
     let binary = extract(&archive)?;
     install(exe, &binary, wanted)
@@ -150,7 +150,7 @@ pub fn can_follow_hub() -> bool {
 /// hub's version, newer or older than this one. Returns the binary to start again.
 pub fn follow_hub(version: &str) -> anyhow::Result<PathBuf> {
     let wanted = version.trim().trim_start_matches('v');
-    Version::parse(wanted).with_context(|| format!("the hub reports no release version: {wanted}"))?;
+    Version::parse(wanted).with_context(|| format!("the hub reports no release version: {wanted:?}"))?;
     let exe = std::env::current_exe().context("can't find the running hubness binary")?;
     let exe = exe.canonicalize().unwrap_or(exe);
     if compare(wanted, VERSION) != Ordering::Equal {
@@ -176,7 +176,7 @@ pub fn archive_name(version: &str, target: &str) -> String {
 
 fn latest_version(base: &str, timeout: Duration) -> anyhow::Result<String> {
     let url = format!("{base}/latest/download/VERSION");
-    let body = fetch(&url, Some(timeout)).with_context(|| format!("can't find the latest release ({url})"))?;
+    let body = fetch(&url, Some(timeout), MAX_TEXT).with_context(|| format!("can't find the latest release ({url})"))?;
     let v = String::from_utf8_lossy(&body).trim().trim_start_matches('v').to_string();
     Version::parse(&v).with_context(|| format!("{url} doesn't hold a version: {v:?}"))?;
     Ok(v)
@@ -184,11 +184,23 @@ fn latest_version(base: &str, timeout: Duration) -> anyhow::Result<String> {
 
 // ---------- downloads ----------
 
-/// The body of a URL (`file://` reads a local file); `timeout` bounds the whole request, and
-/// 30 s without a byte ends any of them.
-fn fetch(url: &str, timeout: Option<Duration>) -> anyhow::Result<Vec<u8>> {
+/// The most a release archive may weigh (the binary with the web app inside is a few dozen MB).
+const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+/// The most `VERSION`, `SHA256SUMS` and its signature may weigh.
+const MAX_TEXT: u64 = 1024 * 1024;
+
+/// The body of a URL (`file://` reads a local file), `max` bytes at most: what is on the other
+/// side is not trusted until its signature is checked, and it is held in memory. `timeout`
+/// bounds the whole request, and 30 s without a byte ends any of them.
+fn fetch(url: &str, timeout: Option<Duration>, max: u64) -> anyhow::Result<Vec<u8>> {
+    let too_big = || anyhow!("{url} is larger than {} MB: not a hubness release", max.div_ceil(1024 * 1024));
     if let Some(path) = url.strip_prefix("file://") {
-        return std::fs::read(path).with_context(|| format!("can't read {path}"));
+        let mut body = Vec::new();
+        std::fs::File::open(path).and_then(|f| f.take(max + 1).read_to_end(&mut body)).with_context(|| format!("can't read {path}"))?;
+        if body.len() as u64 > max {
+            return Err(too_big());
+        }
+        return Ok(body);
     }
     let url = url.to_string();
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
@@ -200,12 +212,22 @@ fn fetch(url: &str, timeout: Option<Duration>) -> anyhow::Result<Vec<u8>> {
         if let Some(t) = timeout {
             client = client.timeout(t);
         }
-        let resp = client.build()?.get(&url).send().await?;
+        let mut resp = client.build()?.get(&url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             bail!("{url}: HTTP {status}");
         }
-        Ok(resp.bytes().await?.to_vec())
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Err(too_big());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if (body.len() + chunk.len()) as u64 > max {
+                return Err(too_big());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     })
 }
 
@@ -224,8 +246,8 @@ fn release_keys() -> Vec<String> {
 /// The `SHA256SUMS` of the release folder `dir`, once its signature checks out.
 fn signed_sums(dir: &str, version: &str, keys: &[String]) -> anyhow::Result<String> {
     let timeout = Some(Duration::from_secs(30));
-    let sums = fetch(&format!("{dir}/SHA256SUMS"), timeout).context("can't download SHA256SUMS")?;
-    let sig = fetch(&format!("{dir}/SHA256SUMS.minisig"), timeout).with_context(|| {
+    let sums = fetch(&format!("{dir}/SHA256SUMS"), timeout, MAX_TEXT).context("can't download SHA256SUMS")?;
+    let sig = fetch(&format!("{dir}/SHA256SUMS.minisig"), timeout, MAX_TEXT).with_context(|| {
         format!("hubness {version} has no signature (SHA256SUMS.minisig): releases made before signing can't be installed by `hubness update` (use install.sh --version)")
     })?;
     check_signature(&sums, &String::from_utf8_lossy(&sig), keys)?;
@@ -294,7 +316,8 @@ fn install(exe: &Path, binary: &[u8], version: &str) -> anyhow::Result<()> {
     // a binary for another system or a broken download fails here, before anything changes
     let out = Command::new(&new).arg("--version").output();
     let reported = out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    if !reported.starts_with(&format!("hubness {version}")) {
+    // `hubness <version> <target>` — the whole version, not a prefix of it (0.4.1 is not 0.4.10)
+    if !reported.lines().next().is_some_and(|l| l.strip_prefix("hubness ").and_then(|l| l.split_whitespace().next()) == Some(version)) {
         let _ = std::fs::remove_file(&new);
         match out {
             Err(e) => bail!("the downloaded binary doesn't run here ({e}); nothing was changed"),
@@ -482,6 +505,30 @@ mod tests {
     }
 
     #[test]
+    fn a_download_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("hubness-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("VERSION"), "9.9.9\n").unwrap();
+        let url = format!("file://{}/VERSION", dir.display());
+        assert_eq!(fetch(&url, None, 6).unwrap(), b"9.9.9\n");
+        let err = fetch(&url, None, 5).unwrap_err().to_string();
+        assert!(err.contains("is larger than"), "{err}");
+        // an endless file is not read to the end
+        assert!(fetch("file:///dev/zero", None, 1024).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_hub_names_a_plain_version_to_follow() {
+        // what a hub reports goes into a URL, a file name and the terminal
+        for bad in ["0.5.0-x/../../y", "0.5.0-a?b", "0.5.0-\u{1b}[2J", "latest", ""] {
+            let err = follow_hub(bad).unwrap_err().to_string();
+            assert!(err.contains("the hub reports no release version"), "{bad:?}: {err}");
+            assert!(!err.contains('\u{1b}'), "nothing of it is printed raw: {err:?}");
+        }
+    }
+
+    #[test]
     fn the_built_in_release_keys_parse() {
         let keys = built_in_keys();
         assert!(!keys.is_empty(), "minisign.pub holds the release key");
@@ -497,6 +544,8 @@ mod tests {
         let exe = dir.join("hubness");
         std::fs::write(&exe, "old").unwrap();
         assert!(install(&exe, b"#!/bin/sh\necho 'hubness 0.0.1 (full) x'\n", "9.9.9").is_err());
+        assert!(install(&exe, b"#!/bin/sh\necho 'hubness 9.9.90 x'\n", "9.9.9").is_err(), "a longer version is another version");
+        assert!(install(&exe, b"#!/bin/sh\necho 'hubness 9.9.9-rc.1 x'\n", "9.9.9").is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
         assert!(!dir.join(".hubness.new").exists());
         let new = b"#!/bin/sh\necho 'hubness 9.9.9 (full) x'\n";
