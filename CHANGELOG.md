@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- An agent in a sandboxed project was killed ten seconds into its turn ("Claude Code exited
+  with code null", an approval card left "Not answered"). The sandbox ends with the thread
+  that started it, and since 0.5.0 that thread was let go after ten idle seconds; agents now
+  start from a thread that lives as long as the hub. Chats without a project were not affected.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
