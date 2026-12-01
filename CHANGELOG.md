@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-01
+
 ### Fixed
 
 - An agent in a sandboxed project was killed ten seconds into its turn ("Claude Code exited
