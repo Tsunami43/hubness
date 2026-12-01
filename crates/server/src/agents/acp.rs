@@ -966,7 +966,8 @@ pub fn start(spec: &'static Spec, turn: Arc<Turn>) -> Result<Started, String> {
 fn spawn_agent(spec: &Spec, turn: &Turn, mode: PermissionMode) -> Result<tokio::process::Child, String> {
     let (base_cmd, base_args, base_env) = (spec.command)(turn, mode);
     let (cmd, args) = turn.wrap.apply(&base_cmd, base_args);
-    tokio::process::Command::new(&cmd)
+    let mut command = tokio::process::Command::new(&cmd);
+    command
         .args(&args)
         .current_dir(&turn.cwd)
         .env_clear()
@@ -976,9 +977,8 @@ fn spawn_agent(spec: &Spec, turn: &Turn, mode: PermissionMode) -> Result<tokio::
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("Failed to start {} ({cmd}): {e}", spec.label))
+        .process_group(0);
+    super::spawn_child(command).map_err(|e| format!("Failed to start {} ({cmd}): {e}", spec.label))
 }
 
 /// The agent's stdin: lines sent to the channel are written in order, until a write fails (an

@@ -73,7 +73,7 @@ test('hub cards: the diff of a file about to be rewritten', async () => {
 test('hub cards: after a restart nothing waits anymore — a pending hub card of any session expires, other events stay', async () => {
   const { sessions, events } = await import('../src/db/index.ts');
   const { expireHubCards } = await import('../src/db/sessions.ts');
-  const s = sessions.create({ title: 'idle', agent: { kind: 'claude-code' } } as never);
+  const s = sessions.create({ projectId: null, title: 'idle', agent: { kind: 'claude-code' } });
   const ev = (uid: string, seq: number, body: object) => ({ kind: 'approval', requestId: uid, toolName: 't', input: {}, uid, seq, ts: new Date().toISOString(), ...body }) as never;
   events.put(s.id, ev('ap:hub:1', 1, { status: 'pending', hub: { action: 'ssh.bind', title: 'Attach', lines: [] } }));
   events.put(s.id, ev('ap:hub:2', 2, { status: 'allowed', hub: { action: 'ssh.bind', title: 'Attach', lines: ['"status":"pending"'] } }));

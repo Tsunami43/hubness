@@ -353,7 +353,7 @@ fn spawn_cli(turn: &Turn, mcp: Option<&McpConfig>, config_dir: Option<&str>) -> 
     if let Some(dir) = config_dir {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    command.spawn().map_err(|e| format!("Failed to start Claude Code ({bin}): {e}"))
+    super::spawn_child(command).map_err(|e| format!("Failed to start Claude Code ({bin}): {e}"))
 }
 
 /// The CLI's stdin: lines until `None` (end of input). A CLI that dies right away closes stdin:
