@@ -1,6 +1,7 @@
 //! Shared widgets and helpers of the TUI.
 
 pub mod code;
+pub mod icons;
 pub mod input;
 pub mod markdown;
 pub mod term;
@@ -10,6 +11,7 @@ use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub use theme::Theme;
 
@@ -95,10 +97,16 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     r
 }
 
-/// Hard-wrap a styled line to `width` columns (counting chars), keeping span styles.
+/// The columns a text takes on screen: wide characters (CJK, most emoji) take two.
+pub fn width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Hard-wrap a styled line to `width` columns (as shown: a wide character takes two), keeping
+/// span styles.
 pub fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let total: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    let total: usize = line.spans.iter().map(|s| self::width(&s.content)).sum();
     if total <= width {
         return vec![line];
     }
@@ -106,22 +114,57 @@ pub fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let mut cur: Vec<Span<'static>> = vec![];
     let mut used = 0;
     for span in line.spans {
-        let mut rest: Vec<char> = span.content.chars().collect();
-        while !rest.is_empty() {
-            let take = (width - used).min(rest.len());
-            let piece: String = rest.drain(..take).collect();
-            cur.push(Span::styled(piece, span.style));
-            used += take;
-            if used == width {
+        let mut piece = String::new();
+        for c in span.content.chars() {
+            let w = UnicodeWidthChar::width(c).unwrap_or(0);
+            // a character that doesn't fit starts the next row (one wider than a row stands alone)
+            if used + w > width && used > 0 {
+                if !piece.is_empty() {
+                    cur.push(Span::styled(std::mem::take(&mut piece), span.style));
+                }
                 out.push(Line::from(std::mem::take(&mut cur)));
                 used = 0;
             }
+            piece.push(c);
+            used += w;
+        }
+        if !piece.is_empty() {
+            cur.push(Span::styled(piece, span.style));
         }
     }
     if !cur.is_empty() {
         out.push(Line::from(cur));
     }
     out
+}
+
+/// The rows a text takes when word-wrapped to `width` columns, as `Paragraph` with `Wrap`
+/// draws it: words stay whole, a word longer than a row is broken. Counts what is shown
+/// (wide characters take two columns), so a dialog is as tall as its text.
+pub fn wrapped_rows(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    text.lines()
+        .map(|line| {
+            let (mut rows, mut used) = (1, 0);
+            for (n, word) in line.split(' ').enumerate() {
+                // the space before the word (several in a row count each)
+                let mut w = self::width(word) + usize::from(n > 0);
+                if used + w > width && used > 0 {
+                    rows += 1;
+                    used = 0;
+                    w = self::width(word);
+                }
+                // a word longer than a row runs over the next ones
+                if w > width {
+                    rows += (w - 1) / width;
+                    w = (w - 1) % width + 1;
+                }
+                used += w;
+            }
+            rows
+        })
+        .sum::<usize>()
+        .max(1)
 }
 
 /// The rows shown of `len` (already wrapped) rows: the last `height`, `scroll` rows up
@@ -207,8 +250,45 @@ mod tests {
     #[test]
     fn wraps() {
         assert_eq!(wrap(Line::raw("abcdefghij"), 4).len(), 3);
+        // wide characters take two columns: four fit into a row of eight, not eight
+        let cjk = wrap(Line::raw("日本語のテキストです"), 8);
+        assert_eq!(
+            cjk.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>(),
+            ["日本語の", "テキスト", "です"]
+        );
+        assert!(cjk.iter().all(|l| l.width() <= 8));
+        // Cyrillic is one column a letter; styles survive the cut
+        let styled = wrap(Line::from(vec![Span::raw("при"), Span::styled("вет мир", Style::default().fg(ratatui::style::Color::Red))]), 5);
+        assert_eq!(styled.len(), 2);
+        assert_eq!(styled[1].spans[0].style.fg, Some(ratatui::style::Color::Red));
+        // a row narrower than a wide character still ends
+        assert_eq!(wrap(Line::raw("日本"), 1).len(), 2);
+        assert_eq!((width("abc"), width("日本"), width("привет")), (3, 4, 6));
         assert_eq!(tail_range(3, 2, 0), 1..3);
         assert_eq!(tail_range(3, 2, 5), 0..2);
         assert_eq!(tail_range(1, 5, 0), 0..1);
+    }
+
+    #[test]
+    fn rows_of_a_word_wrapped_text() {
+        assert_eq!(wrapped_rows("short", 20), 1);
+        assert_eq!(wrapped_rows("", 20), 1);
+        assert_eq!(wrapped_rows("one\n\ntwo", 20), 3, "an empty line is a row");
+        assert_eq!(wrapped_rows("aaa bbb ccc", 7), 2, "`aaa bbb` then `ccc`");
+        assert_eq!(wrapped_rows("aaa bbb ccc", 3), 3);
+        assert_eq!(wrapped_rows("abcdefghij", 4), 3, "a long word is broken");
+        // the same text needs more rows on a narrow screen
+        let text = "This hub runs hubness 0.5.1, this TUI is 0.5.0: screens whose API changed between them may fail.";
+        assert!(wrapped_rows(text, 30) > wrapped_rows(text, 60));
+        // wide characters: twice the columns
+        assert_eq!(wrapped_rows("日本語のテキスト", 8), 2);
+        // never fewer rows than `Paragraph` draws
+        for width in [10usize, 17, 30, 38, 62] {
+            let lines = ratatui::widgets::Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false });
+            let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width as u16, 40));
+            ratatui::widgets::Widget::render(lines, buf.area, &mut buf);
+            let drawn = (0..40).rev().find(|y| (0..width as u16).any(|x| buf[(x, *y)].symbol() != " ")).map_or(0, |y| y as usize + 1);
+            assert!(wrapped_rows(text, width) >= drawn, "{width} columns: {} counted, {drawn} drawn", wrapped_rows(text, width));
+        }
     }
 }

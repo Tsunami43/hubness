@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use serde_json::{Value, json};
 
-use crate::core::{Action, Ctx, Handled, Hit, Screen};
+use crate::core::{Action, Ctx, Handled, Hit, Msg, Screen};
 use crate::screens::composer::NewSession;
 use crate::screens::home::route_of;
 use crate::screens::kit::{click_keys, click_list, click_select, clicked_row};
@@ -175,7 +175,7 @@ impl Screen for SessionsTab {
             "x" => {
                 if let Some(s) = self.selected(ctx) {
                     ctx.confirm(
-                        &format!("delete:{}", s["id"].as_str().unwrap_or_default()),
+                        format!("delete:{}", s["id"].as_str().unwrap_or_default()),
                         "Delete the session",
                         format!("Delete “{}” for good?", s["title"].as_str().unwrap_or_default()),
                         true,
@@ -229,11 +229,13 @@ impl Screen for SessionsTab {
         self.new.input.paste(text);
     }
 
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        // the composer's pickers and model list (the rest of the screen is keyed)
+        let _ = self.new.on_msg(msg, ctx);
+    }
+
     fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
         let Some(v) = ctx.ok(result) else { return };
-        if self.new.on_task(key, &v, ctx) {
-            return;
-        }
         match key {
             "started" => {
                 ctx.shared.sessions.insert(0, v.clone());

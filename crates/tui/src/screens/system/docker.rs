@@ -191,12 +191,12 @@ impl Screen for Containers {
             ("s", Some(c)) => self.act(&c, "start", ctx),
             ("S", Some(c)) => {
                 let name = s(&c["name"], "").to_string();
-                ctx.confirm(&format!("stop:{name}"), "Stop", format!("Stop {name}?"), true);
+                ctx.confirm(format!("stop:{name}"), "Stop", format!("Stop {name}?"), true);
             }
             ("x", Some(c)) if removable(&c) => {
                 let name = s(&c["name"], "").to_string();
                 ctx.confirm(
-                    &format!("rm:{name}"),
+                    format!("rm:{name}"),
                     "Remove the container",
                     format!("Remove the container {name}? This can’t be undone."),
                     true,
@@ -403,7 +403,7 @@ impl Screen for Networks {
             "x" => {
                 if let Some(n) = self.selected().filter(net_removable) {
                     let name = s(&n["name"], "").to_string();
-                    ctx.confirm(&format!("rm:{name}"), "Remove the network", format!("Remove the network {name}?"), true);
+                    ctx.confirm(format!("rm:{name}"), "Remove the network", format!("Remove the network {name}?"), true);
                 }
             }
             _ => {}
@@ -565,7 +565,7 @@ impl Screen for Volumes {
             "x" => {
                 if let Some(v) = self.selected().filter(|v| v["links"].as_u64().unwrap_or(0) == 0) {
                     let name = s(&v["name"], "").to_string();
-                    ctx.confirm(&format!("rm:{name}"), "Remove the volume", format!("Remove the volume {name}? Its data is lost."), true);
+                    ctx.confirm(format!("rm:{name}"), "Remove the volume", format!("Remove the volume {name}? Its data is lost."), true);
                 }
             }
             _ => {}

@@ -55,14 +55,28 @@ fn normalize(raw: &Value) -> Manifest {
     }
 }
 
+/// A manifest is a page of links and notes; anything bigger is not one.
+const MAX_MANIFEST: u64 = 256 * 1024;
+
 /// The manifest, if present and valid. `Err` — the file exists but does not parse.
 pub fn read(p: &Project) -> (bool, Result<Option<Manifest>, String>) {
     let path = manifest_path(p);
     if !path.exists() {
         return (false, Ok(None));
     }
-    let parsed = fs::read_to_string(&path)
-        .map_err(|e| e.to_string())
+    // the repository is the agent's to write: a pipe or a device there would block the read
+    // (and a blocking thread with it), an endless one would fill the memory
+    let checked = fs::metadata(&path).map_err(|e| e.to_string()).and_then(|m| {
+        if !m.is_file() {
+            return Err("Not a regular file".to_string());
+        }
+        if m.len() > MAX_MANIFEST {
+            return Err(format!("The manifest is too large (over {} KB)", MAX_MANIFEST / 1024));
+        }
+        Ok(())
+    });
+    let parsed = checked
+        .and_then(|()| fs::read_to_string(&path).map_err(|e| e.to_string()))
         .and_then(|text| serde_norway::from_str::<Option<Value>>(&text).map_err(|e| e.to_string()))
         .map(|v| Some(normalize(&v.unwrap_or(Value::Object(Map::new())))));
     (true, parsed)
@@ -121,12 +135,12 @@ pub fn prompt(p: &Project) -> Option<String> {
 
 /// Docker containers by name: (state, status). `None` — Docker is not available.
 async fn docker_containers() -> Option<Vec<(String, String, String)>> {
-    let out = tokio::process::Command::new("docker").args(["ps", "-a", "--format", "{{json .}}"]).output().await.ok()?;
-    if !out.status.success() {
+    let out = crate::proc::exec("docker", ["ps", "-a", "--format", "{{json .}}"]).capture(crate::proc::Capture::Out).run().await;
+    if !out.ok() {
         return None;
     }
     Some(
-        String::from_utf8_lossy(&out.stdout)
+        out.out
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .map(|r| (js_string(&r["Names"]), js_string(&r["State"]), js_string(&r["Status"])))

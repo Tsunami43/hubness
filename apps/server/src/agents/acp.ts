@@ -1,10 +1,11 @@
 import { childEnv } from '../config.ts';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { AgentKind, ApprovalDecision, HubEvent, PermissionMode } from '@hubness/shared';
 import { kv } from '../db/index.ts';
 import { stopNotice, type AgentAdapter, type McpServerSpec, type RunContext, type RunHandle, type StopReason } from './types.ts';
 import { isModelImage } from '../attachments.ts';
+import { exitNotice, truncateOutput, type Json } from './kit.ts';
 import { readFileSync } from 'node:fs';
 
 /**
@@ -16,9 +17,6 @@ import { readFileSync } from 'node:fs';
  * Everything that differs between agents (launch command, how to pass MCP, how to enable
  * no-prompt mode) is described in AcpSpec; the client itself is agent-agnostic.
  */
-
-type Json = Record<string, any>;
-const OUTPUT_LIMIT = 20_000;
 
 export interface AcpSpec {
   kind: AgentKind;
@@ -139,7 +137,7 @@ function contentText(content: unknown): string {
     })
     .filter(Boolean)
     .join('\n');
-  return s.length > OUTPUT_LIMIT ? s.slice(0, OUTPUT_LIMIT) + '\n… (truncated)' : s;
+  return truncateOutput(s);
 }
 
 const WRITE_KINDS = ['edit', 'delete', 'move'];
@@ -167,343 +165,459 @@ function transcript(history: HubEvent[]): string {
   return s.length > 30_000 ? '…\n' + s.slice(-30_000) : s;
 }
 
-const mcpParam = (servers: McpServerSpec[]) =>
-  servers.map((m) => ({ name: m.name, command: m.command, args: m.args, env: Object.entries(m.env).map(([name, value]) => ({ name, value })) }));
+/**
+ * ACP `mcpServers`: stdio servers always; http / sse ones only when the agent says it takes
+ * them (`mcpCapabilities`), else they are left out.
+ */
+export const mcpParam = (servers: McpServerSpec[], caps: { http?: boolean; sse?: boolean } = {}): Record<string, unknown>[] =>
+  servers.flatMap((m): Record<string, unknown>[] => {
+    if (m.transport === 'http' || m.transport === 'sse') {
+      if (!caps[m.transport]) return [];
+      return [{ type: m.transport, name: m.name, url: m.url ?? '', headers: Object.entries(m.headers ?? {}).map(([name, value]) => ({ name, value })) }];
+    }
+    return [{ name: m.name, command: m.command, args: m.args, env: Object.entries(m.env).map(([name, value]) => ({ name, value })) }];
+  });
+
+/** After the agent's process closed with calls in flight: how long run() has to end the turn itself. */
+const CLOSE_GRACE_MS = 1000;
+/** An agent that ignores SIGTERM is killed after this long. */
+const KILL_GRACE_MS = 3000;
 
 export function createAcpAdapter(spec: AcpSpec): AgentAdapter {
   return {
-    start(ctx: RunContext): RunHandle {
-      const mode = ctx.session.agent.permissionMode ?? 'ask';
-      const base = spec.command(ctx, mode);
-      const [cmd, args] = ctx.wrap ? ctx.wrap(base.cmd, base.args) : [base.cmd, base.args];
-      const child = spawn(cmd, args, {
-        cwd: ctx.cwd,
-        env: { ...childEnv(), ...ctx.env, ...base.env },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: true,
-      });
-
-      let nextId = 0;
-      const calls = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
-      // EPIPE from an agent that exited right away must not crash the hub (the exit handler reports it)
-      child.stdin.on('error', () => {});
-      const send = (obj: Json) => child.stdin.writable && child.stdin.write(JSON.stringify(obj) + '\n');
-      const call = (method: string, params: Json) =>
-        new Promise<any>((resolve, reject) => {
-          const id = ++nextId;
-          calls.set(id, { resolve, reject });
-          send({ jsonrpc: '2.0', id, method, params });
-        });
-
-      let sessionId: string | null = ctx.session.agentSessionId;
-      let isNew = !sessionId;
-      let replaying = false; // session/load replays history; don't show it
-      let stopped = false;
-      let stopReason: StopReason = 'user';
-      let finished = false;
-      // last provider error the agent reported during retries (its text is clearer than the final one)
-      let lastProviderError: string | null = null;
-      let model: string | undefined = ctx.session.agent.model;
-      const stderr: string[] = [];
-      const started = Date.now();
-      const runTag = Date.now().toString(36);
-      let textBlock: { uid: string; text: string } | null = null;
-      let thoughtBlock: { uid: string; text: string } | null = null;
-      let blockN = 0;
-      const pending = new Map<number, Json>(); // jsonrpc id of the permission request → params
-      const toolInput = new Map<string, { name: string; input: Json }>();
-
-      const flushText = () => {
-        if (textBlock) ctx.put(textBlock.uid, { kind: 'text', text: textBlock.text, streaming: false });
-        textBlock = null;
-      };
-      const flushThought = () => {
-        if (thoughtBlock?.text.trim()) ctx.put(thoughtBlock.uid, { kind: 'thinking', text: thoughtBlock.text });
-        thoughtBlock = null;
-      };
-
-      const onUpdate = (u: Json) => {
-        if (replaying) return;
-        switch (u.sessionUpdate) {
-          case 'agent_message_chunk': {
-            flushThought();
-            const piece = u.content?.type === 'text' ? u.content.text : '';
-            if (!textBlock) textBlock = { uid: `t:${runTag}:${++blockN}`, text: '' };
-            textBlock.text += piece ?? '';
-            ctx.put(textBlock.uid, { kind: 'text', text: textBlock.text, streaming: true }, { persist: false });
-            break;
-          }
-          case 'agent_thought_chunk': {
-            flushText();
-            if (!thoughtBlock) thoughtBlock = { uid: `th:${runTag}:${++blockN}`, text: '' };
-            thoughtBlock.text += u.content?.text ?? '';
-            break;
-          }
-          case 'tool_call':
-          case 'tool_call_update': {
-            flushText();
-            flushThought();
-            const uid = `tool:${u.toolCallId}`;
-            const prev = ctx.get(uid);
-            const hasInput = u.rawInput && Object.keys(u.rawInput).length > 0;
-            let norm = hasInput
-              ? normalizeTool(u.title ?? (prev?.kind === 'tool' ? prev.name.toLowerCase() : ''), u.rawInput)
-              : toolInput.get(u.toolCallId) ?? diffTool(u.content) ?? normalizeTool(u.title ?? '', {});
-            // input has no path/edit text but there is a diff: take the edit from it
-            const diff = diffTool(u.content);
-            if (diff && (norm.name === 'Edit' || norm.name === 'Write') && !norm.input.new_string && norm.input.content === undefined)
-              norm = diff;
-            const known = hasInput || toolInput.has(u.toolCallId) || Boolean(diff);
-            if (known) toolInput.set(u.toolCallId, norm);
-            const status =
-              u.status === 'completed' ? 'ok' : u.status === 'failed' ? 'error' : prev?.kind === 'tool' ? prev.status : 'running';
-            const output = contentText(u.content) || (prev?.kind === 'tool' ? prev.output : undefined);
-            const keepPrev = prev?.kind === 'tool' && !known;
-            ctx.put(uid, {
-              kind: 'tool',
-              toolId: u.toolCallId,
-              name: keepPrev ? prev.name : norm.name,
-              input: keepPrev ? prev.input : norm.input,
-              status: prev?.kind === 'tool' && prev.status === 'denied' ? 'denied' : status,
-              output,
-            });
-            break;
-          }
-          case 'session_info_update': {
-            const info = spec.describeInfo?.(u);
-            if (info) {
-              lastProviderError = info.error;
-              ctx.put(`retry:${runTag}`, { kind: 'notice', level: 'info', text: info.retry });
-            }
-            break;
-          }
-          case 'plan': {
-            const todos = (u.entries ?? []).map((e: Json) => ({ content: e.content, status: e.status }));
-            ctx.put(`plan:${runTag}`, { kind: 'tool', toolId: `plan:${runTag}`, name: 'TodoWrite', input: { todos }, status: 'ok' });
-            break;
-          }
-        }
-      };
-
-      const answer = (id: number, params: Json, decision: 'allow' | 'deny') => {
-        const options: Json[] = params.options ?? [];
-        const want = decision === 'allow' ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
-        const opt = want.map((k) => options.find((o) => o.kind === k)).find(Boolean);
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } },
-        });
-        if (decision === 'deny' && params.toolCall?.toolCallId)
-          ctx.patch(`tool:${params.toolCall.toolCallId}`, { status: 'denied' } as any);
-      };
-
-      const onPermission = (id: number, params: Json) => {
-        const tc = params.toolCall ?? {};
-        if (replaying) return answer(id, params, 'deny');
-        const norm =
-          tc.rawInput && Object.keys(tc.rawInput).length
-            ? normalizeTool(toolInput.get(tc.toolCallId)?.name.toLowerCase() ?? tc.title ?? tc.kind ?? '', tc.rawInput)
-            : toolInput.get(tc.toolCallId) ?? diffTool(tc.content) ?? { name: tc.title ?? 'tool', input: {} };
-        // hub tools (pane) don't change anything: like Claude Code, no prompt
-        if (norm.name.startsWith('mcp__hub__')) return answer(id, params, 'allow');
-        if (!spec.nativePermissions) {
-          const auto = autoDecision(mode, tc.kind);
-          if (auto !== 'ask') return answer(id, params, auto);
-        }
-        flushText();
-        pending.set(id, params);
-        ctx.put(`ap:${id}:${runTag}`, {
-          kind: 'approval',
-          requestId: `${id}:${runTag}`,
-          toolName: norm.name,
-          input: norm.input,
-          status: 'pending',
-        });
-        ctx.setStatus('waiting');
-      };
-
-      createInterface({ input: child.stdout }).on('line', (line) => {
-        if (!line.trim()) return;
-        let m: Json;
-        try {
-          m = JSON.parse(line);
-        } catch {
-          ctx.raw(line);
-          return;
-        }
-        const isChunk = m.method === 'session/update' && /_chunk$/.test(m.params?.update?.sessionUpdate ?? '');
-        if (!isChunk && !replaying) ctx.raw(line);
-        if (m.id !== undefined && !m.method) {
-          const h = calls.get(m.id);
-          calls.delete(m.id);
-          if (m.error) h?.reject(m.error);
-          else h?.resolve(m.result);
-          return;
-        }
-        if (m.method === 'session/update') return onUpdate(m.params?.update ?? {});
-        if (m.method === 'session/request_permission') return onPermission(m.id, m.params ?? {});
-        if (m.id !== undefined) send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } });
-      });
-
-      child.stderr.on('data', (d: Buffer) => {
-        const s = d.toString();
-        ctx.raw(`[stderr] ${s.trimEnd()}`);
-        stderr.push(s);
-        if (stderr.length > 50) stderr.shift();
-      });
-
-      const kill = () => {
-        try {
-          if (child.pid) process.kill(-child.pid, 'SIGTERM');
-        } catch {}
-      };
-
-      const mcpServers = spec.mcpViaParam ? mcpParam(ctx.mcpServers) : [];
-      const meta = spec.sessionMeta?.(mode);
-      // extra folders (group repositories) only for agents that declare them
-      // (sessionCapabilities.additionalDirectories); the rest see them via
-      // symlinks in cwd (group workspace)
-      let extraDirsSupported = false;
-      const sessionParams = () => ({
-        cwd: ctx.cwd,
-        mcpServers,
-        ...(extraDirsSupported && ctx.extraDirs.length ? { additionalDirectories: ctx.extraDirs } : {}),
-        ...(meta ? { _meta: meta } : {}),
-      });
-
-      const run = async () => {
-        const init = await call('initialize', {
-          protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        });
-        extraDirsSupported = Boolean(init?.agentCapabilities?.sessionCapabilities?.additionalDirectories);
-        // images go to the model only if the agent says it takes them; otherwise just the path
-        const imagesSupported = Boolean(init?.agentCapabilities?.promptCapabilities?.image);
-        if (ctx.attachments.length) ctx.raw(JSON.stringify({ hub: 'promptCapabilities', value: init?.agentCapabilities?.promptCapabilities ?? null }));
-        let preface = '';
-        let r: Json = {};
-        if (sessionId && init?.agentCapabilities?.loadSession) {
-          replaying = true;
-          try {
-            r = (await call('session/load', { sessionId, ...sessionParams() })) ?? {};
-          } finally {
-            replaying = false;
-          }
-        } else {
-          if (sessionId) {
-            // the agent can't load sessions: continue in a new one with a recap
-            // everything before the message being sent now (the last user event)
-            const hist = ctx.history();
-            const cut = hist.map((e) => e.kind).lastIndexOf('user');
-            const prev = transcript(cut >= 0 ? hist.slice(0, cut) : hist);
-            if (prev) preface = `Earlier conversation in this session (for context):\n\n${prev}\n\n---\n\n`;
-            isNew = true;
-          }
-          r = await call('session/new', sessionParams());
-          sessionId = r.sessionId as string;
-          ctx.setAgentSessionId(sessionId);
-        }
-        const sid = sessionId!;
-        rememberModels(spec.kind, r);
-        if (!model) model = currentModel(r);
-        if (ctx.session.agent.model) {
-          const value = ctx.session.agent.model;
-          await call('session/set_config_option', { sessionId: sid, configId: 'model', value }).catch(() =>
-            call('session/set_model', { sessionId: sid, modelId: value }),
-          );
-        }
-        const modeId = spec.modeIds?.[mode];
-        const available: Json[] = r.modes?.availableModes ?? [];
-        if (modeId && available.some((m) => m.id === modeId))
-          await call('session/set_mode', { sessionId: sid, modeId }).catch(() => {});
-        await spec.afterSession?.(call, sid, mode);
-        // system context (manifest) goes into the first message of a new session
-        const head = isNew && ctx.systemPrompt ? `${ctx.systemPrompt}\n\n---\n\n` : '';
-        const images = imagesSupported
-          ? ctx.attachments.filter(isModelImage).flatMap((f) => {
-              try {
-                return [{ type: 'image', mimeType: f.mime, data: readFileSync(f.path).toString('base64') }];
-              } catch {
-                return [];
-              }
-            })
-          : [];
-        const res = await call('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: head + preface + ctx.prompt }, ...images] });
-        flushThought();
-        flushText();
-        finished = true;
-        ctx.put(`res:${runTag}`, {
-          kind: 'result',
-          ok: res?.stopReason === 'end_turn' || res?.stopReason === 'max_tokens',
-          stopped: res?.stopReason === 'cancelled' || undefined,
-          durationMs: Date.now() - started,
-          model,
-        });
-      };
-
-      const done = new Promise<void>((resolve) => {
-        let settled = false;
-        const end = () => {
-          if (settled) return;
-          settled = true;
-          for (const id of pending.keys()) ctx.patch(`ap:${id}:${runTag}`, { status: 'expired' } as any);
-          pending.clear();
-          kill();
-          resolve();
-        };
-        child.on('error', (err) => {
-          ctx.put(`err:spawn:${runTag}`, {
-            kind: 'notice',
-            level: 'error',
-            text: `Failed to start ${spec.label} (${cmd}): ${err.message}`,
-          });
-          end();
-        });
-        child.on('close', (code) => {
-          // settled: the hub stopped the process (after an error or a response); this is not an agent crash
-          if (!finished && !stopped && !settled) {
-            const tail = stderr.join('').trim().split('\n').slice(-15).join('\n');
-            ctx.put(`err:exit:${runTag}`, {
-              kind: 'notice',
-              level: 'error',
-              text: `${spec.label} exited with code ${code}${tail ? `:\n${tail}` : ''}`,
-            });
-          }
-          end();
-        });
-        run()
-          .catch((err: Json) => {
-            flushText();
-            if (stopped) return;
-            const msg = err?.message ?? String(err);
-            ctx.put(`err:${runTag}`, { kind: 'notice', level: 'error', text: lastProviderError ? `${msg}\n${lastProviderError}` : msg });
-          })
-          .finally(() => {
-            if (stopped) ctx.put(`stop:${runTag}`, { kind: 'notice', level: 'info', text: stopNotice(stopReason) });
-            end();
-          });
-      });
-
-      return {
-        done,
-        stop(reason: StopReason = 'user') {
-          stopped = true;
-          stopReason = reason;
-          if (sessionId) send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
-          setTimeout(kill, 1500).unref();
-        },
-        respond(requestId: string, d: ApprovalDecision): boolean {
-          const id = Number(requestId.split(':')[0]);
-          const params = pending.get(id);
-          if (!params) return false;
-          pending.delete(id);
-          answer(id, params, d.decision);
-          ctx.patch(`ap:${requestId}`, { status: d.decision === 'allow' ? 'allowed' : 'denied', reason: d.reason } as any);
-          if (pending.size === 0) ctx.setStatus('running');
-          return true;
-        },
-      };
-    },
+    start: (ctx: RunContext): RunHandle => new AcpRun(spec, ctx).handle(),
   };
+}
+
+/**
+ * One turn of an ACP agent: its process, the JSON-RPC client over its stdio, the feed it
+ * writes, and the turn's lifecycle (run → end; stop; approvals).
+ */
+class AcpRun {
+  private readonly spec: AcpSpec;
+  private readonly ctx: RunContext;
+  private readonly mode: PermissionMode;
+  /** The launched command (for the spawn error). */
+  private readonly cmd: string;
+  private readonly child: ChildProcessWithoutNullStreams;
+
+  private nextId = 0;
+  private readonly calls = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+
+  private sessionId: string | null;
+  private isNew: boolean;
+  private replaying = false; // session/load replays history; don't show it
+  private stopped = false;
+  private stopReason: StopReason = 'user';
+  private finished = false;
+  /** The turn has ended (end() ran): a close after it is not an agent crash. */
+  private settled = false;
+  /** The process has closed: the close handler has reported the crash. */
+  private exited = false;
+  // last provider error the agent reported during retries (its text is clearer than the final one)
+  private lastProviderError: string | null = null;
+  private model: string | undefined;
+  private readonly stderr: string[] = [];
+  private readonly started = Date.now();
+  private readonly runTag = Date.now().toString(36);
+  private textBlock: { uid: string; text: string } | null = null;
+  private thoughtBlock: { uid: string; text: string } | null = null;
+  private blockN = 0;
+  private readonly pending = new Map<number, Json>(); // jsonrpc id of the permission request → params
+  private killTimer: NodeJS.Timeout | null = null;
+  private readonly toolInput = new Map<string, { name: string; input: Json }>();
+  // extra folders (group repositories) only for agents that declare them
+  // (sessionCapabilities.additionalDirectories); the rest see them via
+  // symlinks in cwd (group workspace)
+  private extraDirsSupported = false;
+  /** What MCP transports besides stdio the agent takes (initialize → agentCapabilities.mcpCapabilities). */
+  private mcpCaps: { http?: boolean; sse?: boolean } = {};
+
+  constructor(spec: AcpSpec, ctx: RunContext) {
+    this.spec = spec;
+    this.ctx = ctx;
+    this.mode = ctx.session.agent.permissionMode ?? 'ask';
+    const base = spec.command(ctx, this.mode);
+    const [cmd, args] = ctx.wrap ? ctx.wrap(base.cmd, base.args) : [base.cmd, base.args];
+    this.cmd = cmd;
+    this.child = spawn(cmd, args, {
+      cwd: ctx.cwd,
+      env: { ...childEnv(), ...ctx.env, ...base.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
+    });
+    this.sessionId = ctx.session.agentSessionId;
+    this.isNew = !this.sessionId;
+    this.model = ctx.session.agent.model;
+    // EPIPE from an agent that exited right away must not crash the hub (the exit handler reports it)
+    this.child.stdin.on('error', () => {});
+    createInterface({ input: this.child.stdout }).on('line', (line) => this.onLine(line));
+    this.child.stderr.on('data', (d: Buffer) => this.onStderr(d));
+  }
+
+  /** Start the turn; the handle the runtime keeps for it. */
+  handle(): RunHandle {
+    return {
+      done: this.lifecycle(),
+      stop: (reason: StopReason = 'user') => this.stop(reason),
+      respond: (requestId: string, d: ApprovalDecision) => this.respond(requestId, d),
+    };
+  }
+
+  // ---------- JSON-RPC ----------
+
+  private send(obj: Json) {
+    return this.child.stdin.writable && this.child.stdin.write(JSON.stringify(obj) + '\n');
+  }
+
+  private call(method: string, params: Json): Promise<any> {
+    return new Promise<any>((resolve, reject) => {
+      // nobody is left to answer: a call made after the exit (a fallback after a failed one) must not hang the turn
+      if (this.exited) return reject(new Error(`${this.spec.label} exited`));
+      const id = ++this.nextId;
+      this.calls.set(id, { resolve, reject });
+      this.send({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  private onLine(line: string) {
+    if (!line.trim()) return;
+    let m: Json;
+    try {
+      m = JSON.parse(line);
+    } catch {
+      this.ctx.raw(line);
+      return;
+    }
+    const isChunk = m.method === 'session/update' && /_chunk$/.test(m.params?.update?.sessionUpdate ?? '');
+    if (!isChunk && !this.replaying) this.ctx.raw(line);
+    if (m.id !== undefined && !m.method) {
+      const h = this.calls.get(m.id);
+      this.calls.delete(m.id);
+      if (m.error) h?.reject(m.error);
+      else h?.resolve(m.result);
+      return;
+    }
+    if (m.method === 'session/update') return this.onUpdate(m.params?.update ?? {});
+    if (m.method === 'session/request_permission') return this.onPermission(m.id, m.params ?? {});
+    if (m.id !== undefined) this.send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } });
+  }
+
+  private onStderr(d: Buffer) {
+    const s = d.toString();
+    this.ctx.raw(`[stderr] ${s.trimEnd()}`);
+    this.stderr.push(s);
+    if (this.stderr.length > 50) this.stderr.shift();
+  }
+
+  // ---------- the feed ----------
+
+  private flushText() {
+    if (this.textBlock) this.ctx.put(this.textBlock.uid, { kind: 'text', text: this.textBlock.text, streaming: false });
+    this.textBlock = null;
+  }
+
+  private flushThought() {
+    if (this.thoughtBlock?.text.trim()) this.ctx.put(this.thoughtBlock.uid, { kind: 'thinking', text: this.thoughtBlock.text });
+    this.thoughtBlock = null;
+  }
+
+  private onUpdate(u: Json) {
+    if (this.replaying) return;
+    switch (u.sessionUpdate) {
+      case 'agent_message_chunk': {
+        this.flushThought();
+        const piece = u.content?.type === 'text' ? u.content.text : '';
+        if (!this.textBlock) this.textBlock = { uid: `t:${this.runTag}:${++this.blockN}`, text: '' };
+        this.textBlock.text += piece ?? '';
+        this.ctx.put(this.textBlock.uid, { kind: 'text', text: this.textBlock.text, streaming: true }, { persist: false });
+        break;
+      }
+      case 'agent_thought_chunk': {
+        this.flushText();
+        if (!this.thoughtBlock) this.thoughtBlock = { uid: `th:${this.runTag}:${++this.blockN}`, text: '' };
+        this.thoughtBlock.text += u.content?.text ?? '';
+        break;
+      }
+      case 'tool_call':
+      case 'tool_call_update':
+        return this.onToolCall(u);
+      case 'session_info_update': {
+        const info = this.spec.describeInfo?.(u);
+        if (info) {
+          this.lastProviderError = info.error;
+          this.ctx.put(`retry:${this.runTag}`, { kind: 'notice', level: 'info', text: info.retry });
+        }
+        break;
+      }
+      case 'plan': {
+        const todos = (u.entries ?? []).map((e: Json) => ({ content: e.content, status: e.status }));
+        this.ctx.put(`plan:${this.runTag}`, { kind: 'tool', toolId: `plan:${this.runTag}`, name: 'TodoWrite', input: { todos }, status: 'ok' });
+        break;
+      }
+    }
+  }
+
+  private onToolCall(u: Json) {
+    this.flushText();
+    this.flushThought();
+    const uid = `tool:${u.toolCallId}`;
+    const prev = this.ctx.get(uid);
+    const hasInput = u.rawInput && Object.keys(u.rawInput).length > 0;
+    let norm = hasInput
+      ? normalizeTool(u.title ?? (prev?.kind === 'tool' ? prev.name.toLowerCase() : ''), u.rawInput)
+      : this.toolInput.get(u.toolCallId) ?? diffTool(u.content) ?? normalizeTool(u.title ?? '', {});
+    // input has no path/edit text but there is a diff: take the edit from it
+    const diff = diffTool(u.content);
+    if (diff && (norm.name === 'Edit' || norm.name === 'Write') && !norm.input.new_string && norm.input.content === undefined) norm = diff;
+    const known = hasInput || this.toolInput.has(u.toolCallId) || Boolean(diff);
+    if (known) this.toolInput.set(u.toolCallId, norm);
+    const status = u.status === 'completed' ? 'ok' : u.status === 'failed' ? 'error' : prev?.kind === 'tool' ? prev.status : 'running';
+    const output = contentText(u.content) || (prev?.kind === 'tool' ? prev.output : undefined);
+    const keepPrev = prev?.kind === 'tool' && !known;
+    this.ctx.put(uid, {
+      kind: 'tool',
+      toolId: u.toolCallId,
+      name: keepPrev ? prev.name : norm.name,
+      input: keepPrev ? prev.input : norm.input,
+      status: prev?.kind === 'tool' && prev.status === 'denied' ? 'denied' : status,
+      output,
+    });
+  }
+
+  // ---------- permissions ----------
+
+  private answer(id: number, params: Json, decision: 'allow' | 'deny') {
+    const options: Json[] = params.options ?? [];
+    const want = decision === 'allow' ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
+    const opt = want.map((k) => options.find((o) => o.kind === k)).find(Boolean);
+    this.send({
+      jsonrpc: '2.0',
+      id,
+      result: opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } },
+    });
+    if (decision === 'deny' && params.toolCall?.toolCallId) this.ctx.patch(`tool:${params.toolCall.toolCallId}`, { status: 'denied' } as any);
+  }
+
+  /** The tool a permission request is about, in our names. */
+  private permissionTool(tc: Json): { name: string; input: Json } {
+    return tc.rawInput && Object.keys(tc.rawInput).length
+      ? normalizeTool(this.toolInput.get(tc.toolCallId)?.name.toLowerCase() ?? tc.title ?? tc.kind ?? '', tc.rawInput)
+      : this.toolInput.get(tc.toolCallId) ?? diffTool(tc.content) ?? { name: tc.title ?? 'tool', input: {} };
+  }
+
+  private onPermission(id: number, params: Json) {
+    const tc = params.toolCall ?? {};
+    if (this.replaying) return this.answer(id, params, 'deny');
+    const norm = this.permissionTool(tc);
+    // hub tools (pane) don't change anything: like Claude Code, no prompt
+    if (norm.name.startsWith('mcp__hub__')) return this.answer(id, params, 'allow');
+    if (!this.spec.nativePermissions) {
+      const auto = autoDecision(this.mode, tc.kind);
+      if (auto !== 'ask') return this.answer(id, params, auto);
+    }
+    this.flushText();
+    this.pending.set(id, params);
+    this.ctx.put(`ap:${id}:${this.runTag}`, {
+      kind: 'approval',
+      requestId: `${id}:${this.runTag}`,
+      toolName: norm.name,
+      input: norm.input,
+      status: 'pending',
+    });
+    this.ctx.setStatus('waiting');
+  }
+
+  private respond(requestId: string, d: ApprovalDecision): boolean {
+    const id = Number(requestId.split(':')[0]);
+    const params = this.pending.get(id);
+    // the run tag matters: a new process restarts JSON-RPC ids, so 0:<old run> must not answer 0:<this run>
+    if (!params || requestId !== `${id}:${this.runTag}`) return false;
+    this.pending.delete(id);
+    this.answer(id, params, d.decision);
+    this.ctx.patch(`ap:${requestId}`, { status: d.decision === 'allow' ? 'allowed' : 'denied', reason: d.reason } as any);
+    if (this.pending.size === 0) this.ctx.setStatus('running');
+    return true;
+  }
+
+  // ---------- the turn ----------
+
+  private sessionParams() {
+    const meta = this.spec.sessionMeta?.(this.mode);
+    return {
+      cwd: this.ctx.cwd,
+      mcpServers: this.spec.mcpViaParam ? mcpParam(this.ctx.mcpServers, this.mcpCaps) : [],
+      ...(this.extraDirsSupported && this.ctx.extraDirs.length ? { additionalDirectories: this.ctx.extraDirs } : {}),
+      ...(meta ? { _meta: meta } : {}),
+    };
+  }
+
+  /** initialize → session → model and mode → prompt → result. */
+  private async run() {
+    const init = await this.call('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    });
+    this.extraDirsSupported = Boolean(init?.agentCapabilities?.sessionCapabilities?.additionalDirectories);
+    this.mcpCaps = { http: Boolean(init?.agentCapabilities?.mcpCapabilities?.http), sse: Boolean(init?.agentCapabilities?.mcpCapabilities?.sse) };
+    const skipped = this.ctx.mcpServers.filter((m) => (m.transport === 'http' || m.transport === 'sse') && !this.mcpCaps[m.transport]).map((m) => m.name);
+    if (this.spec.mcpViaParam && skipped.length)
+      this.ctx.put(`mcp-skipped:${Date.now()}`, { kind: 'notice', level: 'info', text: `${this.spec.label} takes no remote MCP servers: ${skipped.join(', ')} not available in this turn.` });
+    // images go to the model only if the agent says it takes them; otherwise just the path
+    const imagesSupported = Boolean(init?.agentCapabilities?.promptCapabilities?.image);
+    if (this.ctx.attachments.length)
+      this.ctx.raw(JSON.stringify({ hub: 'promptCapabilities', value: init?.agentCapabilities?.promptCapabilities ?? null }));
+    const { r, preface } = await this.openSession(Boolean(init?.agentCapabilities?.loadSession));
+    const sid = this.sessionId!;
+    rememberModels(this.spec.kind, r);
+    if (!this.model) this.model = currentModel(r);
+    await this.configureSession(sid, r);
+    // system context (manifest) goes into the first message of a new session
+    const head = this.isNew && this.ctx.systemPrompt ? `${this.ctx.systemPrompt}\n\n---\n\n` : '';
+    const images = imagesSupported ? this.images() : [];
+    const res = await this.call('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: head + preface + this.ctx.prompt }, ...images] });
+    this.flushThought();
+    this.flushText();
+    this.finished = true;
+    this.ctx.put(`res:${this.runTag}`, {
+      kind: 'result',
+      ok: res?.stopReason === 'end_turn' || res?.stopReason === 'max_tokens',
+      stopped: res?.stopReason === 'cancelled' || undefined,
+      durationMs: Date.now() - this.started,
+      model: this.model,
+    });
+  }
+
+  /**
+   * Resume the agent's session (session/load, its replay hidden) or start one (session/new).
+   * An agent that can't load sessions continues in a new one, with a recap in `preface`.
+   */
+  private async openSession(canLoad: boolean): Promise<{ r: Json; preface: string }> {
+    if (this.sessionId && canLoad) {
+      this.replaying = true;
+      try {
+        return { r: (await this.call('session/load', { sessionId: this.sessionId, ...this.sessionParams() })) ?? {}, preface: '' };
+      } finally {
+        this.replaying = false;
+      }
+    }
+    let preface = '';
+    if (this.sessionId) {
+      // everything before the message being sent now (the last user event)
+      const hist = this.ctx.history();
+      const cut = hist.map((e) => e.kind).lastIndexOf('user');
+      const prev = transcript(cut >= 0 ? hist.slice(0, cut) : hist);
+      if (prev) preface = `Earlier conversation in this session (for context):\n\n${prev}\n\n---\n\n`;
+      this.isNew = true;
+    }
+    const r = await this.call('session/new', this.sessionParams());
+    this.sessionId = r.sessionId as string;
+    this.ctx.setAgentSessionId(this.sessionId);
+    return { r, preface };
+  }
+
+  /** The session's model and mode, then the agent's own setup. */
+  private async configureSession(sid: string, r: Json) {
+    if (this.ctx.session.agent.model) {
+      const value = this.ctx.session.agent.model;
+      await this.call('session/set_config_option', { sessionId: sid, configId: 'model', value }).catch(() =>
+        this.call('session/set_model', { sessionId: sid, modelId: value }),
+      );
+    }
+    const modeId = this.spec.modeIds?.[this.mode];
+    const available: Json[] = r.modes?.availableModes ?? [];
+    if (modeId && available.some((m) => m.id === modeId)) await this.call('session/set_mode', { sessionId: sid, modeId }).catch(() => {});
+    await this.spec.afterSession?.((method, params) => this.call(method, params), sid, this.mode);
+  }
+
+  /** Attached images as ACP prompt content (an unreadable file is left out). */
+  private images(): Json[] {
+    return this.ctx.attachments.filter(isModelImage).flatMap((f) => {
+      try {
+        return [{ type: 'image', mimeType: f.mime, data: readFileSync(f.path).toString('base64') }];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /** Run the turn; resolves once it has ended and the agent is told to go. */
+  private lifecycle(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.child.on('error', (err) => {
+        this.ctx.put(`err:spawn:${this.runTag}`, {
+          kind: 'notice',
+          level: 'error',
+          text: `Failed to start ${this.spec.label} (${this.cmd}): ${err.message}`,
+        });
+        this.end(resolve);
+      });
+      this.child.on('close', (code) => this.onClose(code, resolve));
+      this.run()
+        .catch((err: Json) => this.onRunError(err))
+        .finally(() => {
+          if (this.stopped) this.ctx.put(`stop:${this.runTag}`, { kind: 'notice', level: 'info', text: stopNotice(this.stopReason) });
+          this.end(resolve);
+        });
+    });
+  }
+
+  private onRunError(err: Json) {
+    this.flushText();
+    // exited: the close handler has already reported the crash
+    if (this.stopped || this.exited) return;
+    const msg = err?.message ?? String(err);
+    this.ctx.put(`err:${this.runTag}`, { kind: 'notice', level: 'error', text: this.lastProviderError ? `${msg}\n${this.lastProviderError}` : msg });
+  }
+
+  private onClose(code: number | null, resolve: () => void) {
+    // settled: the hub stopped the process (after an error or a response); this is not an agent crash
+    if (!this.finished && !this.stopped && !this.settled) {
+      this.ctx.put(`err:exit:${this.runTag}`, { kind: 'notice', level: 'error', text: exitNotice(this.spec.label, code, this.stderr.join('')) });
+    }
+    this.exited = true;
+    // calls the agent will never answer: fail them so run() ends the turn (and says Stopped)
+    const inFlight = this.calls.size > 0;
+    for (const h of this.calls.values()) h.reject(new Error(`${this.spec.label} exited`));
+    this.calls.clear();
+    if (!inFlight) return this.end(resolve);
+    // run() ends the turn in its own finally (the Stopped notice comes first); should it ever
+    // not get there, the turn still ends: a dead process never leaves a session running
+    setTimeout(() => this.end(resolve), CLOSE_GRACE_MS).unref();
+  }
+
+  /** End of the turn (once): expire pending approvals, stop the agent. */
+  private end(resolve: () => void) {
+    if (this.settled) return;
+    this.settled = true;
+    for (const id of this.pending.keys()) this.ctx.patch(`ap:${id}:${this.runTag}`, { status: 'expired' } as any);
+    this.pending.clear();
+    this.kill();
+    resolve();
+  }
+
+  /** SIGTERM to the agent's process group; SIGKILL if it is still there a few seconds later. */
+  private kill() {
+    const pid = this.child.pid;
+    if (!pid) return;
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {}
+    if (this.killTimer) return;
+    this.killTimer = setTimeout(() => {
+      try {
+        if (this.child.exitCode === null && this.child.signalCode === null) process.kill(-pid, 'SIGKILL');
+      } catch {}
+    }, KILL_GRACE_MS);
+    this.killTimer.unref();
+  }
+
+  private stop(reason: StopReason) {
+    this.stopped = true;
+    this.stopReason = reason;
+    if (this.sessionId) this.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.sessionId } });
+    // the hub exits in 300 ms: a delayed kill would never run and leave the agent orphaned
+    if (reason === 'shutdown') this.kill();
+    else setTimeout(() => this.kill(), 1500).unref();
+  }
 }

@@ -1,13 +1,21 @@
 //! OpenCode: version and install source, provider accounts, models, default model, stats.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
+use hubness_core::{
+    AccountMode, AgentModelsResponse, ExtensionScope, HarnessAccount, HarnessActionId as Id, HarnessInfo, HarnessProtocol, HarnessUsage,
+    ModelOption, ModelStyle, PluginInfo, SubagentInfo,
+};
 use serde_json::{Value, json};
 
-use crate::agents;
+use crate::AppState;
+use crate::agents::{self, Agent, AgentStatus, Started, StatePaths, acp};
 use crate::error::{ApiResult, HttpError};
+use crate::extensions::{Layout, McpFormat, McpStore, Rules, cut, p};
+use crate::runtime::Turn;
 
 use super::kit::*;
 
@@ -28,7 +36,16 @@ pub(super) async fn opencode_version() -> Option<String> {
 pub(super) struct OcProvider {
     id: String,
     name: String,
-    connections: Vec<Value>,
+    connections: Vec<OcConnection>,
+}
+
+/// One credential of a provider (`opencode auth list`).
+pub(super) struct OcConnection {
+    id: String,
+    label: String,
+    /// The login method ('' when not reported).
+    method: String,
+    active: Option<bool>,
 }
 
 pub(super) async fn opencode_providers() -> Vec<OcProvider> {
@@ -43,13 +60,11 @@ pub(super) async fn opencode_providers() -> Vec<OcProvider> {
                 .as_array()
                 .map(|cs| {
                     cs.iter()
-                        .map(|c| {
-                            let label = [&c["label"], &c["method"], &c["id"]].into_iter().find(|v| !v.is_null()).map(str_of).unwrap_or_default();
-                            let mut o = json!({ "id": str_of(&c["id"]), "label": label, "method": if c["method"].is_null() { String::new() } else { str_of(&c["method"]) } });
-                            if let Some(a) = c["active"].as_bool() {
-                                o["active"] = json!(a);
-                            }
-                            o
+                        .map(|c| OcConnection {
+                            id: str_of(&c["id"]),
+                            label: [&c["label"], &c["method"], &c["id"]].into_iter().find(|v| !v.is_null()).map(str_of).unwrap_or_default(),
+                            method: if c["method"].is_null() { String::new() } else { str_of(&c["method"]) },
+                            active: c["active"].as_bool(),
                         })
                         .collect()
                 })
@@ -136,18 +151,16 @@ pub(super) fn set_opencode_default_model(model: Option<&str>) -> ApiResult<()> {
     write_json_key(&oc_config_dir().join("opencode.json"), "model", model, Some(init), "opencode.json")
 }
 
-pub(super) fn parse_stats(out: Option<&str>) -> Value {
-    let Some(out) = out else { return Value::Null };
-    let clean = strip_ansi(out);
+pub(super) fn parse_stats(out: Option<&str>) -> Option<HarnessUsage> {
+    let clean = strip_ansi(out?);
     let num = |re: &str| regex::Regex::new(re).expect("valid").captures(&clean).and_then(|c| c[1].replace(',', "").parse::<f64>().ok());
     let tokens = regex::Regex::new(r"([\d.,]+[kKmMbB]?)\s+tokens").expect("valid").captures(&clean).map(|c| c[1].to_string());
-    let sessions = num(r"([\d,]+)\s+sessions?");
-    let prompts = num(r"([\d,]+)\s+prompts?");
+    let sessions = num(r"([\d,]+)\s+sessions?").map(|f| f as i64);
+    let prompts = num(r"([\d,]+)\s+prompts?").map(|f| f as i64);
     if sessions.is_none() && prompts.is_none() && tokens.is_none() {
-        return Value::Null;
+        return None;
     }
-    let n = |v: Option<f64>| v.map(|f| json!(f as i64)).unwrap_or(Value::Null);
-    json!({ "sessions": n(sessions), "prompts": n(prompts), "tokens": tokens })
+    Some(HarnessUsage { sessions, prompts, tokens })
 }
 
 pub(super) async fn opencode_source(real: Option<&Path>) -> (Option<String>, &'static str, bool) {
@@ -205,7 +218,7 @@ pub(super) fn opencode_upgrade_command(real: Option<&Path>, latest: Option<&str>
     )
 }
 
-pub(super) async fn opencode_harness() -> Value {
+pub(super) async fn opencode_harness() -> HarnessInfo {
     let bin = opencode_bin();
     let real = resolve_bin(&bin);
     let installed = parse_version(run_cli(&bin, &["--version"], Duration::from_secs(20), &[]).await.as_deref());
@@ -213,47 +226,158 @@ pub(super) async fn opencode_harness() -> Value {
     let update =
         if pacman { "sudo pacman -Syu opencode".to_string() } else { opencode_upgrade_command(real.as_deref(), latest.as_deref()) };
     let version = version_info(installed.as_deref(), latest.as_deref(), if installed.is_some() { source } else { "—" }, Some(&update));
-    let mut info = json!({
-        "kind": OPENCODE, "label": "Opencode", "protocol": "acp", "pinned": false, "version": version,
-        "auth": null, "accountMode": "providers", "limits": null, "limitsAsOf": null, "defaultModelEdit": "search",
-    });
-    let o = info.as_object_mut().expect("object");
+    let mut info = HarnessInfo {
+        kind: OPENCODE.into(),
+        label: "Opencode".into(),
+        protocol: HarnessProtocol::Acp,
+        pinned: false,
+        version,
+        actions: vec![
+            act(Id::Install, "curl -fsSL https://opencode.ai/install | bash"),
+            action(Id::Install, "sudo pacman -S opencode", false, true),
+        ],
+        accounts: vec![],
+        auth: None,
+        account_mode: AccountMode::Providers,
+        limits: None,
+        limits_as_of: None,
+        models: vec![],
+        default_model: None,
+        default_model_edit: Some(ModelStyle::Search),
+        usage: None,
+    };
     if installed.is_none() {
-        o.insert(
-            "actions".into(),
-            json!([
-                act("install", "curl -fsSL https://opencode.ai/install | bash"),
-                action("install", "sudo pacman -S opencode", false, true)
-            ]),
-        );
-        o.insert("accounts".into(), json!([]));
-        o.insert("defaultModel".into(), Value::Null);
-        o.insert("models".into(), json!([]));
-        o.insert("usage".into(), Value::Null);
         return info;
     }
     // opencode commands run one at a time: in parallel the CLI sometimes returns empty output
     let providers = opencode_providers().await;
     let stats = if providers.is_empty() { None } else { run_cli(&bin, &["stats"], Duration::from_secs(15), &[]).await };
     let models = connected_models(Some(&providers)).await;
-    let accounts: Vec<Value> = providers
+    info.accounts = providers
         .iter()
         .flat_map(|p| {
             let single = p.connections.len() == 1;
-            p.connections.iter().map(move |c| {
-                json!({
-                    "id": c["id"], "label": c["label"],
-                    "detail": c["method"].as_str().filter(|m| !m.is_empty()),
-                    "loggedIn": true, "active": c["active"].as_bool().unwrap_or(single),
-                    "provider": p.id, "providerName": p.name,
-                })
+            p.connections.iter().map(move |c| HarnessAccount {
+                id: c.id.clone(),
+                label: c.label.clone(),
+                detail: Some(c.method.clone()).filter(|m| !m.is_empty()),
+                logged_in: true,
+                active: c.active.unwrap_or(single),
+                provider: Some(p.id.clone()),
+                provider_name: Some(p.name.clone()),
             })
         })
         .collect();
-    o.insert("actions".into(), json!([action("update", &update, !pacman, true), act("login", &format!("{} auth login", shq(&bin)))]));
-    o.insert("accounts".into(), json!(accounts));
-    o.insert("defaultModel".into(), json!(opencode_default_model()));
-    o.insert("models".into(), json!(models.iter().map(|id| json!({ "id": id, "label": id })).collect::<Vec<_>>()));
-    o.insert("usage".into(), parse_stats(stats.as_deref()));
+    info.actions = vec![action(Id::Update, &update, !pacman, true), act(Id::Login, &format!("{} auth login", shq(&bin)))];
+    info.default_model = opencode_default_model();
+    info.models = models.into_iter().map(ModelOption::plain).collect();
+    info.usage = parse_stats(stats.as_deref());
     info
+}
+
+// ---------- the agent ----------
+
+/// The config folder the extensions are read from: $XDG_CONFIG_HOME/opencode.
+fn config_dir() -> PathBuf {
+    env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("opencode")
+}
+
+/// opencode.json, or opencode.jsonc when only that one exists.
+fn config_file() -> PathBuf {
+    let (json, jsonc) = (config_dir().join("opencode.json"), config_dir().join("opencode.jsonc"));
+    if !json.exists() && jsonc.exists() { jsonc } else { json }
+}
+
+pub(crate) struct Opencode;
+
+impl Agent for Opencode {
+    fn kind(&self) -> &'static str {
+        OPENCODE
+    }
+
+    fn label(&self) -> &'static str {
+        "Opencode"
+    }
+
+    fn status(&self) -> BoxFuture<'_, AgentStatus> {
+        Box::pin(async {
+            let v = opencode_version().await;
+            let detail = v.as_ref().map(|v| format!("CLI {v}")).unwrap_or_else(|| not_found(&opencode_bin()));
+            AgentStatus { available: v.is_some(), detail, version: parse_version(v.as_deref()), signed_in: None }
+        })
+    }
+
+    fn models<'a>(&'a self, _s: &'a AppState) -> BoxFuture<'a, AgentModelsResponse> {
+        Box::pin(async { AgentModelsResponse { models: connected_models(None).await, options: None } })
+    }
+
+    fn harness<'a>(&'a self, _s: &'a AppState, _refresh: bool) -> BoxFuture<'a, HarnessInfo> {
+        Box::pin(opencode_harness())
+    }
+
+    fn set_default_model(&self, model: Option<&str>) -> ApiResult<()> {
+        set_opencode_default_model(model)
+    }
+
+    fn accounts_cli(&self) -> Option<String> {
+        Some(opencode_bin())
+    }
+
+    fn mcp_store(&self) -> McpStore {
+        McpStore { format: McpFormat::Opencode, user_file: config_file(), transports: ALL_TRANSPORTS }
+    }
+
+    fn extensions(&self, project: Option<&Path>) -> Layout {
+        let base = config_dir();
+        let mut l = Layout {
+            subagent_mode: Some("subagent"),
+            plugins_how_to: Some("// opencode.json\n{ \"plugin\": [\"<npm-package>\"] }"),
+            ..Layout::default()
+        };
+        for (dirs, name) in [(&mut l.skills, "skill"), (&mut l.agents, "agent"), (&mut l.commands, "command")] {
+            dirs.push((base.join(name), ExtensionScope::User));
+            dirs.push((base.join(format!("{name}s")), ExtensionScope::User));
+            if let Some(pr) = project {
+                dirs.push((pr.join(".opencode").join(name), ExtensionScope::Project));
+                dirs.push((pr.join(".opencode").join(format!("{name}s")), ExtensionScope::Project));
+            }
+        }
+        l.rules.push(Rules::new("AGENTS.md", base.join("AGENTS.md"), ExtensionScope::User));
+        if let Some(pr) = project {
+            l.rules.push(Rules::new("AGENTS.md", pr.join("AGENTS.md"), ExtensionScope::Project));
+        }
+        // agents and plugins listed in the config itself
+        let file = config_file();
+        let cfg = read_json(&file).unwrap_or(Value::Null);
+        if let Some(agents) = cfg["agent"].as_object() {
+            for (name, a) in agents {
+                if !a.is_object() {
+                    continue;
+                }
+                l.more_agents.push(SubagentInfo {
+                    name: name.clone(),
+                    description: a["description"].as_str().map(|d| cut(d, 1000)).unwrap_or_default(),
+                    model: a["model"].as_str().map(String::from),
+                    path: p(&file),
+                    scope: ExtensionScope::User,
+                });
+            }
+        }
+        for name in cfg["plugin"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            l.plugins.push(PluginInfo { name: name.into(), version: None, enabled: true, path: p(&file), scope: ExtensionScope::User });
+        }
+        l
+    }
+
+    fn state_paths(&self, h: &Path, _data_dir: &Path) -> StatePaths {
+        // config, plugins, agents — and the tools it downloads into bin and runs outside the sandbox too
+        StatePaths {
+            writable: [".local/share/opencode", ".local/state/opencode"].iter().map(|d| h.join(d)).collect(),
+            read_only: [".config/opencode", ".local/share/opencode/bin"].iter().map(|d| h.join(d)).collect(),
+        }
+    }
+
+    fn start(&self, turn: Arc<Turn>) -> Result<Started, String> {
+        acp::start(&acp::OPENCODE, turn)
+    }
 }

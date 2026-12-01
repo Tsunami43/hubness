@@ -13,7 +13,7 @@ pub mod settings;
 pub mod shell;
 
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Screen};
+use crate::core::{Action, Ctx, Handled, Msg, Screen};
 use crate::ui::Theme;
 
 pub struct GroupScreen {
@@ -30,6 +30,8 @@ impl GroupScreen {
             Tab::new("shell", "Shell", Box::new(shell::tab(id))),
             Tab::new("ssh", "SSH", Box::new(crate::screens::ssh::Bindings::group(id))),
             Tab::new("settings", "Settings", Box::new(settings::SettingsTab::new(id))),
+            Tab::new("git-access", "Git access", Box::new(crate::screens::git_logins::GitLogins::group(id))),
+            Tab::new("mcp", "MCP", Box::new(crate::screens::project_mcp::McpBindings::group(id))),
         ];
         Self { id: id.to_string(), group: Value::Null, tabs: Tabs::new(tabs) }
     }
@@ -75,6 +77,10 @@ impl Screen for GroupScreen {
         }
     }
 
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        self.tabs.on_msg(msg, ctx);
+    }
+
     fn on_stream(&mut self, key: &str, msg: Value, ctx: &mut Ctx) {
         self.tabs.on_stream(key, msg, ctx);
     }
@@ -117,5 +123,15 @@ impl Screen for GroupScreen {
 
     fn on_action(&mut self, key: &str, ctx: &mut Ctx) {
         self.tabs.on_action(key, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_group_screen_passes_its_tabs_answers_on() {
+        crate::screens::tabs::forwarding::check(GroupScreen::new("g1"), |s, tabs| s.tabs = tabs);
     }
 }

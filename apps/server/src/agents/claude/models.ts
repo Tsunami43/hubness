@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import type { ModelOption } from '@hubness/shared';
+import { childEnv } from '../../config.ts';
 import { kv } from '../../db/index.ts';
 import { CLAUDE_BIN } from './accounts.ts';
+import type { Json } from '../kit.ts';
 
 /**
  * Claude Code models as the CLI itself lists them (the /model picker): the `initialize`
@@ -18,14 +20,13 @@ const FALLBACK: ModelOption[] = [
   { id: 'haiku', label: 'Haiku' },
 ];
 
-type Json = Record<string, any>;
-
 function readModels(): Promise<ModelOption[] | null> {
   return new Promise((resolve) => {
     let p: ReturnType<typeof spawn>;
     try {
       p = spawn(CLAUDE_BIN, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'], {
         cwd: tmpdir(),
+        env: childEnv(),
         stdio: ['pipe', 'pipe', 'ignore'],
       });
     } catch {
@@ -43,6 +44,8 @@ function readModels(): Promise<ModelOption[] | null> {
     const timer = setTimeout(() => finish(null), 30_000);
     p.on('error', () => finish(null));
     p.on('close', () => finish(null));
+    // a CLI that dies right away closes stdin: the write below must not take the hub down (EPIPE)
+    p.stdin!.on('error', () => {});
     p.stdout!.on('data', (d: Buffer) => {
       buf += d.toString();
       let nl: number;

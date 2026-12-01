@@ -23,7 +23,7 @@ pub mod shell;
 pub mod termpane;
 
 use super::tabs::{Tab, Tabs};
-use crate::core::{Action, Ctx, Handled, Screen};
+use crate::core::{Action, Ctx, Handled, Msg, Screen};
 use crate::ui::Theme;
 
 pub struct ProjectScreen {
@@ -77,6 +77,8 @@ impl ProjectScreen {
             Tab::new("secrets", "Secrets", Box::new(secrets::SecretsTab::new(id))),
             Tab::new("ssh", "SSH", Box::new(crate::screens::ssh::Bindings::project(id))),
             Tab::new("settings", "Settings", Box::new(settings::SettingsTab::new(id))),
+            Tab::new("git-access", "Git access", Box::new(crate::screens::git_logins::GitLogins::project(id))),
+            Tab::new("mcp", "MCP", Box::new(crate::screens::project_mcp::McpBindings::project(id))),
         ];
         Self { id: id.to_string(), project: Value::Null, tabs: Tabs::new(tabs), opener }
     }
@@ -141,6 +143,11 @@ impl Screen for ProjectScreen {
         self.follow_opener(ctx);
     }
 
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        self.tabs.on_msg(msg, ctx);
+        self.follow_opener(ctx);
+    }
+
     fn on_stream(&mut self, key: &str, msg: Value, ctx: &mut Ctx) {
         self.tabs.on_stream(key, msg, ctx);
     }
@@ -184,5 +191,21 @@ impl Screen for ProjectScreen {
     fn on_action(&mut self, key: &str, ctx: &mut Ctx) {
         self.tabs.on_action(key, ctx);
         self.follow_opener(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_project_screen_passes_its_tabs_answers_on() {
+        crate::screens::tabs::forwarding::check(ProjectScreen::new("p1"), |s, tabs| s.tabs = tabs);
+    }
+
+    #[test]
+    fn every_project_tab_is_within_reach() {
+        // more tabs than Alt+1…9: the bar scrolls and `Space t` has a key for each
+        assert_eq!(ProjectScreen::new("p1").tab_names().len(), 11);
     }
 }

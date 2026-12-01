@@ -456,6 +456,142 @@ impl TermSize {
     }
 }
 
+/// Compose's global options that take a value as the next word (`-f dev.yml`; `--file=dev.yml` is one word).
+const COMPOSE_VALUE_OPTIONS: &[&str] = &[
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--profile",
+    "--env-file",
+    "--project-directory",
+    "--ansi",
+    "--parallel",
+    "--progress",
+    "-c",
+    "--context",
+    "-H",
+    "--host",
+    "--log-level",
+];
+
+/// `NAME=value` before a command.
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else { return false };
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `docker compose … up` (or `docker-compose … up`) → the same compose with `stop`: on Stop the
+/// containers must go too. The daemon owns them; the compose client is killed after 3 s, long
+/// before compose's own 10 s stop timeout, and the containers would keep running and holding
+/// their ports.
+///
+/// Only the plain form is taken, word by word (the TS server does exactly the same): commands
+/// joined by `&&` or `;`, of which `cd <folder>` ones are kept (the stop runs where the `up`
+/// ran) and the first `[NAME=value…] docker compose [global options] up …` is the one to stop.
+/// Only options may stand before `up` — `docker compose run … up` starts a container, it is not
+/// an `up`. Anything the shell would expand or nest (quotes, backticks, `$(…)`, pipes,
+/// subshells, redirects, several lines) gives None: the stop command is never guessed.
+pub fn compose_stop_command(command: &str) -> Option<String> {
+    if command.contains(['`', '\'', '"', '\\', '|', '(', ')', '<', '>', '\n', '\r']) || command.contains("$(") {
+        return None;
+    }
+    let mut cds: Vec<String> = vec![];
+    for part in command.split("&&").flat_map(|p| p.split(';')) {
+        if part.contains('&') {
+            return None;
+        }
+        let words: Vec<&str> = part.split_whitespace().collect();
+        if words.first() == Some(&"cd") {
+            if words.len() != 2 {
+                return None;
+            }
+            cds.push(format!("cd {}", words[1]));
+            continue;
+        }
+        let mut i = words.iter().take_while(|w| is_assignment(w)).count();
+        let two = words.get(i) == Some(&"docker") && words.get(i + 1) == Some(&"compose");
+        if !two && words.get(i) != Some(&"docker-compose") {
+            continue;
+        }
+        i += if two { 2 } else { 1 };
+        while let Some(w) = words.get(i).filter(|w| w.starts_with('-')) {
+            i += if COMPOSE_VALUE_OPTIONS.contains(w) { 2 } else { 1 };
+        }
+        if words.get(i) != Some(&"up") {
+            continue;
+        }
+        cds.push(format!("{} stop", words[..i].join(" ")));
+        return Some(cds.join(" && "));
+    }
+    None
+}
+
+/// How long a compose stop may take before it is given up (compose's own timeout is 10 s per container).
+const COMPOSE_STOP: Duration = Duration::from_secs(60);
+
+/// A compose stop in progress: the project of its run, and whether it has ended.
+type ComposeStop = (String, tokio::sync::watch::Receiver<bool>);
+
+/// Compose stops in progress, by run: a new start of the run and the removal of the project's
+/// folder wait for them.
+static COMPOSE_STOPS: LazyLock<Mutex<HashMap<String, ComposeStop>>> = LazyLock::new(Mutex::default);
+
+/// Stop the containers of a compose run: on its own, it outlives the compose client that is
+/// being killed. A stop that can't start (the folder is gone, no bash) is no stop.
+fn compose_stop(project_id: &str, run_id: &str, command: &str, cwd: &str, env: &[(String, String)]) {
+    use std::os::unix::process::CommandExt;
+    let mut stops = lock(&COMPOSE_STOPS);
+    // one stop at a time (Stop pressed twice)
+    if stops.contains_key(run_id) {
+        return;
+    }
+    let child = std::process::Command::new("bash")
+        .args(["-lc", command])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(crate::config::child_env())
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return };
+    let (done, ended) = tokio::sync::watch::channel(false);
+    stops.insert(run_id.to_string(), (project_id.to_string(), ended));
+    drop(stops);
+    let run_id = run_id.to_string();
+    std::thread::spawn(move || {
+        let until = Instant::now() + COMPOSE_STOP;
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= until {
+                crate::agents::kill_group(child.id(), libc::SIGKILL);
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        lock(&COMPOSE_STOPS).remove(&run_id);
+        let _ = done.send(true);
+    });
+}
+
+/// Wait for compose stops in progress: of one run (before it starts again — a new `up` would
+/// attach to the containers that are going down and die with them) or of a project's runs
+/// (before its folder is removed: compose reads its file from there).
+pub async fn compose_stops_done(run_id: Option<&str>, project_id: Option<&str>) {
+    let waiting: Vec<tokio::sync::watch::Receiver<bool>> = lock(&COMPOSE_STOPS)
+        .iter()
+        .filter(|(run, (project, _))| run_id.is_some_and(|r| r == run.as_str()) || project_id.is_some_and(|p| p == project))
+        .map(|(_, (_, ended))| ended.clone())
+        .collect();
+    for mut ended in waiting {
+        let _ = ended.wait_for(|over| *over).await;
+    }
+}
+
 /// Start a run command (one run at a time: a running one is returned as is).
 pub fn start_run(db: &Connection, config: &Config, p: &Project, id: &str, size: &TermSize) -> ApiResult<RunState> {
     let r = run_or_404(db, p, id)?;
@@ -466,6 +602,24 @@ pub fn start_run(db: &Connection, config: &Config, p: &Project, id: &str, size: 
     let env = secrets::env(db, &config.data_dir, &p.id)?;
     let spec = environments::exec_command(db, config, &Scope::Project(p.clone()), Some(&r.command), env, r.docker)?;
     let docker = environments::runtime_of(db, p)?.environment == RuntimeEnvironment::Docker;
+    // compose on this machine: not in a docker-environment project (the command runs in the
+    // container) and not in the sandbox (no Docker socket there — and the stop itself would run
+    // outside it)
+    let sandboxed = !r.docker && environments::project_sandbox(db, p)?;
+    let stop = if docker || sandboxed { None } else { compose_stop_command(&r.command) };
+    let on_kill: Option<terminal::Callback> = match stop {
+        Some(stop) => {
+            let (prev, cwd, env) = (spec.on_kill, spec.cwd.clone(), spec.env.clone());
+            let (project_id, run_id) = (p.id.clone(), r.id.clone());
+            Some(Box::new(move || {
+                if let Some(f) = &prev {
+                    f();
+                }
+                compose_stop(&project_id, &run_id, &stop, &cwd, &env);
+            }))
+        }
+        None => spec.on_kill,
+    };
     let entry = Arc::new(Mutex::new(Running::default()));
     let key = preview_key(&p.id, &r.id);
     let host = config.host.clone();
@@ -501,7 +655,7 @@ pub fn start_run(db: &Connection, config: &Config, p: &Project, id: &str, size: 
         rows: size.rows,
         on_output: Some(Box::new(on_output)),
         on_exit: Some(Box::new(on_exit)),
-        on_kill: spec.on_kill,
+        on_kill,
     });
     lock(&entry).job_id = job.id;
     lock(&RUNNING).insert(r.id.clone(), entry);
@@ -681,6 +835,8 @@ async fn start_route(
     LenientBody(size): LenientBody<TermSize>,
 ) -> ApiResult<Json<RunState>> {
     size.check()?;
+    // the containers of the previous run are still stopping (waited for without the database)
+    compose_stops_done(Some(&rid), None).await;
     s.with(|db, cfg| start_run(db, cfg, &catalog::project_or_404(db, &id)?, &rid, &size))
 }
 
@@ -750,7 +906,15 @@ pub fn preview_port_for(db: &Connection, config: &Config, p: &Project, port: u16
         crate::tailscale::expose(pp);
         return Ok(pp);
     }
+    // a preview port (or the hub) as the app: the proxy would forward to itself, again and again
+    if preview::preview_key_by_port(port).is_some_and(|k| k.starts_with(&format!("{}:", p.id))) {
+        return Ok(port);
+    }
+    // (a container's ports are its own: the proxy goes to the container's address, no loop)
     let docker = environments::runtime_of(db, p)?.environment == RuntimeEnvironment::Docker;
+    if !docker && (preview::in_preview_range(port) || port == config.port) {
+        return Err(HttpError::bad_request("This port is a hub or preview port, not an app"));
+    }
     preview::ensure_preview(&config.host, &format!("{}:port:{port}", p.id), preview_target(docker, &p.id, port))
         .ok_or_else(|| HttpError::new(503, "No free preview ports (HUBNESS_PREVIEW_PORTS)"))
 }
@@ -789,6 +953,54 @@ async fn preview_logs_clear(State(s): State<AppState>, UrlPath((id, port)): Ids)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_of_a_compose_run_stops_its_containers() {
+        // the same cases as the TS server's test (domain.test.ts): keep the two lists alike
+        for (command, stop) in [
+            ("docker compose up --build", "docker compose stop"),
+            ("docker-compose up", "docker-compose stop"),
+            ("docker compose -f dev.yml -p shop --profile web up -d", "docker compose -f dev.yml -p shop --profile web stop"),
+            ("npm i && docker compose up", "docker compose stop"),
+            ("docker compose --project-name up-stack up", "docker compose --project-name up-stack stop"),
+            ("docker compose -p up up", "docker compose -p up stop"),
+            ("docker compose --file=dev.yml up", "docker compose --file=dev.yml stop"),
+            // the stop runs where the `up` ran
+            ("cd infra && docker compose up", "cd infra && docker compose stop"),
+            ("cd a; cd b && docker compose -f x.yml up --build", "cd a && cd b && docker compose -f x.yml stop"),
+            ("COMPOSE_FILE=dev.yml FOO=1 docker compose up", "COMPOSE_FILE=dev.yml FOO=1 docker compose stop"),
+            ("docker compose -f $HOME/c.yml up", "docker compose -f $HOME/c.yml stop"),
+        ] {
+            assert_eq!(compose_stop_command(command).as_deref(), Some(stop), "{command}");
+        }
+        for c in [
+            // not an `up`: nothing to stop on Stop
+            "docker compose logs -f --tail=200",
+            "docker compose down",
+            "npm run dev",
+            "docker run -p 80:80 nginx",
+            "echo docker compose up-to-date",
+            "docker compose up-to-date",
+            "mydocker compose up",
+            // a subcommand before `up`: `… stop` in its place would start a container
+            "docker compose run --rm migrate up",
+            "docker compose exec db tool up",
+            "sudo docker compose up",
+            // what a shell would expand or nest is never guessed
+            "docker compose -f $(pwd)/c.yml up",
+            "docker compose -f `pwd`/c.yml up",
+            "docker compose -f \"my file.yml\" up",
+            "docker compose -f 'c.yml' up",
+            "(cd infra && docker compose up)",
+            "docker compose up | tee log",
+            "docker compose up > log",
+            "sleep 1 & docker compose up",
+            "cd a b && docker compose up",
+            "true\ndocker compose up",
+        ] {
+            assert_eq!(compose_stop_command(c), None, "{c}");
+        }
+    }
+
     use super::*;
     use hubness_core::ProjectKind;
 

@@ -24,11 +24,175 @@ pub struct Exec {
     pub stderr: String,
 }
 
-/// Run git in `cwd`. Like Node's `execFile`: a failure to start, a signal or a timeout is
-/// exit code 1, and a failed run without stderr reports `Command failed: git …`.
+/// Put before every hub git call: a sandboxed agent can write `.git/config` and hooks, and the
+/// hub runs git outside the sandbox, so programs the repository names are never started. Only
+/// https, http, ssh and local-path transports are used (no remote helper such as `ext::`).
+/// Enough for calls that only list or read config (`ls-files`, `check-ignore`, `config`);
+/// everything else goes through `guarded` below, which also handles what can't be switched off
+/// with a fixed option (see `repo_guard`).
+pub const SAFE_ARGS: [&str; 18] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.askPass=",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "protocol.http.allow=always",
+    "-c",
+    "protocol.ssh.allow=always",
+    "-c",
+    "protocol.file.allow=always",
+];
+
+/// Keys of a repository's own config (`.git/config`, a worktree's, files they include) that start
+/// a program or send the connection elsewhere. The same expression as `NAMED` in git.ts.
+const NAMED: &str = r"^(filter\..*\.(clean|smudge|process)|merge\..*\.driver|gpg\.(.*\.)?program|gpg\.ssh\.defaultkeycommand|http\..*|url\..*|credential\..*|remote\..*\.(proxy|proxyauthmethod|vcs|uploadpack|receivepack)|core\.gitproxy|protocol\..*)$";
+static FILTER_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^filter\.(.*)\.(clean|smudge|process)$").unwrap());
+
+/// What the repository's own config would make git do, and how the hub's git avoids it.
+#[derive(Debug, Default, PartialEq)]
+pub struct RepoGuard {
+    /// `-c` options that switch the repository's filters off (reads show the stored content).
+    pub args: Vec<String>,
+    /// The key that keeps the hub from changing files and commits here (a filter, merge driver or signing program).
+    pub write: Option<String>,
+    /// The key that keeps the hub from fetching, pulling and pushing here (a proxy, URL rewrite, credential helper…).
+    pub net: Option<String>,
+    /// Nothing can run: the config can't be read, or a key can't be overridden.
+    pub fatal: Option<String>,
+}
+
+/// The message of an operation the hub refuses (the same text as `blockedMessage` in git.ts).
+pub fn blocked_message(key: &str) -> String {
+    format!(
+        "This repository's own git config sets {key}, which starts a program or sends the connection elsewhere, so hubness doesn't run this here. Remove it (git config --unset-all '{key}') or set it in your global git config instead."
+    )
+}
+
+/// A `credential.*` key that starts no program of the repository's choosing: anything but a
+/// helper, and a helper that is one of git's own by name (`credential.helper = store` is what
+/// people set by hand). The same rule as `harmlessCredentialKey` in git.ts.
+pub fn harmless_credential_key(key: &str, value: &str) -> bool {
+    key.starts_with("credential.")
+        && (!key.ends_with(".helper")
+            || ["", "store", "cache", "osxkeychain", "manager", "manager-core", "libsecret", "wincred"].contains(&value))
+}
+
+/// Read what the repository's own config names. A value that the user's global or system config
+/// also holds is the user's own (git-lfs set up both ways) and is left alone. The rest: filters
+/// are switched off for this run, and operations that would need them — or that would carry a
+/// login past a proxy or a rewritten URL — are refused with the key in the message.
+pub async fn repo_guard(cwd: &Path) -> RepoGuard {
+    let r = run(cwd, &["config", "--show-scope", "--includes", "-z", "--get-regexp", NAMED], DEFAULT_TIMEOUT, &[]).await;
+    let mut guard = RepoGuard::default();
+    if r.code == 1 && r.stdout.is_empty() {
+        return guard;
+    }
+    if r.code != 0 {
+        let why = r.stderr.trim();
+        guard.fatal = Some(if why.is_empty() { "git config failed".to_string() } else { why.to_string() });
+        return guard;
+    }
+    let parts: Vec<&str> = r.stdout.split('\0').collect();
+    let mut own: Vec<(&str, &str)> = vec![];
+    let mut outside: HashMap<&str, Vec<&str>> = HashMap::new();
+    for [scope, entry] in parts.as_chunks::<2>().0 {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if *scope == "local" || *scope == "worktree" {
+            own.push((key, value));
+        } else {
+            outside.entry(key).or_default().push(value);
+        }
+    }
+    let mut filters: Vec<&str> = vec![];
+    for (key, value) in own {
+        if outside.get(key).is_some_and(|v| v.contains(&value)) || harmless_credential_key(key, value) {
+            continue;
+        }
+        if let Some(m) = FILTER_KEY.captures(key) {
+            let name = m.get(1).map_or("", |g| g.as_str());
+            // `-c name=value` ends the name at the first "=": such a driver can't be switched off
+            if name.contains(['=', '\n']) {
+                return RepoGuard { fatal: Some(blocked_message(key)), ..RepoGuard::default() };
+            }
+            let back = outside.get(key).and_then(|v| v.last()).copied().unwrap_or("");
+            guard.args.extend(["-c".to_string(), format!("{key}={back}")]);
+            if !filters.contains(&name) {
+                filters.push(name);
+            }
+        }
+        let slot = if ["filter.", "merge.", "gpg."].iter().any(|p| key.starts_with(p)) { &mut guard.write } else { &mut guard.net };
+        if slot.is_none() {
+            *slot = Some(key.to_string());
+        }
+    }
+    // a required filter that is switched off would fail the run
+    for name in filters {
+        guard.args.extend(["-c".to_string(), format!("filter.{name}.required=false")]);
+    }
+    guard
+}
+
+/// The git subcommand of an argument list (after the leading `-c name=value` pairs): its
+/// position, its name and the word after it.
+fn subcommand<'a>(args: &[&'a str]) -> (usize, &'a str, &'a str) {
+    let mut at = 0;
+    while args.get(at) == Some(&"-c") {
+        at += 2;
+    }
+    (at, args.get(at).copied().unwrap_or(""), args.get(at + 1).copied().unwrap_or(""))
+}
+
+#[derive(PartialEq)]
+enum CallKind {
+    /// None of the repository's programs: refs and config only.
+    Plain,
+    /// Filters, when files are compared.
+    Read,
+    /// The connection.
+    Net,
+    /// Everything else, also any call nobody classified.
+    Write,
+}
+
+/// How much of the repository's config a git call meets.
+fn call_kind(name: &str, sub: &str) -> CallKind {
+    match (name, sub) {
+        ("stash", "list") => CallKind::Plain,
+        ("stash", "show") => CallKind::Read,
+        ("config" | "rev-parse" | "for-each-ref" | "symbolic-ref" | "remote" | "branch" | "log", _) => CallKind::Plain,
+        ("status" | "diff" | "show", _) => CallKind::Read,
+        ("fetch" | "pull" | "push", _) => CallKind::Net,
+        _ => CallKind::Write,
+    }
+}
+
+/// No external diff program and no textconv, whatever the repository's attributes and config say.
+fn without_diff_programs<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let (at, name, sub) = subcommand(args);
+    let stash_show = name == "stash" && sub == "show";
+    if !(matches!(name, "diff" | "show" | "log") || stash_show) {
+        return args.to_vec();
+    }
+    let after = (at + if stash_show { 2 } else { 1 }).min(args.len());
+    [&args[..after], &["--no-ext-diff", "--no-textconv"], &args[after..]].concat()
+}
+
+/// Run git in `cwd` with the fixed options (`SAFE_ARGS`) only: for calls that read refs or
+/// config, and for folders that are not a project's repository. Like Node's `execFile`: a
+/// failure to start, a signal or a timeout is exit code 1, and a failed run without stderr
+/// reports `Command failed: git …`.
 pub async fn run(cwd: &Path, args: &[&str], timeout: Duration, extra_env: &[(String, String)]) -> Exec {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args)
+    cmd.args(SAFE_ARGS)
+        .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(crate::config::child_env())
@@ -58,8 +222,32 @@ pub async fn run(cwd: &Path, args: &[&str], timeout: Duration, extra_env: &[(Str
     Exec { code, stdout, stderr }
 }
 
+/// Every git the hub runs in a project's repository. A call that compares or changes files, or
+/// talks to a remote, first reads what the repository's own config names (`repo_guard`) and is
+/// refused, or runs with it switched off.
+async fn guarded(cwd: &Path, args: &[&str], timeout: Duration, extra_env: &[(String, String)]) -> Exec {
+    let (_, name, sub) = subcommand(args);
+    let kind = call_kind(name, sub);
+    let mut off: Vec<String> = vec![];
+    if kind != CallKind::Plain {
+        let guard = repo_guard(cwd).await;
+        let key = match kind {
+            CallKind::Read | CallKind::Plain => None,
+            // a pull also checks files out
+            CallKind::Net => guard.net.or(if name == "pull" { guard.write } else { None }),
+            CallKind::Write => guard.write,
+        };
+        if let Some(stderr) = guard.fatal.or(key.map(|k| blocked_message(&k))) {
+            return Exec { code: 1, stdout: String::new(), stderr };
+        }
+        off = guard.args;
+    }
+    let full: Vec<&str> = off.iter().map(String::as_str).chain(without_diff_programs(args)).collect();
+    run(cwd, &full, timeout, extra_env).await
+}
+
 async fn git(cwd: &Path, args: &[&str]) -> Exec {
-    run(cwd, args, DEFAULT_TIMEOUT, &[]).await
+    guarded(cwd, args, DEFAULT_TIMEOUT, &[]).await
 }
 
 fn op(r: Exec) -> GitOpResult {
@@ -67,21 +255,142 @@ fn op(r: Exec) -> GitOpResult {
     GitOpResult { ok: r.code == 0, output: format!("{}{sep}{}", r.stdout, r.stderr).trim().to_string(), auth: None }
 }
 
-/// Fetch and push URLs of all remotes.
-async fn remote_urls(cwd: &Path) -> Vec<String> {
-    let r = git(cwd, &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"]).await;
-    r.stdout.split('\n').map(|l| l.find(' ').map(|i| &l[i + 1..]).unwrap_or(l).trim().to_string()).filter(|l| !l.is_empty()).collect()
+static REMOTE_URL_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^remote\.(.*)\.(?:url|pushurl)$").unwrap());
+
+/// The remotes (by name) with their fetch and push URLs.
+async fn remotes(cwd: &Path) -> Vec<(String, Vec<String>)> {
+    let r = git(cwd, &["config", "-z", "--get-regexp", r"^remote\..*\.(url|pushurl)$"]).await;
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    for entry in r.stdout.split('\0') {
+        let Some((key, value)) = entry.split_once('\n') else { continue };
+        let (Some(m), url) = (REMOTE_URL_KEY.captures(key), value.trim()) else { continue };
+        if url.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|(name, _)| *name == m[1]) {
+            Some((_, urls)) => urls.push(url.to_string()),
+            None => out.push((m[1].to_string(), vec![url.to_string()])),
+        }
+    }
+    out
 }
 
-/// Fetch / pull / push: with the stored logins of the remotes' hosts; an access refusal is recognised.
-async fn network_op(s: &AppState, cwd: &Path, args: &[&str]) -> crate::error::ApiResult<GitOpResult> {
+/// Fetch and push URLs of all remotes.
+async fn remote_urls(cwd: &Path) -> Vec<String> {
+    remotes(cwd).await.into_iter().flat_map(|(_, urls)| urls).collect()
+}
+
+static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(/|\.\.?/|file://)").unwrap());
+static HELPER_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z0-9+.-]+::").unwrap());
+
+/// An address the hub fetches from: https / http, ssh (also `git@host:path`) or a local path —
+/// not `git://`, not a remote helper (`ext::…`, `anything::…`).
+pub fn fetchable(url: &str) -> bool {
+    if LOCAL_PATH.is_match(url) {
+        return true;
+    }
+    !url.to_ascii_lowercase().starts_with("git://") && !HELPER_URL.is_match(url) && parse_remote(url).is_some()
+}
+
+/// Network options: no `ext::` transport and an ssh command from outside the repository —
+/// `GIT_SSH_COMMAND` (wins over config by itself), else the user's global / system
+/// `core.sshCommand`, else `GIT_SSH`, else plain ssh.
+async fn network_args(cwd: &Path) -> Vec<String> {
+    let mut args = vec!["-c".to_string(), "protocol.ext.allow=never".to_string()];
+    if std::env::var_os("GIT_SSH_COMMAND").is_some_and(|v| !v.is_empty()) {
+        return args;
+    }
+    let mut ssh = String::new();
+    for scope in ["--global", "--system"] {
+        if ssh.is_empty() {
+            ssh = git(cwd, &["config", scope, "--get", "core.sshCommand"]).await.stdout.trim().to_string();
+        }
+    }
+    if ssh.is_empty() {
+        ssh = std::env::var("GIT_SSH").ok().filter(|v| !v.is_empty()).map(|v| crate::proc::shq(&v)).unwrap_or_else(|| "ssh".into());
+    }
+    args.extend(["-c".to_string(), format!("core.sshCommand={ssh}")]);
+    args
+}
+
+/// Hosts of all remotes (https and ssh), each once.
+pub async fn remote_hosts(cwd: &Path) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for h in remote_urls(cwd).await.iter().filter_map(|u| parse_remote(u).map(|r| r.host)) {
+        if !h.is_empty() && !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// In the repository's config: what the hub wrote as the author (`Name <e-mail>`), so it can take it back.
+const AUTHOR_MARK: &str = "hubness.author";
+
+/// The commit author of the login the project pushes `origin` with (see `author_for`),
+/// written to the repository's own config when it differs: commits from the Git panel, the
+/// agent and the terminal all carry it. Only a whole author is written (a name and an e-mail),
+/// and only when the folder is the repository's top level (a folder inside somebody else's
+/// repository is not the project's to configure). What the hub wrote is marked
+/// (`hubness.author`): when no login with an author applies any more, it is taken back —
+/// unless it was changed by hand since.
+pub async fn sync_author(s: &AppState, cwd: impl AsRef<Path>, project_id: Option<&str>) {
+    let cwd = cwd.as_ref();
+    if !cwd.join(".git").exists() {
+        return;
+    }
+    let r = git(cwd, &["config", "--local", "-z", "--get-regexp", r"^(remote\..*\.url|user\.name|user\.email|hubness\.author)$"]).await;
+    let mut now: HashMap<&str, &str> = HashMap::new();
+    let mut first: Option<&str> = None;
+    for entry in r.stdout.split('\0') {
+        let Some((key, value)) = entry.split_once('\n') else { continue };
+        now.insert(key, value);
+        if key.starts_with("remote.") && first.is_none() {
+            first = Some(value);
+        }
+    }
+    let host = now.get("remote.origin.url").copied().or(first).and_then(|url| parse_remote(url.trim())).map(|r| r.host);
+    let author = match host {
+        Some(host) => {
+            let Ok(db) = s.db() else { return };
+            git_auth::author_for(&db, project_id.map(git_auth::Owner::Project), &host).ok().flatten()
+        }
+        None => None,
+    };
+    let mark = now.get(AUTHOR_MARK).copied();
+    match author {
+        Some((name, email)) => {
+            let whole = format!("{name} <{email}>");
+            for (key, value) in [("user.name", name.as_str()), ("user.email", email.as_str()), (AUTHOR_MARK, whole.as_str())] {
+                if now.get(key).copied() != Some(value) {
+                    // `--` before the name: a value that starts with "-" is not an option
+                    git(cwd, &["config", "--local", "--", key, value]).await;
+                }
+            }
+        }
+        None => {
+            let Some(mark) = mark else { return };
+            let current = format!("{} <{}>", now.get("user.name").copied().unwrap_or(""), now.get("user.email").copied().unwrap_or(""));
+            if current == mark {
+                for key in ["user.name", "user.email"] {
+                    git(cwd, &["config", "--local", "--unset-all", key]).await;
+                }
+            }
+            git(cwd, &["config", "--local", "--unset-all", AUTHOR_MARK]).await;
+        }
+    }
+}
+
+/// Fetch / pull / push: with the logins the project uses for the remotes' hosts; an access refusal is recognised.
+async fn network_op(s: &AppState, cwd: &Path, args: &[&str], project_id: Option<&str>) -> crate::error::ApiResult<GitOpResult> {
     let urls = remote_urls(cwd).await;
     let auth: GitAuth = {
         let db = s.db()?;
-        git_auth::git_auth_for(&db, &s.config.data_dir, &urls)?
+        git_auth::git_auth_for(&db, &s.config.data_dir, &urls, git_auth::Pick::Owner(project_id.map(git_auth::Owner::Project)))?
     };
-    let full: Vec<&str> = auth.args.iter().map(String::as_str).chain(args.iter().copied()).collect();
-    let res = op(run(cwd, &full, LONG_TIMEOUT, &auth.env).await);
+    let net = network_args(cwd).await;
+    let full: Vec<&str> = net.iter().chain(&auth.args).map(String::as_str).chain(args.iter().copied()).collect();
+    let res = op(guarded(cwd, &full, LONG_TIMEOUT, &auth.env).await);
     if res.ok {
         return Ok(res);
     }
@@ -336,27 +645,39 @@ pub mod ops {
     use super::*;
     use crate::error::ApiResult;
 
-    pub async fn fetch(s: &AppState, cwd: &Path) -> ApiResult<GitOpResult> {
-        network_op(s, cwd, &["fetch", "--all", "--prune"]).await
+    /// Every remote with an address the hub fetches from (see `fetchable`); the others are left out.
+    pub async fn fetch(s: &AppState, cwd: &Path, project_id: Option<&str>) -> ApiResult<GitOpResult> {
+        let names: Vec<String> = remotes(cwd)
+            .await
+            .into_iter()
+            .filter(|(name, urls)| !name.starts_with('-') && urls.iter().all(|u| fetchable(u)))
+            .map(|(name, _)| name)
+            .collect();
+        if names.is_empty() {
+            return Ok(GitOpResult { ok: true, output: String::new(), auth: None });
+        }
+        let args: Vec<&str> = ["fetch", "--prune", "--multiple"].into_iter().chain(names.iter().map(String::as_str)).collect();
+        network_op(s, cwd, &args, project_id).await
     }
 
-    pub async fn pull(s: &AppState, cwd: &Path) -> ApiResult<GitOpResult> {
-        network_op(s, cwd, &["pull", "--ff-only"]).await
+    pub async fn pull(s: &AppState, cwd: &Path, project_id: Option<&str>) -> ApiResult<GitOpResult> {
+        network_op(s, cwd, &["pull", "--ff-only"], project_id).await
     }
 
-    pub async fn push(s: &AppState, cwd: &Path) -> ApiResult<GitOpResult> {
+    pub async fn push(s: &AppState, cwd: &Path, project_id: Option<&str>) -> ApiResult<GitOpResult> {
         let st = status(cwd).await;
         let Some(branch) = st.branch else { return Ok(GitOpResult::fail("Detached HEAD — nothing to push")) };
         if st.upstream.is_some() {
-            return network_op(s, cwd, &["push"]).await;
+            return network_op(s, cwd, &["push"], project_id).await;
         }
-        network_op(s, cwd, &["push", "-u", "origin", &branch]).await
+        network_op(s, cwd, &["push", "-u", "origin", &branch], project_id).await
     }
 
-    pub async fn commit(cwd: &Path, message: &str, all: bool) -> GitOpResult {
+    pub async fn commit(s: &AppState, cwd: &Path, message: &str, all: bool, project_id: Option<&str>) -> GitOpResult {
         if crate::git_providers::js_trim(message).is_empty() {
             return GitOpResult::fail("Empty commit message");
         }
+        sync_author(s, cwd, project_id).await;
         if all {
             let a = git(cwd, &["add", "-A"]).await;
             if a.code != 0 {
@@ -384,6 +705,9 @@ pub mod ops {
     }
 
     pub async fn checkout(cwd: &Path, branch: &str, create: bool) -> GitOpResult {
+        if !valid_rev(branch) {
+            return bad("branch");
+        }
         if create {
             return op(git(cwd, &["switch", "-c", branch]).await);
         }
@@ -420,14 +744,14 @@ pub mod ops {
             args.push("--no-ff");
         }
         args.push(branch);
-        op(run(cwd, &args, LONG_TIMEOUT, &[]).await)
+        op(guarded(cwd, &args, LONG_TIMEOUT, &[]).await)
     }
 
     pub async fn rebase(cwd: &Path, onto: &str) -> GitOpResult {
         if !valid_rev(onto) {
             return bad("branch");
         }
-        op(run(cwd, &["rebase", onto], LONG_TIMEOUT, &[]).await)
+        op(guarded(cwd, &["rebase", onto], LONG_TIMEOUT, &[]).await)
     }
 
     pub async fn reset(cwd: &Path, rev: &str, mode: &str) -> GitOpResult {
@@ -461,7 +785,7 @@ pub mod ops {
         if action == "continue" && st.files.iter().any(|f| f.conflicted) {
             return GitOpResult::fail("Resolve and stage all conflicted files first");
         }
-        op(run(cwd, &[state.command(), &format!("--{action}")], LONG_TIMEOUT, &[]).await)
+        op(guarded(cwd, &[state.command(), &format!("--{action}")], LONG_TIMEOUT, &[]).await)
     }
 
     /// Throw away local changes of files: tracked ones back to HEAD, untracked ones deleted.
@@ -582,7 +906,12 @@ async fn read_route(
         "status" => Json(status(&cwd).await).into_response(),
         "diff" => {
             let path = qs("path").filter(|p| !p.is_empty());
-            Json(json!({ "diff": diff(&cwd, path, qs("staged") == Some("1"), qs("untracked") == Some("1")).await })).into_response()
+            let untracked = qs("untracked") == Some("1");
+            // `git diff --no-index` reads any path, not only the repository's
+            if let (Some(p), true) = (path, untracked) {
+                crate::files::safe_join(&cwd, p)?;
+            }
+            Json(json!({ "diff": diff(&cwd, path, qs("staged") == Some("1"), untracked).await })).into_response()
         }
         "branches" => Json(branches(&cwd).await).into_response(),
         "log" => {
@@ -710,10 +1039,10 @@ async fn op_route(
     let b = parse_op_body(lenient_body(&headers, &body))?;
     let text = |v: &Option<String>| v.clone().unwrap_or_default();
     let res = match name.as_str() {
-        "fetch" => ops::fetch(&s, &cwd).await?,
-        "pull" => ops::pull(&s, &cwd).await?,
-        "push" => ops::push(&s, &cwd).await?,
-        "commit" => ops::commit(&cwd, &text(&b.message), b.all.unwrap_or(true)).await,
+        "fetch" => ops::fetch(&s, &cwd, Some(&id)).await?,
+        "pull" => ops::pull(&s, &cwd, Some(&id)).await?,
+        "push" => ops::push(&s, &cwd, Some(&id)).await?,
+        "commit" => ops::commit(&s, &cwd, &text(&b.message), b.all.unwrap_or(true), Some(&id)).await,
         "stage" => ops::stage(&cwd, &need_paths(b.paths)?).await,
         "unstage" => ops::unstage(&cwd, &need_paths(b.paths)?).await,
         "checkout" => {
@@ -782,5 +1111,189 @@ mod tests {
         assert_eq!(js_number_of(Some("")), 0.0);
         assert!(js_number_of(Some("abc")).is_nan());
         assert_eq!(js_num(151.0), "151");
+    }
+    #[test]
+    fn calls_are_classified_and_diffs_run_no_program() {
+        let kind = |args: &[&str]| {
+            let (_, name, sub) = subcommand(args);
+            call_kind(name, sub)
+        };
+        assert!(kind(&["config", "--get", "x"]) == CallKind::Plain && kind(&["stash", "list"]) == CallKind::Plain);
+        assert!(kind(&["status"]) == CallKind::Read && kind(&["stash", "show", "-p"]) == CallKind::Read);
+        assert!(kind(&["-c", "a=b", "-c", "c=d", "fetch", "--prune"]) == CallKind::Net);
+        assert!(kind(&["add", "-A"]) == CallKind::Write && kind(&["stash", "pop"]) == CallKind::Write);
+        assert!(kind(&["some-new-command"]) == CallKind::Write, "nobody classified it: the strict kind");
+        assert_eq!(without_diff_programs(&["diff", "--cached"]), ["diff", "--no-ext-diff", "--no-textconv", "--cached"]);
+        assert_eq!(without_diff_programs(&["-c", "a=b", "show", "HEAD"]), ["-c", "a=b", "show", "--no-ext-diff", "--no-textconv", "HEAD"]);
+        assert_eq!(without_diff_programs(&["stash", "show", "-p"]), ["stash", "show", "--no-ext-diff", "--no-textconv", "-p"]);
+        assert_eq!(without_diff_programs(&["commit", "-m", "x"]), ["commit", "-m", "x"]);
+    }
+
+    #[test]
+    fn only_addresses_the_hub_fetches_from() {
+        for ok in [
+            "https://github.com/a/b.git",
+            "http://127.0.0.1:3000/a/b.git",
+            "git@github.com:a/b.git",
+            "ssh://git@host:2222/a/b.git",
+            "/srv/git/b.git",
+            "../b.git",
+            "file:///srv/git/b.git",
+        ] {
+            assert!(fetchable(ok), "{ok}");
+        }
+        for bad in ["git://host/a/b.git", "ext::sh -c \"x\"", "foo::https://host/a/b"] {
+            assert!(!fetchable(bad), "{bad}");
+        }
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["config", "user.email", "t@example.com"]);
+        sh(dir, &["config", "user.name", "T"]);
+        std::fs::write(dir.join(".gitattributes"), "* filter=hubtest diff=hubtest merge=hubtest\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        sh(dir, &["add", "-A"]);
+        sh(dir, &["commit", "-qm", "first"]);
+    }
+
+    #[tokio::test]
+    async fn what_the_repository_config_names_is_switched_off_or_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        repo(&dir);
+        let marker = tmp.path().join("marker");
+        let program = |tag: &str| format!("sh -c 'echo {tag} >> {}; cat' --", marker.display());
+        assert_eq!(repo_guard(&dir).await, RepoGuard::default(), "a plain repository: nothing to guard");
+
+        for k in ["clean", "smudge", "process"] {
+            sh(&dir, &["config", &format!("filter.hubtest.{k}"), &program("filter")]);
+        }
+        sh(&dir, &["config", "filter.hubtest.required", "true"]);
+        sh(&dir, &["config", "diff.hubtest.textconv", &format!("sh -c 'echo textconv >> {}; cat \"$1\"' --", marker.display())]);
+        sh(&dir, &["config", "diff.hubtest.command", &program("diff-command")]);
+        let guard = repo_guard(&dir).await;
+        assert_eq!(
+            guard.args,
+            ["filter.hubtest.clean=", "filter.hubtest.smudge=", "filter.hubtest.process=", "filter.hubtest.required=false"]
+                .iter()
+                .flat_map(|c| ["-c".to_string(), c.to_string()])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!((guard.write.as_deref(), guard.net.as_deref(), guard.fatal.as_deref()), (Some("filter.hubtest.clean"), None, None));
+
+        // reads run without the programs (the size changed: git compares the content)
+        std::fs::write(dir.join("a.txt"), "one and two\n").unwrap();
+        assert_eq!(status(&dir).await.files.len(), 1);
+        assert!(diff(&dir, None, false, false).await.contains("+one and two"));
+        assert!(show(&dir, "HEAD").await.contains("filter=hubtest"));
+        // … and what would need the filter is refused, naming the key
+        let refused = blocked_message("filter.hubtest.clean");
+        assert_eq!(ops::stage(&dir, &["a.txt".to_string()]).await.output, refused);
+        assert_eq!(ops::stash_push(&dir, "", true).await.output, refused);
+        assert_eq!(ops::checkout(&dir, "other", true).await.output, refused);
+        for k in ["clean", "smudge", "process", "required"] {
+            sh(&dir, &["config", "--unset", &format!("filter.hubtest.{k}")]);
+        }
+
+        // a merge driver, and a signing program from an included file
+        sh(&dir, &["config", "merge.hubtest.driver", &program("merge")]);
+        assert_eq!(ops::merge(&dir, "main", false).await.output, blocked_message("merge.hubtest.driver"));
+        sh(&dir, &["config", "--unset", "merge.hubtest.driver"]);
+        let included = tmp.path().join("included");
+        std::fs::write(&included, format!("[gpg]\n\tprogram = {}\n", marker.display())).unwrap();
+        sh(&dir, &["config", "include.path", &included.display().to_string()]);
+        assert_eq!(repo_guard(&dir).await.write.as_deref(), Some("gpg.program"));
+        sh(&dir, &["config", "--unset", "include.path"]);
+
+        // the network
+        for (key, value, shown) in [
+            ("remote.origin.uploadpack", "x", "remote.origin.uploadpack"),
+            ("http.proxy", "http://127.0.0.1:9", "http.proxy"),
+            ("http.https://example.com/.sslVerify", "false", "http.https://example.com/.sslverify"),
+            ("url.https://elsewhere.example/.insteadOf", "https://example.com/", "url.https://elsewhere.example/.insteadof"),
+            ("credential.helper", "x", "credential.helper"),
+            ("core.gitProxy", "x", "core.gitproxy"),
+            ("protocol.ext.allow", "always", "protocol.ext.allow"),
+        ] {
+            sh(&dir, &["config", key, value]);
+            let guard = repo_guard(&dir).await;
+            assert_eq!((guard.net.as_deref(), guard.write.as_deref()), (Some(shown), None), "{key}");
+            assert_eq!(guarded(&dir, &["-c", "a=b", "fetch", "--prune"], DEFAULT_TIMEOUT, &[]).await.stderr, blocked_message(shown));
+            assert_eq!(guarded(&dir, &["push"], DEFAULT_TIMEOUT, &[]).await.stderr, blocked_message(shown));
+            sh(&dir, &["config", "--unset", key]);
+        }
+        // a helper of git's own, set by hand, and other credential settings start nothing of the repository's
+        for (key, value) in
+            [("credential.helper", "store"), ("credential.https://example.com.helper", "cache"), ("credential.useHttpPath", "true")]
+        {
+            sh(&dir, &["config", key, value]);
+            assert_eq!(repo_guard(&dir).await.net, None, "{key}");
+            sh(&dir, &["config", "--unset", key]);
+        }
+        assert!(!marker.exists(), "no program of the repository ran");
+    }
+
+    #[tokio::test]
+    async fn the_author_is_whole_marked_taken_back_and_only_in_the_projects_own_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::Config::new(0, "127.0.0.1".into(), &tmp.path().join("data"), &tmp.path().join("hub"), &tmp.path().join("web"));
+        let state = AppState::open(config).unwrap();
+        let dir = tmp.path().join("repo");
+        repo(&dir);
+        sh(&dir, &["config", "--unset", "user.name"]);
+        sh(&dir, &["config", "--unset", "user.email"]);
+        sh(&dir, &["remote", "add", "origin", "https://github.com/acme/author.git"]);
+        let login = |name: &str, email: &str| hubness_core::GitLoginInput {
+            host: Some("github.com".into()),
+            username: Some("me".into()),
+            kind: Some(hubness_core::GitLoginKind::Token),
+            secret: Some("ghp".into()),
+            author_name: Some(name.into()),
+            author_email: Some(email.into()),
+            ..Default::default()
+        };
+        let data = state.config.data_dir.clone();
+        let id = git_auth::create(&state.db().unwrap(), &data, &login("Me", "")).unwrap().id;
+        let author = |name: &str, email: &str| {
+            let b = hubness_core::GitLoginInput { author_name: Some(name.into()), author_email: Some(email.into()), ..Default::default() };
+            git_auth::update(&state.db().unwrap(), &data, &id, &b).unwrap();
+        };
+        let now = || ["user.name", "user.email", "hubness.author"].map(|k| sh(&dir, &["config", "--local", "--get", k]));
+
+        sync_author(&state, &dir, None).await;
+        assert_eq!(now(), ["", "", ""], "half an author is not written");
+        author("--global", "me@home.example");
+        sync_author(&state, &dir, None).await;
+        assert_eq!(now(), ["--global", "me@home.example", "--global <me@home.example>"], "a name that starts with a dash is a value");
+        author("Me", "me@home.example");
+        sync_author(&state, &dir, None).await;
+        assert_eq!(now(), ["Me", "me@home.example", "Me <me@home.example>"]);
+
+        // a folder inside the repository is not a repository of its own
+        let inner = dir.join("packages/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        author("Other", "other@example.com");
+        sync_author(&state, &inner, None).await;
+        assert_eq!(now()[0], "Me", "the outer repository is left alone");
+        author("Me", "me@home.example");
+
+        // no login with an author any more: what the hub wrote is taken back
+        author("", "");
+        sync_author(&state, &dir, None).await;
+        assert_eq!(now(), ["", "", ""]);
+        // … but not what was changed by hand since
+        author("Me", "me@home.example");
+        sync_author(&state, &dir, None).await;
+        sh(&dir, &["config", "user.email", "by-hand@example.com"]);
+        git_auth::delete(&state.db().unwrap(), &id).unwrap();
+        sync_author(&state, &dir, None).await;
+        assert_eq!(now(), ["Me", "by-hand@example.com", ""]);
     }
 }

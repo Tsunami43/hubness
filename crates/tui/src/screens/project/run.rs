@@ -225,7 +225,7 @@ impl Screen for RunTab {
             "x" => {
                 if let Some(r) = sel {
                     ctx.confirm(
-                        &format!("delete:{}", r["id"].as_str().unwrap_or_default()),
+                        format!("delete:{}", r["id"].as_str().unwrap_or_default()),
                         "Delete the command",
                         format!("Delete “{}”?", r["name"].as_str().unwrap_or_default()),
                         true,

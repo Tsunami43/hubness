@@ -120,7 +120,8 @@ impl Watches {
 }
 
 enum Raw {
-    Path(PathBuf),
+    /// A changed path; `removed`: the event says it is gone (it may be back already).
+    Path(PathBuf, bool),
     Git,
 }
 
@@ -137,26 +138,52 @@ fn start(root: &Path, tx: broadcast::Sender<Change>) -> Option<Slot> {
             if matches!(ev.kind, notify::EventKind::Access(_)) {
                 return;
             }
+            // moved away or into place counts as gone: the watch of a folder follows the folder,
+            // not its path (`mv src src.old && mv src.new src`)
+            let removed = matches!(ev.kind, notify::EventKind::Remove(_) | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)));
             for p in ev.paths {
                 let msg = match p.strip_prefix(&git_dir) {
                     Ok(rel) if is_git_file(&paths::to_string(rel)) => Raw::Git,
                     Ok(_) => continue,
-                    Err(_) => Raw::Path(p),
+                    Err(_) => Raw::Path(p, removed),
                 };
                 let _ = raw_tx.send(msg);
             }
         }
     };
-    let mut watcher = notify::recommended_watcher(handler).ok()?;
-    add_dirs(&mut watcher, root, &dirs);
-    for d in [git_dir.clone(), git_dir.join("refs/heads"), git_dir.join("refs/remotes")] {
+    let watcher = notify::recommended_watcher(handler).ok()?;
+    let slot: Slot = Arc::new(Mutex::new(Some(watcher)));
+    // a folder that is not there (yet) is looked for by the batching task
+    let armed = arm(root, &dirs, &slot);
+    tokio::spawn(batch(root.to_path_buf(), raw_rx, tx, dirs, slot.clone(), armed));
+    Some(slot)
+}
+
+/// How often a watched folder that is gone is looked for (only while it is gone).
+const ROOT_POLL: Duration = Duration::from_secs(1);
+
+/// Watch the folder afresh: every watch it had is dropped, then — if the folder is there — its
+/// directories and its `.git` are watched. `false`: the folder is gone.
+fn arm(root: &Path, dirs: &Mutex<HashSet<PathBuf>>, watcher: &Slot) -> bool {
+    let mut slot = watcher.lock().expect("watch lock");
+    // (the last subscriber left: nothing to watch for)
+    let Some(w) = slot.as_mut() else { return true };
+    let git_dir = root.join(".git");
+    let git_dirs = [git_dir.clone(), git_dir.join("refs/heads"), git_dir.join("refs/remotes")];
+    let old: Vec<PathBuf> = dirs.lock().expect("watch lock").drain().collect();
+    for d in old.iter().chain(&git_dirs) {
+        let _ = w.unwatch(d);
+    }
+    if !root.is_dir() {
+        return false;
+    }
+    add_dirs(w, root, dirs);
+    for d in git_dirs {
         if d.is_dir() {
-            let _ = watcher.watch(&d, RecursiveMode::NonRecursive);
+            let _ = w.watch(&d, RecursiveMode::NonRecursive);
         }
     }
-    let slot: Slot = Arc::new(Mutex::new(Some(watcher)));
-    tokio::spawn(batch(root.to_path_buf(), raw_rx, tx, dirs, slot.clone()));
-    Some(slot)
+    true
 }
 
 /// Non-recursive watches on `dir` and its subdirectories (skipping heavy folders).
@@ -186,18 +213,50 @@ async fn batch(
     tx: broadcast::Sender<Change>,
     dirs: Arc<Mutex<HashSet<PathBuf>>>,
     watcher: Slot,
+    mut armed: bool,
 ) {
-    while let Some(first) = rx.recv().await {
+    loop {
+        // while the folder itself is gone it is looked for; else only events wake the task
+        let first = if armed {
+            match rx.recv().await {
+                Some(r) => Some(r),
+                None => break,
+            }
+        } else {
+            match tokio::time::timeout(ROOT_POLL, rx.recv()).await {
+                Ok(Some(r)) => Some(r),
+                Ok(None) => break,
+                Err(_) => None,
+            }
+        };
         let mut set: Vec<String> = vec![];
         let mut seen = HashSet::new();
-        let (mut git, mut overflow) = (false, false);
-        let mut take = |r: Raw, set: &mut Vec<String>, git: &mut bool, overflow: &mut bool| match r {
+        let (mut git, mut overflow, mut root_gone) = (false, false, false);
+        let mut take = |r: Raw, set: &mut Vec<String>, git: &mut bool, root_gone: &mut bool, overflow: &mut bool| match r {
             Raw::Git => *git = true,
-            Raw::Path(p) => {
+            Raw::Path(p, removed) => {
                 let Ok(rel) = p.strip_prefix(&root) else { return };
                 let rel = paths::to_string(rel);
                 if rel.is_empty() {
+                    // the watched folder itself was removed or moved away (`rm -rf project &&
+                    // git clone …`): its watches are dead even when the path is there again
+                    *root_gone |= removed || !p.exists();
                     return;
+                }
+                // a folder that went away takes its watches (and their place under MAX_DIRS) with
+                // it; `rm -rf x && mkdir x` may already be back by now: then x is watched afresh
+                if removed || !p.exists() {
+                    let gone: Vec<PathBuf> = dirs.lock().expect("watch lock").iter().filter(|d| d.starts_with(&p)).cloned().collect();
+                    if !gone.is_empty() {
+                        let mut slot = watcher.lock().expect("watch lock");
+                        let mut set = dirs.lock().expect("watch lock");
+                        for d in gone {
+                            set.remove(&d);
+                            if let Some(w) = slot.as_mut() {
+                                let _ = w.unwatch(&d);
+                            }
+                        }
+                    }
                 }
                 // a new directory gets its own watch (unless it is a skipped one)
                 let name = paths::basename(&p);
@@ -216,10 +275,19 @@ async fn batch(
                 }
             }
         };
-        take(first, &mut set, &mut git, &mut overflow);
-        let deadline = tokio::time::Instant::now() + BATCH;
-        while let Ok(Some(r)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            take(r, &mut set, &mut git, &mut overflow);
+        if let Some(first) = first {
+            take(first, &mut set, &mut git, &mut root_gone, &mut overflow);
+            let deadline = tokio::time::Instant::now() + BATCH;
+            while let Ok(Some(r)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                take(r, &mut set, &mut git, &mut root_gone, &mut overflow);
+            }
+        }
+        // gone, or made again after it was gone: everything may have changed, and the folder is
+        // watched afresh — now, or once it is there
+        if root_gone || !armed {
+            let was = armed;
+            armed = arm(&root, &dirs, &watcher);
+            overflow |= root_gone || (armed && !was);
         }
         if set.is_empty() && !git && !overflow {
             continue;
@@ -246,6 +314,87 @@ mod tests {
         drop(b);
         assert_eq!(w.watched(), 1);
         drop(a);
+        assert_eq!(w.watched(), 0);
+    }
+
+    /// The next change whose paths include `want` (others may come first).
+    async fn change_with(rx: &mut broadcast::Receiver<Change>, want: &str) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(c) = rx.recv().await {
+                if c.paths.iter().any(|p| p == want) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn a_folder_deleted_and_made_again_is_watched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("src").join("x");
+        std::fs::create_dir_all(&sub).unwrap();
+        let w = Watches::default();
+        let mut s = w.subscribe(dir.path());
+        std::fs::write(sub.join("a.txt"), "1").unwrap();
+        assert!(change_with(&mut s.rx, "src/x/a.txt").await, "watched at the start");
+        // at once (one batch) and then apart (two batches)
+        for pause in [0, 300] {
+            std::fs::remove_dir_all(&sub).unwrap();
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            std::fs::create_dir(&sub).unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            std::fs::write(sub.join("b.txt"), "2").unwrap();
+            assert!(change_with(&mut s.rx, "src/x/b.txt").await, "watched again after a pause of {pause} ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_swapped_by_renames_is_watched_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, other) = (dir.path().join("src"), dir.path().join("src.new"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let w = Watches::default();
+        let mut s = w.subscribe(dir.path());
+        // in one go: the old folder moves away, another takes its name
+        std::fs::rename(&src, dir.path().join("src.old")).unwrap();
+        std::fs::rename(&other, &src).unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::fs::write(src.join("b.txt"), "2").unwrap();
+        assert!(change_with(&mut s.rx, "src/b.txt").await, "the folder now called src is watched");
+        std::fs::write(dir.path().join("src.old").join("c.txt"), "3").unwrap();
+        assert!(change_with(&mut s.rx, "src.old/c.txt").await, "the moved folder is watched under its new name");
+    }
+
+    #[tokio::test]
+    async fn a_watched_folder_deleted_and_made_again_is_watched_again() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let w = Watches::default();
+        let mut s = w.subscribe(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(c) = s.rx.recv().await {
+                if c.overflow {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(gone, "removed: everything may have changed");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        // (the folder is looked for once a second)
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        std::fs::write(root.join("src").join("new.txt"), "1").unwrap();
+        assert!(change_with(&mut s.rx, "src/new.txt").await, "changes in the new folder are reported");
+        drop(s);
         assert_eq!(w.watched(), 0);
     }
 

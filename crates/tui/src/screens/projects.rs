@@ -16,7 +16,7 @@ use ratatui::widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap};
 use serde_json::{Value, json};
 
 use super::project::enc;
-use crate::core::{Action, Ctx, Handled, Route, Screen};
+use crate::core::{Action, Ctx, Handled, Msg, Reply, Route, Screen};
 use crate::ui::term::JobTerm;
 use crate::ui::{Theme, ago, block, centered};
 
@@ -49,6 +49,76 @@ pub fn slug_of(url: &str) -> String {
 
 fn basename(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+/// What comes back to the screen, by job.
+enum Task {
+    Projects(anyhow::Result<Value>),
+    Groups(anyhow::Result<Value>),
+    /// Typed input sent to the clone job (its answer is not needed).
+    JobInput,
+    Filter(FilterTask),
+    New(NewTask),
+    Import(ImportTask),
+    Group(GroupTask),
+    Remove(RemoveTask),
+}
+
+/// Search and the group / language filters.
+enum FilterTask {
+    /// The live search text.
+    Find(String),
+    Group(Option<String>),
+    Language(Option<String>),
+}
+
+/// A new project: clone by URL or an empty repository.
+enum NewTask {
+    /// `clone`, `empty` or `import`.
+    Mode(Option<String>),
+    CloneUrl(Option<String>),
+    CloneName(Option<String>),
+    Cloning(anyhow::Result<Value>),
+    RepoName(Option<String>),
+    RepoCreated(anyhow::Result<Value>),
+}
+
+/// Importing repositories already on the server.
+enum ImportTask {
+    Discovered(anyhow::Result<Value>),
+    Browsed(anyhow::Result<Value>),
+    BrowsePath(Option<String>),
+    /// The live filter text.
+    Filter(String),
+    Imported(anyhow::Result<Value>),
+}
+
+/// A new group: name, description, folder, then the members (live filter).
+enum GroupTask {
+    Name(Option<String>),
+    Description(Option<String>),
+    Folder(Option<String>),
+    MemberFilter(String),
+    Created(anyhow::Result<Value>),
+}
+
+/// Removing a project (by id), optionally with its folder.
+enum RemoveTask {
+    /// `keep` or `files`.
+    How(String, Option<String>),
+    /// The folder name typed to confirm deleting it.
+    Typed(String, Option<String>),
+    /// Remove a project whose folder is gone.
+    Sure(String, bool),
+    Removed(anyhow::Result<Value>),
+}
+
+fn new_task(wrap: fn(Option<String>) -> NewTask) -> Reply {
+    Reply::text(move |a| Task::New(wrap(a)))
+}
+
+fn group_task(wrap: fn(Option<String>) -> GroupTask) -> Reply {
+    Reply::text(move |a| Task::Group(wrap(a)))
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -133,8 +203,8 @@ impl Default for Projects {
 
 impl Projects {
     fn reload(&self, ctx: &mut Ctx) {
-        ctx.get("projects", "/projects");
-        ctx.get("groups", "/groups");
+        ctx.fetch("/projects", Task::Projects);
+        ctx.fetch("/groups", Task::Groups);
     }
 
     fn shown(&self) -> Vec<&Value> {
@@ -185,21 +255,21 @@ impl Projects {
             im.loading = true;
             im.error = None;
         }
-        ctx.get("discover", format!("/projects/discover{q}"));
+        ctx.fetch(format!("/projects/discover{q}"), |r| Task::Import(ImportTask::Discovered(r)));
     }
 
     fn browse(&self, path: Option<&str>, ctx: &mut Ctx) {
         let q = path.map(|p| format!("?path={}", enc(p))).unwrap_or_default();
-        ctx.get("browse", format!("/fs/browse{q}"));
+        ctx.fetch(format!("/fs/browse{q}"), |r| Task::Import(ImportTask::Browsed(r)));
     }
 
     fn remove(&mut self, ctx: &mut Ctx) {
         let Some(p) = self.selected_project() else { return };
-        let id = p["id"].as_str().unwrap_or_default();
+        let id = p["id"].as_str().unwrap_or_default().to_string();
         let name = p["name"].as_str().unwrap_or_default();
         if p["missing"] == true {
             ctx.confirm(
-                &format!("remove:{id}"),
+                Reply::yes(move |yes| Task::Remove(RemoveTask::Sure(id.clone(), yes))),
                 "Remove the project",
                 format!("Remove “{name}” from the hub? Its folder is already gone."),
                 true,
@@ -208,7 +278,7 @@ impl Projects {
         }
         let path = p["path"].as_str().unwrap_or_default();
         ctx.pick(
-            &format!("remove-how:{id}"),
+            Reply::text(move |how| Task::Remove(RemoveTask::How(id.clone(), how))),
             format!("Remove “{name}”"),
             vec![
                 ("keep".into(), "Remove from the hub — the folder stays on disk".into()),
@@ -255,7 +325,11 @@ impl Projects {
                         self.browse(Some(&p), ctx);
                     }
                 }
-                KeyCode::Char('e') => ctx.prompt("browse-path", "Go to folder", data["path"].as_str().unwrap_or_default()),
+                KeyCode::Char('e') => ctx.prompt(
+                    Reply::text(|p| Task::Import(ImportTask::BrowsePath(p))),
+                    "Go to folder",
+                    data["path"].as_str().unwrap_or_default(),
+                ),
                 KeyCode::Char('s') => {
                     let path = data["path"].as_str().unwrap_or_default().to_string();
                     if data["isGitRepo"] == true {
@@ -303,7 +377,9 @@ impl Projects {
                     }
                 }
             }
-            KeyCode::Char('/') => ctx.prompt("import-filter", "Filter repositories", im.filter.clone()),
+            KeyCode::Char('/') => {
+                ctx.prompt(Reply::filter(|f| Task::Import(ImportTask::Filter(f))), "Filter repositories", im.filter.clone())
+            }
             KeyCode::Char('o') => {
                 im.browse = Some((Value::Null, ListState::default()));
                 let start = im.root.clone();
@@ -313,7 +389,8 @@ impl Projects {
                 if im.picked.is_empty() {
                     ctx.error("check repositories with x first");
                 } else {
-                    ctx.send("imported", Method::POST, "/projects/import", json!({ "paths": im.picked }));
+                    let body = json!({ "paths": im.picked });
+                    ctx.request(Method::POST, "/projects/import", body, |r| Task::Import(ImportTask::Imported(r)));
                 }
             }
             _ => {}
@@ -337,22 +414,20 @@ impl Projects {
                     g.picked.insert(id.clone());
                 }
             }
-            KeyCode::Char('/') => ctx.prompt("member-filter", "Filter projects", g.filter.clone()),
+            KeyCode::Char('/') => {
+                ctx.prompt(Reply::filter(|f| Task::Group(GroupTask::MemberFilter(f))), "Filter projects", g.filter.clone())
+            }
             KeyCode::Enter => {
                 let folder = g.folder.trim();
                 let members: Vec<&String> =
                     self.projects.iter().filter_map(|p| p["id"].as_str()).filter_map(|id| g.picked.get(id)).collect();
-                ctx.send(
-                    "group-created",
-                    Method::POST,
-                    "/groups",
-                    json!({
-                        "name": g.name,
-                        "description": g.description,
-                        "folder": if folder.is_empty() { Value::Null } else { json!(folder) },
-                        "projectIds": members,
-                    }),
-                );
+                let body = json!({
+                    "name": g.name,
+                    "description": g.description,
+                    "folder": if folder.is_empty() { Value::Null } else { json!(folder) },
+                    "projectIds": members,
+                });
+                ctx.request(Method::POST, "/groups", body, |r| Task::Group(GroupTask::Created(r)));
             }
             _ => {}
         }
@@ -561,7 +636,7 @@ impl Screen for Projects {
     fn on_action(&mut self, key: &str, ctx: &mut Ctx) {
         match key {
             "n" => ctx.pick(
-                "new-mode",
+                new_task(NewTask::Mode),
                 "New project",
                 vec![
                     ("clone".into(), "Clone a repository by URL".into()),
@@ -569,8 +644,8 @@ impl Screen for Projects {
                     ("import".into(), "Import repositories already on the server".into()),
                 ],
             ),
-            "c" => ctx.prompt("clone-url", "Repository URL (e.g. git@github.com:acme/app.git)", ""),
-            "e" => ctx.prompt("new-repo", format!("New empty repository — name (in {})", Self::storage(ctx)), ""),
+            "c" => ctx.prompt(new_task(NewTask::CloneUrl), "Repository URL (e.g. git@github.com:acme/app.git)", ""),
+            "e" => ctx.prompt(new_task(NewTask::RepoName), format!("New empty repository — name (in {})", Self::storage(ctx)), ""),
             "i" => {
                 self.import = Some(Import {
                     root: Self::storage(ctx),
@@ -584,9 +659,9 @@ impl Screen for Projects {
                 });
                 self.discover(None, ctx);
             }
-            "N" => ctx.prompt("group-name", "New group — name", ""),
+            "N" => ctx.prompt(group_task(GroupTask::Name), "New group — name", ""),
             "x" => self.remove(ctx),
-            "/" => ctx.prompt("filter", "Find projects", self.filter.clone()),
+            "/" => ctx.prompt(Reply::filter(|f| Task::Filter(FilterTask::Find(f))), "Find projects", self.filter.clone()),
             "F" => {
                 let mut items = vec![(String::new(), "All groups".to_string())];
                 items.extend(
@@ -594,7 +669,7 @@ impl Screen for Projects {
                         .iter()
                         .map(|g| (g["id"].as_str().unwrap_or_default().to_string(), g["name"].as_str().unwrap_or_default().to_string())),
                 );
-                ctx.pick("group-filter", "Filter by group", items);
+                ctx.pick(Reply::text(|g| Task::Filter(FilterTask::Group(g))), "Filter by group", items);
             }
             "L" => {
                 let mut langs: Vec<String> =
@@ -603,7 +678,7 @@ impl Screen for Projects {
                 langs.dedup();
                 let mut items = vec![(String::new(), "All languages".to_string())];
                 items.extend(langs.into_iter().map(|l| (l.clone(), l)));
-                ctx.pick("lang-filter", "Filter by language", items);
+                ctx.pick(Reply::text(|l| Task::Filter(FilterTask::Language(l))), "Filter by language", items);
             }
             "s" => self.sort = if self.sort == Sort::Updated { Sort::Name } else { Sort::Updated },
             _ => {}
@@ -636,7 +711,7 @@ impl Screen for Projects {
                     self.job = None;
                     self.reload(ctx);
                 } else if let Some(data) = JobTerm::key_bytes(k) {
-                    ctx.send("job-input", Method::POST, format!("/jobs/{}/input", job.id), json!({ "data": data }));
+                    ctx.request(Method::POST, format!("/jobs/{}/input", job.id), json!({ "data": data }), |_| Task::JobInput);
                 }
             } else if matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 let id = job.id.clone();
@@ -696,7 +771,7 @@ impl Screen for Projects {
         if let Some(job) = &self.job
             && job.running
         {
-            ctx.send("job-input", Method::POST, format!("/jobs/{}/input", job.id), json!({ "data": text }));
+            ctx.request(Method::POST, format!("/jobs/{}/input", job.id), json!({ "data": text }), |_| Task::JobInput);
         }
     }
 
@@ -720,10 +795,10 @@ impl Screen for Projects {
         }
     }
 
-    fn on_task(&mut self, key: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        let (what, arg) = key.split_once(':').unwrap_or((key, ""));
-        match what {
-            "projects" => {
+    fn on_msg(&mut self, msg: Msg, ctx: &mut Ctx) {
+        let Ok(task) = msg.take::<Task>() else { return };
+        match task {
+            Task::Projects(result) => {
                 if let Some(v) = ctx.ok(result) {
                     let all = v.as_array().cloned().unwrap_or_default();
                     self.projects = all.iter().filter(|p| p["kind"] == "normal").cloned().collect();
@@ -736,16 +811,18 @@ impl Screen for Projects {
                     }
                 }
             }
-            "groups" => {
+            Task::Groups(result) => {
                 if let Some(v) = ctx.ok(result) {
                     self.groups = v.as_array().cloned().unwrap_or_default();
                     ctx.shared.groups = self.groups.clone();
                 }
             }
-            "job-input" => {
-                let _ = result;
-            }
-            _ => self.on_answer(what, arg, result, ctx),
+            Task::JobInput => {}
+            Task::Filter(t) => self.on_filter(t),
+            Task::New(t) => self.on_new(t, ctx),
+            Task::Import(t) => self.on_import(t, ctx),
+            Task::Group(t) => self.on_group(t, ctx),
+            Task::Remove(t) => self.on_remove(t, ctx),
         }
     }
 
@@ -789,7 +866,7 @@ impl Screen for Projects {
                     Line::styled("N creates one.", t.muted_style()),
                 ])
                 .wrap(Wrap { trim: true })
-                .block(block("groups — G new", gfocus)),
+                .block(block("groups — N new", gfocus)),
                 left,
             );
         } else {
@@ -799,7 +876,7 @@ impl Screen for Projects {
             }
             let heights: Vec<u16> = gitems.iter().map(|i| i.height() as u16).collect();
             f.render_stateful_widget(
-                List::new(gitems).block(block("groups — G new · Enter open", gfocus)).highlight_style(t.selected()),
+                List::new(gitems).block(block("groups — N new · Enter open", gfocus)).highlight_style(t.selected()),
                 left,
                 &mut st,
             );
@@ -883,100 +960,98 @@ impl Screen for Projects {
 }
 
 impl Projects {
-    /// Answers of modals and results of mutations.
-    fn on_answer(&mut self, what: &str, arg: &str, result: anyhow::Result<Value>, ctx: &mut Ctx) {
-        let Some(v) = ctx.ok(result) else {
-            if what == "discover"
-                && let Some(im) = &mut self.import
-            {
-                im.loading = false;
-            }
-            return;
-        };
-        let text = v.as_str().map(|s| s.to_string());
-        match what {
-            "filter" => {
-                if let Some(f) = text {
-                    self.filter = f;
-                    self.plist.select(Some(0));
-                }
-            }
-            "group-filter" => {
-                if let Some(g) = text {
-                    self.group_filter = (!g.is_empty()).then_some(g);
-                    self.plist.select(Some(0));
-                }
-            }
-            "lang-filter" => {
-                if let Some(l) = text {
-                    self.lang_filter = (!l.is_empty()).then_some(l);
-                    self.plist.select(Some(0));
-                }
-            }
-            "new-mode" => match text.as_deref() {
+    // ---------- answers, by job ----------
+
+    fn on_filter(&mut self, task: FilterTask) {
+        match task {
+            FilterTask::Find(f) => self.filter = f,
+            FilterTask::Group(Some(g)) => self.group_filter = (!g.is_empty()).then_some(g),
+            FilterTask::Language(Some(l)) => self.lang_filter = (!l.is_empty()).then_some(l),
+            FilterTask::Group(None) | FilterTask::Language(None) => return,
+        }
+        self.plist.select(Some(0));
+    }
+
+    fn on_new(&mut self, task: NewTask, ctx: &mut Ctx) {
+        match task {
+            NewTask::Mode(mode) => match mode.as_deref() {
                 Some("clone") => self.on_action("c", ctx),
                 Some("empty") => self.on_action("e", ctx),
                 Some("import") => self.on_action("i", ctx),
                 _ => {}
             },
-            "clone-url" => {
-                if let Some(url) = text.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+            NewTask::CloneUrl(url) => {
+                if let Some(url) = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
                     let name = derived_name(&url);
                     self.clone_url = url;
-                    ctx.prompt("clone-name", format!("Folder name (in {}) — Enter keeps “{name}”", Self::storage(ctx)), name);
+                    let title = format!("Folder name (in {}) — Enter keeps “{name}”", Self::storage(ctx));
+                    ctx.prompt(new_task(NewTask::CloneName), title, name);
                 }
             }
-            "clone-name" => {
-                if let Some(name) = text {
+            NewTask::CloneName(name) => {
+                if let Some(name) = name {
                     let (cols, rows) = self.term_size;
                     let mut body = json!({ "url": self.clone_url, "cols": cols, "rows": rows });
                     if !name.trim().is_empty() && name.trim() != derived_name(&self.clone_url) {
                         body["name"] = json!(name.trim());
                     }
-                    ctx.send("cloning", Method::POST, "/projects/clone", body);
+                    ctx.request(Method::POST, "/projects/clone", body, |r| Task::New(NewTask::Cloning(r)));
                 }
             }
-            "cloning" => {
+            NewTask::Cloning(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 let job = JobTerm::new(&v);
                 ctx.stream(format!("job:{}", job.id), job.stream_path());
                 self.job = Some(job);
             }
-            "new-repo" => {
-                if let Some(name) = text.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
-                    ctx.send("repo-created", Method::POST, "/projects/new-repo", json!({ "name": name }));
+            NewTask::RepoName(name) => {
+                if let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+                    ctx.request(Method::POST, "/projects/new-repo", json!({ "name": name }), |r| Task::New(NewTask::RepoCreated(r)));
                 }
             }
-            "repo-created" => {
+            NewTask::RepoCreated(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 self.reload(ctx);
                 if let Some(id) = v["id"].as_str() {
                     ctx.go(Route::Project(id.to_string()));
                 }
             }
-            "discover" => {
+        }
+    }
+
+    fn on_import(&mut self, task: ImportTask, ctx: &mut Ctx) {
+        match task {
+            ImportTask::Discovered(result) => {
+                let v = ctx.ok(result);
                 if let Some(im) = &mut self.import {
                     im.loading = false;
-                    im.root = v["root"].as_str().unwrap_or(&im.root).to_string();
-                    im.repos = v["repos"].as_array().cloned().unwrap_or_default();
-                    im.list.select(if im.repos.is_empty() { None } else { Some(0) });
+                    if let Some(v) = v {
+                        im.root = v["root"].as_str().unwrap_or(&im.root).to_string();
+                        im.repos = v["repos"].as_array().cloned().unwrap_or_default();
+                        im.list.select(if im.repos.is_empty() { None } else { Some(0) });
+                    }
                 }
             }
-            "browse" => {
-                if let Some(im) = &mut self.import {
+            ImportTask::Browsed(result) => {
+                if let Some(v) = ctx.ok(result)
+                    && let Some(im) = &mut self.import
+                {
                     im.browse = Some((v, ListState::default().with_selected(Some(0))));
                 }
             }
-            "browse-path" => {
-                if let Some(p) = text.filter(|p| !p.trim().is_empty()) {
+            ImportTask::BrowsePath(path) => {
+                if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
                     self.browse(Some(p.trim()), ctx);
                 }
             }
-            "import-filter" => {
-                if let (Some(f), Some(im)) = (text, &mut self.import) {
+            ImportTask::Filter(f) => {
+                if let Some(im) = &mut self.import {
                     im.filter = f;
                     im.list.select(Some(0));
                 }
             }
-            "imported" => {
+            ImportTask::Imported(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 let list = v.as_array().cloned().unwrap_or_default();
                 self.import = None;
                 ctx.info(format!("imported {} projects", list.len()));
@@ -987,8 +1062,13 @@ impl Projects {
                     ctx.go(Route::Project(id.to_string()));
                 }
             }
-            "group-name" => {
-                if let Some(name) = text.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+        }
+    }
+
+    fn on_group(&mut self, task: GroupTask, ctx: &mut Ctx) {
+        match task {
+            GroupTask::Name(name) => {
+                if let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
                     self.group = Some(NewGroup {
                         name,
                         description: String::new(),
@@ -997,66 +1077,78 @@ impl Projects {
                         list: ListState::default(),
                         filter: String::new(),
                     });
-                    ctx.prompt("group-description", "Description (optional)", "");
+                    ctx.prompt(group_task(GroupTask::Description), "Description (optional)", "");
                 }
             }
-            "group-description" => {
-                if let (Some(d), Some(g)) = (text, &mut self.group) {
+            GroupTask::Description(d) => {
+                if let (Some(d), Some(g)) = (d, &mut self.group) {
                     g.description = d;
                     let root = Self::storage(ctx);
-                    ctx.prompt("group-folder", format!("Folder for the group's new projects (optional, default {root})"), "");
+                    ctx.prompt(
+                        group_task(GroupTask::Folder),
+                        format!("Folder for the group's new projects (optional, default {root})"),
+                        "",
+                    );
                 } else {
                     self.group = None;
                 }
             }
-            "group-folder" => match (text, &mut self.group) {
+            GroupTask::Folder(folder) => match (folder, &mut self.group) {
                 (Some(folder), Some(g)) => g.folder = folder,
                 _ => self.group = None,
             },
-            "member-filter" => {
-                if let (Some(f), Some(g)) = (text, &mut self.group) {
+            GroupTask::MemberFilter(f) => {
+                if let Some(g) = &mut self.group {
                     g.filter = f;
                     g.list.select(Some(0));
                 }
             }
-            "group-created" => {
+            GroupTask::Created(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 self.group = None;
                 self.reload(ctx);
                 if let Some(id) = v["id"].as_str() {
                     ctx.go(Route::Group(id.to_string()));
                 }
             }
-            "remove-how" => match text.as_deref() {
-                Some("keep") => ctx.send("removed", Method::DELETE, format!("/projects/{arg}"), Value::Null),
+        }
+    }
+
+    fn on_remove(&mut self, task: RemoveTask, ctx: &mut Ctx) {
+        let removed = |r| Task::Remove(RemoveTask::Removed(r));
+        match task {
+            RemoveTask::How(id, how) => match how.as_deref() {
+                Some("keep") => ctx.request(Method::DELETE, format!("/projects/{id}"), Value::Null, removed),
                 Some("files") => {
-                    let path = self.projects.iter().find(|p| p["id"] == arg).and_then(|p| p["path"].as_str()).unwrap_or_default();
+                    let path = self.projects.iter().find(|p| p["id"] == id).and_then(|p| p["path"].as_str()).unwrap_or_default();
                     let name = basename(path).to_string();
-                    ctx.prompt(&format!("remove-confirm:{arg}"), format!("Type “{name}” to delete {path} for good"), "");
+                    let reply = Reply::text(move |typed| Task::Remove(RemoveTask::Typed(id.clone(), typed)));
+                    ctx.prompt(reply, format!("Type “{name}” to delete {path} for good"), "");
                 }
                 _ => {}
             },
-            "remove-confirm" => {
-                let Some(typed) = text else { return };
-                let path = self.projects.iter().find(|p| p["id"] == arg).and_then(|p| p["path"].as_str()).unwrap_or_default();
+            RemoveTask::Typed(id, typed) => {
+                let Some(typed) = typed else { return };
+                let path = self.projects.iter().find(|p| p["id"] == id).and_then(|p| p["path"].as_str()).unwrap_or_default();
                 if typed.trim() != basename(path) {
                     ctx.error("The name doesn't match — nothing was removed");
                     return;
                 }
-                ctx.send("removed", Method::DELETE, format!("/projects/{arg}?files=1&confirm={}", enc(typed.trim())), Value::Null);
+                ctx.request(Method::DELETE, format!("/projects/{id}?files=1&confirm={}", enc(typed.trim())), Value::Null, removed);
             }
-            "remove" => {
-                if v == Value::Bool(true) {
-                    ctx.send("removed", Method::DELETE, format!("/projects/{arg}"), Value::Null);
+            RemoveTask::Sure(id, yes) => {
+                if yes {
+                    ctx.request(Method::DELETE, format!("/projects/{id}"), Value::Null, removed);
                 }
             }
-            "removed" => {
+            RemoveTask::Removed(result) => {
+                let Some(v) = ctx.ok(result) else { return };
                 match v["deleted"].as_str() {
                     Some(d) => ctx.info(format!("removed; deleted {d}")),
                     None => ctx.info("removed from the hub"),
                 }
                 self.reload(ctx);
             }
-            _ => {}
         }
     }
 }

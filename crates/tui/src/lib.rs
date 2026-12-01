@@ -45,13 +45,44 @@ enum Target {
     },
     /// A hub by its URL.
     Hub(String),
+    /// Quit to install the hub's version (`Outcome::FollowHub`).
+    Follow {
+        version: String,
+        url: String,
+    },
     Quit,
+}
+
+/// The command that installs hubness `version` on this machine: `hubness update` for a signed
+/// release, the installer for one from before signing (`hubness update` refuses those).
+pub fn match_command(version: &str) -> String {
+    if hubness_core::version::is_signed_release(version) {
+        format!("hubness update --version {version}")
+    } else {
+        format!("curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --version {version}")
+    }
+}
+
+/// How the TUI ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Quit,
+    /// The hub at `url` runs another hubness `version` and the user chose to switch this
+    /// binary to it: the caller installs that release and opens the TUI on `url` again.
+    FollowHub {
+        version: String,
+        url: String,
+    },
 }
 
 /// Run the TUI until the user quits. `url` (a URL or an address) overrides the last saved
 /// hub; without either the connect screen asks for one. A hub with accounts gets the
 /// sign-in screen unless a stored session is still valid (`user` prefills the username).
-pub async fn run(url: Option<&str>, user: Option<&str>) -> anyhow::Result<()> {
+/// `follow`: on a remote hub of another version, offer to switch this binary to it (nothing
+/// on this machine depends on it); otherwise only say how. `notice` is shown over the first
+/// hub that opens (the last switch failed: why).
+pub async fn run(url: Option<&str>, user: Option<&str>, follow: bool, notice: Option<String>) -> anyhow::Result<Outcome> {
+    let mut notice = notice;
     let mut target = match url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) if u.starts_with("http://") || u.starts_with("https://") => Target::Hub(hubs::key(u)),
         Some(u) => Target::Connect { address: u.to_string(), error: None, back: None, auto: true },
@@ -89,12 +120,12 @@ pub async fn run(url: Option<&str>, user: Option<&str>) -> anyhow::Result<()> {
     let result = async {
         loop {
             target = match target {
-                Target::Quit => break,
+                Target::Quit => break anyhow::Ok(Outcome::Quit),
+                Target::Follow { version, url } => break Ok(Outcome::FollowHub { version, url }),
                 Target::Connect { address, error, back, auto } => connect(&mut terminal, &mut input, &address, error, back, auto).await?,
-                Target::Hub(url) => open_hub(&mut terminal, &mut input, &url, user.take()).await?,
+                Target::Hub(url) => open_hub(&mut terminal, &mut input, &url, user.take(), follow, &mut notice).await?,
             };
         }
-        anyhow::Ok(())
     }
     .await;
     if enhanced {
@@ -152,6 +183,8 @@ async fn open_hub(
     input: &mut mpsc::UnboundedReceiver<Event>,
     url: &str,
     user: Option<String>,
+    follow: bool,
+    notice: &mut Option<String>,
 ) -> anyhow::Result<Target> {
     let mut store = hubs::Store::load();
     let saved = store.get(url).cloned().unwrap_or_default();
@@ -175,14 +208,19 @@ async fn open_hub(
             hubs::remember(url, None, None);
             client.set_token(None);
         }
-        Some(login::LoginForm::new(user.as_deref().or(saved.username.as_deref()), None))
+        // a hub without its account answers nothing until it is made (web app or CLI)
+        let hint = status.as_ref().is_some_and(|s| s.setup).then(|| {
+            "This hub has no account yet: create it in the web app on the hub's machine or with `hubness user add <name>`".to_string()
+        });
+        Some(login::LoginForm::new(user.as_deref().or(saved.username.as_deref()), hint))
     } else {
         None
     };
 
     // a channel per hub: answers to the previous hub's requests can't reach this one
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut app = app::App::new(client, tx, form, signed_in);
+    // taken only by a hub that opened: a hub that doesn't answer leaves it for the next one
+    let mut app = app::App::new(client, tx, form, signed_in, follow, notice.take());
     loop {
         terminal.draw(|f| app.draw(f))?;
         tokio::select! {
@@ -208,5 +246,6 @@ async fn open_hub(
         None => Target::Quit,
         Some(Next::Hub(next)) => Target::Hub(next),
         Some(Next::Add) => Target::Connect { address: String::new(), error: None, back: Some(url.to_string()), auto: false },
+        Some(Next::Follow(version)) => Target::Follow { version, url: url.to_string() },
     })
 }

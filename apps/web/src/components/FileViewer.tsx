@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { GitStatus } from '@hubness/shared';
 import { api, ApiError } from '../lib/api';
 import { useRelativeLines, useTabSize, useVimMode } from '../lib/editorPrefs';
-import { useApi } from '../lib/query';
+import { useAction, useApi } from '../lib/query';
 import { touches, useFileChanges } from '../lib/fileWatch';
 import { fmtSize } from '../lib/format';
 import { t } from '../i18n';
@@ -90,8 +90,6 @@ export function FileViewer({
   const [restored, setRestored] = useState(() => drafts.has(draftKey));
   const [draft, setDraft] = useState<string | null>(() => drafts.get(draftKey)?.text ?? null);
   const [editorKey, setEditorKey] = useState(0);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [savedAt, setSavedAt] = useState(0);
@@ -194,23 +192,21 @@ export function FileViewer({
     setSaveError(null);
     setConfirmDiscard(false);
   };
-  const save = async (force = false) => {
-    if (draft === null || saving) return;
-    setSaving(true);
-    setSaveError(null);
+  const { run: saveDraft, busy: saving, error: saveError, setError: setSaveError } = useAction(async (content: string, force: boolean) => {
     try {
       const base = drafts.get(draftKey)?.base ?? data?.hash;
-      const file = await api.saveFile(projectId, { path, content: draft, baseHash: force ? undefined : base });
+      const file = await api.saveFile(projectId, { path, content, baseHash: force ? undefined : base });
       drafts.delete(draftKey);
       setData(file);
       setConflict(false);
       setSavedAt(Date.now());
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) setConflict(true);
-      else setSaveError((e as Error).message);
-    } finally {
-      setSaving(false);
+      if (!(e instanceof ApiError && e.status === 409)) throw e;
+      setConflict(true);
     }
+  });
+  const save = (force = false) => {
+    if (draft !== null) void saveDraft(draft, force);
   };
   // conflict → take the version from disk (own edits are dropped)
   const loadDisk = async () => {

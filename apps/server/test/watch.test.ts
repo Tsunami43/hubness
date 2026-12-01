@@ -49,3 +49,53 @@ test('file edits, new folders and commits are reported; the watcher stops after 
 
   assert.equal(watchedFolders(), 0, 'no subscribers — no watcher');
 });
+
+test('a folder deleted and made again is watched again (at once or apart)', async () => {
+  const { rmSync } = await import('node:fs');
+  const root = makeRepo(join(tmp, 'watched-recreated'));
+  const sub = join(root, 'src', 'x');
+  mkdirSync(sub, { recursive: true });
+  for (const pause of [0, 300]) {
+    let n = 0;
+    await until(
+      root,
+      () => {
+        rmSync(sub, { recursive: true });
+        const again = () => {
+          mkdirSync(sub);
+          setTimeout(() => writeFileSync(join(sub, `f${pause}.txt`), String(++n)), 400);
+        };
+        if (pause) setTimeout(again, pause);
+        else again();
+      },
+      (all) => has(all, `src/x/f${pause}.txt`),
+    );
+  }
+});
+
+test('a watched folder that is deleted and made again is watched again', async () => {
+  const { rmSync } = await import('node:fs');
+  const root = makeRepo(join(tmp, 'watched-root'));
+  mkdirSync(join(root, 'src'));
+  // removed: everything may have changed
+  const gone = await until(root, () => rmSync(root, { recursive: true }), (all) => all.some((m) => m.overflow));
+  assert.ok(gone.some((m) => m.overflow));
+
+  // made again while somebody still listens: changes in the new folder are reported
+  const all: Msg[] = [];
+  const off = watchFolder(root, (m) => all.push(m));
+  try {
+    rmSync(root, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 300));
+    mkdirSync(join(root, 'src'), { recursive: true });
+    for (let i = 0; i < 100 && !all.some((m) => m.paths.includes('src/new.txt')); i++) {
+      // (written again and again: the folder is looked for once a second)
+      writeFileSync(join(root, 'src', 'new.txt'), String(i));
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(all.some((m) => m.paths.includes('src/new.txt')), JSON.stringify(all));
+  } finally {
+    off();
+  }
+  assert.equal(watchedFolders(), 0);
+});

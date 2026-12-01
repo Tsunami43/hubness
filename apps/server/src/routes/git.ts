@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { projectOr404 } from '../catalog.ts';
 import { HttpError } from '../errors.ts';
+import { safeJoin } from '../fsops.ts';
 import * as git from '../git.ts';
 import { parseBody } from './http.ts';
 
@@ -38,11 +39,12 @@ function need<T>(schema: z.ZodType<T>, value: unknown, field: string): T {
 gitRoutes.get('/projects/:id/git/status', async (c) => c.json(await git.status(rootPath(c))));
 
 gitRoutes.get('/projects/:id/git/diff', async (c) => {
-  const diff = await git.diff(rootPath(c), {
-    path: c.req.query('path') || undefined,
-    staged: c.req.query('staged') === '1',
-    untracked: c.req.query('untracked') === '1',
-  });
+  const root = rootPath(c);
+  const path = c.req.query('path') || undefined;
+  const untracked = c.req.query('untracked') === '1';
+  // `git diff --no-index` reads any path, not only the repository's
+  if (path && untracked) safeJoin(root, path);
+  const diff = await git.diff(root, { path, staged: c.req.query('staged') === '1', untracked });
   return c.json({ diff });
 });
 
@@ -58,17 +60,18 @@ gitRoutes.get('/projects/:id/git/stashes', async (c) => c.json(await git.stashes
 
 gitRoutes.post('/projects/:id/git/:op', async (c) => {
   const cwd = rootPath(c);
+  const pid = c.req.param('id');
   const op = c.req.param('op');
   const b = await parseBody(c, GitOp, { lenient: true });
   switch (op) {
     case 'fetch':
-      return c.json(await git.ops.fetch(cwd));
+      return c.json(await git.ops.fetch(cwd, pid));
     case 'pull':
-      return c.json(await git.ops.pull(cwd));
+      return c.json(await git.ops.pull(cwd, pid));
     case 'push':
-      return c.json(await git.ops.push(cwd));
+      return c.json(await git.ops.push(cwd, pid));
     case 'commit':
-      return c.json(await git.ops.commit(cwd, b.message ?? '', b.all ?? true));
+      return c.json(await git.ops.commit(cwd, b.message ?? '', b.all ?? true, pid));
     case 'stage':
       return c.json(await git.ops.stage(cwd, need(Paths, b.paths, 'paths')));
     case 'unstage':

@@ -1,10 +1,12 @@
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JobInfo, Project, RunConfig, RunState, RunSuggestion } from '@hubness/shared';
 import { runConfigs } from './db/index.ts';
 import { HttpError } from './errors.ts';
 import { containerIp, execCommand, runtimeOf, type Scope } from './environments.ts';
-import { closePreview, closePreviewsWithPrefix, ensurePreview, previewPort } from './preview.ts';
+import { childEnv, config } from './config.ts';
+import { closePreview, closePreviewsWithPrefix, ensurePreview, inPreviewRange, previewKeyByPort, previewPort } from './preview.ts';
 import { secretEnv } from './secrets.ts';
 import { exposePreview } from './tailscale.ts';
 import { getJob, jobListeners, killJob, startJob } from './terminal.ts';
@@ -213,18 +215,107 @@ export function listRuns(p: Project): RunState[] {
   return runConfigs.list(p.id).map((r) => state(p, r));
 }
 
+/** Compose's global options that take a value as the next word (`-f dev.yml`; `--file=dev.yml` is one word). */
+const COMPOSE_VALUE_OPTIONS = new Set(['-f', '--file', '-p', '--project-name', '--profile', '--env-file', '--project-directory', '--ansi', '--parallel', '--progress', '-c', '--context', '-H', '--host', '--log-level']);
+
+/**
+ * `docker compose … up` (or `docker-compose … up`) → the same compose with `stop`: on Stop the
+ * containers must go too. The daemon owns them; the compose client is killed after 3 s, long
+ * before compose's own 10 s stop timeout, and the containers would keep running and holding
+ * their ports.
+ *
+ * Only the plain form is taken, word by word (the Rust server does exactly the same):
+ * commands joined by `&&` or `;`, of which `cd <folder>` ones are kept (the stop runs where the
+ * `up` ran) and the first `[NAME=value…] docker compose [global options] up …` is the one to
+ * stop. Only options may stand before `up` — `docker compose run … up` starts a container, it
+ * is not an `up`. Anything the shell would expand or nest (quotes, backticks, `$(…)`, pipes,
+ * subshells, redirects, several lines) gives null: the stop command is never guessed.
+ */
+export function composeStopCommand(command: string): string | null {
+  if (/[`'"\\|()<>\n\r]/.test(command) || command.includes('$(')) return null;
+  const cds: string[] = [];
+  for (const part of command.split(/&&|;/)) {
+    if (part.includes('&')) return null;
+    const words = part.trim().split(/\s+/).filter(Boolean);
+    if (words[0] === 'cd') {
+      if (words.length !== 2) return null;
+      cds.push(`cd ${words[1]}`);
+      continue;
+    }
+    let i = 0;
+    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) i++;
+    const two = words[i] === 'docker' && words[i + 1] === 'compose';
+    if (!two && words[i] !== 'docker-compose') continue;
+    i += two ? 2 : 1;
+    while (i < words.length && words[i]!.startsWith('-')) i += COMPOSE_VALUE_OPTIONS.has(words[i]!) ? 2 : 1;
+    if (words[i] !== 'up') continue;
+    return [...cds, [...words.slice(0, i), 'stop'].join(' ')].join(' && ');
+  }
+  return null;
+}
+
+/** How long a compose stop may take before it is given up (compose's own timeout is 10 s per container). */
+const COMPOSE_STOP_MS = 60_000;
+
+/** Compose stops in progress, by run: a new start of the run and the removal of the project's folder wait for them. */
+const composeStops = new Map<string, { projectId: string; done: Promise<void> }>();
+
+/** Stop the containers of a compose run: on its own, it outlives the compose client that is being killed. */
+function composeStop(projectId: string, runId: string, command: string, cwd: string, env: Record<string, string>) {
+  // one stop at a time (Stop pressed twice)
+  if (composeStops.has(runId)) return;
+  const done = new Promise<void>((resolve) => {
+    const child = spawn('bash', ['-lc', command], { cwd, env: { ...childEnv(), ...env }, detached: true, stdio: 'ignore' });
+    const timer = setTimeout(() => {
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+      resolve();
+    }, COMPOSE_STOP_MS);
+    timer.unref();
+    const over = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    // a folder that is gone, no bash: the stop can't run — never an unhandled 'error' (it would take the hub down)
+    child.on('error', over);
+    child.on('exit', over);
+    child.unref();
+  });
+  composeStops.set(runId, { projectId, done });
+  void done.then(() => {
+    if (composeStops.get(runId)?.done === done) composeStops.delete(runId);
+  });
+}
+
+/** The compose stops of a project's runs have ended (its folder can go: compose reads its file from there). */
+export async function composeStopsDone(projectId: string): Promise<void> {
+  await Promise.all([...composeStops.values()].filter((s) => s.projectId === projectId).map((s) => s.done));
+}
+
 export async function startRun(p: Project, id: string, size: { cols?: number; rows?: number }): Promise<RunState> {
   const r = runOr404(p, id);
+  // the containers of the previous run are still stopping: a new `up` would attach to them and die with them
+  await composeStops.get(id)?.done;
   const cur = running.get(id);
   if (cur && getJob(cur.jobId)?.info.status === 'running') return state(p, r);
   // Docker commands (compose) run without the sandbox: the Docker socket is hidden inside it
   const spec = execCommand({ kind: 'project', project: p }, r.command, secretEnv(p.id), { noSandbox: r.docker });
+  // compose on this machine: not in a docker-environment project (the command runs in the container)
+  // and not in the sandbox (no Docker socket there — and the stop itself would run outside it)
+  const stop = runtimeOf(p).environment === 'docker' || spec.sandboxed ? null : composeStopCommand(r.command);
+  const onKill = stop
+    ? () => {
+        spec.onKill?.();
+        composeStop(p.id, id, stop, spec.cwd, spec.env);
+      }
+    : spec.onKill;
   const entry: Running = { jobId: '', detectedPort: null, tail: '' };
   const job = startJob({
     title: `${p.name} · ${r.name}`,
     command: spec.command,
     display: r.command,
-    onKill: spec.onKill,
+    onKill,
     cwd: spec.cwd,
     env: spec.env,
     cols: size.cols,
@@ -325,6 +416,11 @@ export async function previewPortFor(p: Project, port: number): Promise<number> 
     void exposePreview(run.previewPort);
     return run.previewPort;
   }
+  // a preview port (or the hub) as the app: the proxy would forward to itself, again and again
+  // (a container's ports are its own: the proxy goes to the container's address, no loop)
+  if (previewKeyByPort(port)?.startsWith(`${p.id}:`)) return port;
+  if (runtimeOf(p).environment !== 'docker' && (inPreviewRange(port) || port === config.port))
+    throw new HttpError(400, 'This port is a hub or preview port, not an app');
   const pp = await ensurePreview(`${p.id}:port:${port}`, previewTarget(p, port));
   if (!pp) throw new HttpError(503, 'No free preview ports (HUBNESS_PREVIEW_PORTS)');
   return pp;

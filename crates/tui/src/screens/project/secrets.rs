@@ -80,7 +80,7 @@ impl Screen for SecretsTab {
             "x" => {
                 if let Some(s) = self.selected() {
                     let name = s["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("delete:{name}"), "Delete the secret", format!("Delete {name}?"), true);
+                    ctx.confirm(format!("delete:{name}"), "Delete the secret", format!("Delete {name}?"), true);
                 }
             }
             "r" => self.reload(ctx),

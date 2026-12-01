@@ -26,14 +26,16 @@ use crate::config::Config;
 use crate::db::kv;
 use crate::error::{ApiResult, HttpError};
 use crate::http::{JsonBody, LenientBody};
+use crate::proc::{self, Capture, shq, which};
 use crate::runs::TermSize;
-use crate::terminal::{JobOpts, shq, start_job};
+use crate::terminal::{JobOpts, start_job};
 
 pub const MAX_AUDIO: usize = 25 * 1024 * 1024;
 const KEY: &str = "settings.voice";
 const MODELS_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 const WHISPER_REPO: &str = "https://github.com/ggml-org/whisper.cpp";
-const WHISPER_ARCHIVE: &str = "https://github.com/ggml-org/whisper.cpp/archive/refs/heads/master.tar.gz";
+/// A released whisper.cpp, not a moving branch: the same source on every build (bump on purpose).
+const WHISPER_ARCHIVE: &str = "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz";
 /// The portable cmake the hub downloads when the host has none (Kitware's release archives).
 const CMAKE_VERSION: &str = "3.31.6";
 const DEFAULT_MODEL: &str = "large-v3-turbo-q5_0";
@@ -73,11 +75,6 @@ fn model_file(data_dir: &Path, id: &str) -> PathBuf {
 }
 fn managed_binary(data_dir: &Path) -> PathBuf {
     root(data_dir).join("bin").join("whisper-cli")
-}
-
-fn which(bin: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()).map(|d| d.join(bin)).find(|p| p.is_file())
 }
 
 /// whisper-cli to run: the hub's own build first, then PATH (`whisper-cpp` is the Homebrew/Nix name).
@@ -281,28 +278,15 @@ pub fn delete_model(db: &Connection, config: &Config, id: &str) -> ApiResult<Voi
 
 /// Run a tool with the child environment; `(exit code, stderr tail)`, `None` code on a spawn failure or timeout.
 async fn run(cmd: &Path, args: &[&str], timeout: Duration) -> (Option<i32>, String) {
-    let child = tokio::process::Command::new(cmd)
-        .args(args)
-        .env_clear()
-        .envs(crate::config::child_env())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
-    let child = match child {
-        Ok(c) => c,
-        Err(e) => return (None, e.to_string()),
-    };
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let tail: String = err.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
-            (out.status.code(), tail)
-        }
-        Ok(Err(e)) => (None, e.to_string()),
-        Err(_) => (None, "timed out".into()),
+    let r = proc::exec(cmd, args).timeout(timeout).capture(Capture::Err).run().await;
+    if let Some(e) = r.error {
+        return (None, e);
     }
+    if r.timed_out {
+        return (None, "timed out".into());
+    }
+    let tail: String = r.err.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+    (r.code, tail)
 }
 
 fn last_line(s: &str) -> String {
@@ -431,7 +415,7 @@ mod tests {
     #[test]
     fn build_script_needs_no_cmake_or_git() {
         let s = build_script("/d/whisper", "/d/whisper/bin/whisper-cli", 4);
-        assert!(s.contains("cmake-3.31.6-$A.tar.gz") && s.contains("archive/refs/heads/master.tar.gz"));
+        assert!(s.contains("cmake-3.31.6-$A.tar.gz") && s.contains("archive/refs/tags/v1.9.5.tar.gz"));
         assert!(!s.contains("git clone"));
         if let Ok(out) = std::env::var("HUBNESS_PRINT_BUILD_SCRIPT") {
             std::fs::write(out, &s).unwrap();

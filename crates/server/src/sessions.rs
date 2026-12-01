@@ -14,6 +14,7 @@ use hubness_core::{AgentConfig, GlobalStreamMsg, Pane, PaneKind, PermissionMode,
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
 
 use crate::db::sessions::{self as repo, Archived, Filter};
@@ -47,6 +48,9 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/diff", get(pane_diff))
         .route("/sessions/{id}/pane", post(set_pane))
         .route("/sessions/{id}/browser", post(browser_route))
+        .route("/sessions/{id}/hub", post(hub_call))
+        .route("/sessions/{id}/hub/tools", get(hub_tools_list))
+        .route("/sessions/{id}/hub/{request_id}", get(hub_poll))
         .route("/sessions/{id}/stream", get(session_stream))
         .route("/stream", get(global_stream))
 }
@@ -256,12 +260,13 @@ fn flag(v: &Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true"))
 }
 
-/// Delete one session for good: stop its agent, drop it from the lists, remove its attached
-/// files and — when asked — the folder of a regular chat. Files go after the database: a file
-/// that can't be removed never keeps a session alive.
+/// Delete one session for good: drop it from the lists, remove its attached files and — when
+/// asked — the folder of a regular chat. Files go after the database: a file that can't be
+/// removed never keeps a session alive. Its agent is stopped by the caller (`retire_deleted`),
+/// outside the database lock.
 fn delete_now(s: &AppState, db: &Connection, id: &str, folder: bool) -> ApiResult<()> {
     let cur = repo::get(db, id)?;
-    s.runtime.stop(id);
+    crate::hub_tools::forget(id);
     close_browser_page(id);
     // where the files are, read before the session and its events are gone
     let mut cwd = None;
@@ -289,22 +294,41 @@ fn delete_now(s: &AppState, db: &Connection, id: &str, folder: bool) -> ApiResul
     Ok(())
 }
 
+/// Stop the agent of a session that is being (or was just) deleted — quietly, even mid-turn: a
+/// "Stopped" notice would be written for a session that is gone — and drop its raw log.
+/// Without the database lock: the agent's reader may be waiting for it with its own state
+/// locked, and stopping the agent takes that state.
+fn retire_deleted(s: &AppState, id: &str) {
+    s.runtime.retire(id);
+    runtime::remove_session_log(s.config(), id);
+}
+
 async fn remove(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<DeleteQuery>) -> ApiResult<axum::Json<Value>> {
-    s.with(|db, _| {
+    s.runtime.retire(&id);
+    let done = s.with(|db, _| {
         delete_now(&s, db, &id, flag(&q.folder))?;
         Ok(json!({ "ok": true }))
-    })
+    });
+    // once more: a turn may have started between the stop and the delete
+    retire_deleted(&s, &id);
+    done
 }
 
 /// Empty the archive (the client confirms first); `?folders=1` takes regular chats' folders along.
 async fn empty_archive(State(s): State<AppState>, Query(q): Query<DeleteQuery>) -> ApiResult<axum::Json<Value>> {
-    s.with(|db, _| {
+    let mut deleted = vec![];
+    let done = s.with(|db, _| {
         let list = repo::list(db, Filter { archived: Archived::Only, ..Default::default() })?;
         for x in &list {
             delete_now(&s, db, &x.id, flag(&q.folders))?;
+            deleted.push(x.id.clone());
         }
         Ok(json!({ "ok": true, "deleted": list.len() }))
-    })
+    });
+    for id in &deleted {
+        retire_deleted(&s, id);
+    }
+    done
 }
 
 async fn set_archived(s: AppState, id: String, archived: bool) -> ApiResult<axum::Json<Session>> {
@@ -313,13 +337,12 @@ async fn set_archived(s: AppState, id: String, archived: bool) -> ApiResult<axum
         if archived && s.runtime.is_active(&cur.id) {
             return Err(HttpError::new(409, "The agent is still working — wait for it or stop it"));
         }
-        if archived {
-            // a process that only waits for its background tasks after the answer goes
-            s.runtime.stop(&cur.id);
-        }
         repo::set_archived(db, &cur.id, archived)?.ok_or_else(|| HttpError::not_found("Session not found"))
     })?;
     if archived {
+        // a process that only waits for its background tasks after the answer goes (stopped
+        // without the database lock)
+        s.runtime.stop(&id);
         close_browser_page(&id);
     }
     announce(&s, &session);
@@ -382,10 +405,44 @@ async fn approval(
     {
         return Err(HttpError::bad_request("answers: values must be strings"));
     }
-    if !s.runtime.respond(&id, &request_id, b) {
+    if b.values.as_ref().is_some_and(|v| v.values().any(|x| x.encode_utf16().count() > 8192)) {
+        return Err(HttpError::bad_request("values: at most 8192 characters each"));
+    }
+    // a change to the hub the agent asked for through the hub MCP: the hub itself waits for it
+    let ok = if request_id.starts_with("hub:") {
+        crate::hub_tools::respond(&s, &id, &request_id, &b).await
+    } else {
+        s.runtime.respond(&id, &request_id, b)
+    };
+    if !ok {
         return Err(HttpError::not_found("The request is no longer pending"));
     }
     Ok(axum::Json(json!({ "ok": true })))
+}
+
+// ---------- the hub MCP's hub_* tools (hub_tools.rs) ----------
+
+async fn hub_tools_list(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<axum::Json<Value>> {
+    session_or_404(&*s.db()?, &id)?;
+    Ok(axum::Json(crate::hub_tools::tools()))
+}
+
+async fn hub_call(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    JsonBody(b): JsonBody<hubness_core::HubToolCall>,
+) -> ApiResult<axum::Json<hubness_core::HubToolResult>> {
+    if b.tool.encode_utf16().count() > 200 {
+        return Err(HttpError::bad_request("tool: at most 200 characters"));
+    }
+    Ok(axum::Json(crate::hub_tools::call(&s, &id, &b.tool, &b.args.unwrap_or_default()).await?))
+}
+
+async fn hub_poll(
+    State(s): State<AppState>,
+    Path((id, request_id)): Path<(String, String)>,
+) -> ApiResult<axum::Json<hubness_core::HubToolResult>> {
+    Ok(axum::Json(crate::hub_tools::poll(&s, &id, &request_id)?))
 }
 
 // ---------- pane next to the chat (MCP open_pane) ----------
@@ -480,21 +537,30 @@ async fn session_stream(
         let first = SessionStreamMsg::Snapshot { session: session.clone(), events: repo::events(&db, &id)?, pane };
         (first, rx, session)
     };
-    let updates = BroadcastStream::new(rx).filter_map(|m| async move { m.ok().map(|m| sse_event(&m)) });
     let state = s.clone();
     let pings = ticks().map(move |_| {
         let current = state.db().ok().and_then(|db| repo::get(&db, &session.id).ok().flatten()).unwrap_or_else(|| session.clone());
         sse_event(&SessionStreamMsg::Session { session: current })
     });
-    let body = stream::once(async move { sse_event(&first) }).chain(stream::select(updates, pings));
+    let body = stream::once(async move { sse_event(&first) }).chain(live(rx, pings));
     Ok(Sse::new(body))
 }
 
 /// Session changes for the lists.
 async fn global_stream(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let updates = BroadcastStream::new(s.bus.on_global()).filter_map(|m| async move { m.ok().map(|m| sse_event(&m)) });
     let pings = ticks().map(|_| Ok(Event::default().event("ping").data("")));
-    Sse::new(stream::select(updates, pings))
+    Sse::new(live(s.bus.on_global(), pings))
+}
+
+/// Bus updates interleaved with the keep-alive pings. A subscriber that lagged behind the bus
+/// lost messages: the stream ends instead of going on with a gap, and the EventSource
+/// reconnects for a fresh snapshot.
+fn live<T: serde::Serialize + Clone + Send + 'static>(
+    rx: broadcast::Receiver<T>,
+    pings: impl Stream<Item = Result<Event, Infallible>>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    let updates = BroadcastStream::new(rx).map(|m| m.ok().map(|m| sse_event(&m)));
+    stream::select(updates, pings.map(Some)).scan((), |(), m| std::future::ready(m))
 }
 
 // ---------- attachments ----------
@@ -602,7 +668,7 @@ async fn convert(State(s): State<AppState>, Path(id): Path<String>, JsonBody(b):
                 std::fs::remove_dir_all(&from)?;
             }
             if !dest.join(".git").exists() {
-                let _ = std::process::Command::new("git").args(["init", "-q"]).arg(&dest).status();
+                crate::proc::exec("git", ["init", "-q"]).arg(&dest).run_sync();
             }
             if !dest.join("AGENTS.md").exists() {
                 std::fs::write(dest.join("AGENTS.md"), format!("# {name}\n\nProject rules for any agent working here.\n"))?;
@@ -623,8 +689,9 @@ async fn convert(State(s): State<AppState>, Path(id): Path<String>, JsonBody(b):
                     (handoff, crate::db::now(), &cur.id),
                 )?;
             }
-            let project = crate::db::projects::get(db, &project.id)?.expect("project exists");
-            Ok((project, repo::get(db, &cur.id)?.expect("session exists")))
+            // (no panic with the database locked: it would poison the lock for every request)
+            let project = crate::db::projects::get(db, &project.id)?.ok_or_else(|| HttpError::not_found("Project not found"))?;
+            Ok((project, repo::get(db, &cur.id)?.ok_or_else(|| HttpError::not_found("Session not found"))?))
         })?
         .0;
     announce(&s, &session);
@@ -651,7 +718,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 /// The session folder moved: Claude Code continues the same session if its transcript is
 /// copied into the folder of the new path (other agents get a summary instead).
 fn relocate(db: &Connection, s: &Session, from: &str, to: &str) -> bool {
-    if s.agent.kind != "claude-code" {
+    if s.agent.kind != crate::harness::claude::CLAUDE {
         return false;
     }
     let Some(sid) = &s.agent_session_id else { return false };
@@ -734,4 +801,30 @@ async fn pane_diff(State(s): State<AppState>, Path(id): Path<String>, Query(q): 
     };
     let parts: Vec<String> = [staged, diff].into_iter().filter(|d| !d.is_empty()).collect();
     Ok(axum::Json(json!({ "diff": parts.join("\n") })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lagging_subscriber_gets_its_stream_closed_not_a_gap() {
+        let (tx, rx) = broadcast::channel::<u32>(2);
+        for i in 0..5 {
+            tx.send(i).unwrap();
+        }
+        // the subscriber missed 0, 1 and 2: ending the stream makes the EventSource reconnect for a snapshot
+        let got = tokio::time::timeout(Duration::from_secs(1), live(rx, stream::pending()).collect::<Vec<_>>()).await;
+        assert!(matches!(got, Ok(ref events) if events.is_empty()), "stream went on after the gap: {got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_that_keeps_up_gets_every_update() {
+        let (tx, rx) = broadcast::channel::<u32>(2);
+        let mut s = Box::pin(live(rx, stream::pending()));
+        for i in 0..5 {
+            tx.send(i).unwrap();
+            assert!(s.next().await.is_some());
+        }
+    }
 }

@@ -162,7 +162,7 @@ pub fn put_event(db: &Connection, session_id: &str, ev: &HubEvent) -> rusqlite::
 }
 
 /// After a restart no agent is running: sessions cut off mid-run go back to idle and get a
-/// notice in the feed (once).
+/// notice in the feed (once); their unanswered permission requests expire.
 pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<()> {
     let ids: Vec<String> = {
         let mut st = db.prepare("SELECT id FROM sessions WHERE status IN ('running', 'waiting')")?;
@@ -170,7 +170,13 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<()> {
     };
     db.execute("UPDATE sessions SET status = 'idle' WHERE status IN ('running', 'waiting')", [])?;
     for id in ids {
-        let last = events(db, &id)?.pop();
+        let mut all = events(db, &id)?;
+        // nobody is left to answer a permission request of the dead agent
+        for e in all.iter_mut().filter(|e| e["kind"] == "approval" && e["status"] == "pending") {
+            e["status"] = "expired".into();
+            put_event(db, &id, e)?;
+        }
+        let last = all.pop();
         let already = last.as_ref().is_some_and(|e| e["kind"] == "notice" && e["text"] == INTERRUPTED_NOTICE);
         if already {
             continue;
@@ -184,6 +190,26 @@ pub fn recover_interrupted(db: &Connection) -> rusqlite::Result<()> {
             "ts": now(),
         });
         put_event(db, &id, &ev)?;
+    }
+    expire_hub_cards(db)?;
+    Ok(())
+}
+
+/// A change to the hub an agent asked for waits in the hub's memory: after a restart nothing
+/// waits anymore, whatever the session was doing (an idle one too — its card may have been
+/// asked outside a turn, or left by a stopped one).
+pub fn expire_hub_cards(db: &Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut st =
+            db.prepare(r#"SELECT session_id, data FROM events WHERE data LIKE '%"status":"pending"%' AND data LIKE '%"hub":%'"#)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (session_id, data) in rows {
+        let Ok(mut e) = serde_json::from_str::<HubEvent>(&data) else { continue };
+        if e["kind"] == "approval" && e["status"] == "pending" && e["hub"].is_object() {
+            e["status"] = "expired".into();
+            put_event(db, &session_id, &e)?;
+        }
     }
     Ok(())
 }
@@ -208,5 +234,48 @@ mod tests {
         assert_eq!(evs.len(), 1, "the notice is not repeated");
         assert_eq!(evs[0]["text"], INTERRUPTED_NOTICE);
         assert_eq!(evs[0]["seq"], 1);
+    }
+
+    #[test]
+    fn interrupted_sessions_expire_pending_approvals() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let agent = AgentConfig { kind: "codex".into(), model: None, permission_mode: None, account: None };
+        let s = create(&db, New { id: None, project_id: None, group_id: None, workspace_id: None, title: "t", agent: &agent, cwd: None })
+            .unwrap();
+        let ap = |uid: &str, seq: i64, status: &str| serde_json::json!({ "kind": "approval", "requestId": uid, "toolName": "Bash", "input": {}, "status": status, "uid": uid, "seq": seq, "ts": now() });
+        put_event(&db, &s.id, &ap("a1", 1, "allowed")).unwrap();
+        put_event(&db, &s.id, &ap("a2", 2, "pending")).unwrap();
+        db.execute("UPDATE sessions SET status = 'waiting' WHERE id = ?", [&s.id]).unwrap();
+        recover_interrupted(&db).unwrap();
+        let evs = events(&db, &s.id).unwrap();
+        let statuses: Vec<_> = evs.iter().filter(|e| e["kind"] == "approval").map(|e| e["status"].as_str().unwrap().to_string()).collect();
+        assert_eq!(statuses, ["allowed", "expired"]);
+        assert_eq!(evs.last().unwrap()["text"], INTERRUPTED_NOTICE);
+    }
+
+    #[test]
+    fn after_a_restart_a_pending_hub_card_of_any_session_expires_and_other_events_stay() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let agent = AgentConfig { kind: "codex".into(), model: None, permission_mode: None, account: None };
+        let s =
+            create(&db, New { id: None, project_id: None, group_id: None, workspace_id: None, title: "idle", agent: &agent, cwd: None })
+                .unwrap();
+        let ap = |uid: &str, seq: i64, status: &str, hub: Option<serde_json::Value>| {
+            let mut e = serde_json::json!({ "kind": "approval", "requestId": uid, "toolName": "t", "input": {}, "status": status, "uid": uid, "seq": seq, "ts": now() });
+            if let Some(hub) = hub {
+                e["hub"] = hub;
+            }
+            e
+        };
+        let hub = |line: &str| Some(serde_json::json!({ "action": "ssh.bind", "title": "Attach", "lines": [line] }));
+        put_event(&db, &s.id, &ap("ap:hub:1", 1, "pending", hub(""))).unwrap();
+        put_event(&db, &s.id, &ap("ap:hub:2", 2, "allowed", hub(r#""status":"pending""#))).unwrap();
+        // (a permission request of the agent itself is the turn's: an idle session has none to expire here)
+        put_event(&db, &s.id, &ap("ap:own", 3, "pending", None)).unwrap();
+        recover_interrupted(&db).unwrap();
+        let statuses: Vec<_> = events(&db, &s.id).unwrap().iter().map(|e| e["status"].as_str().unwrap().to_string()).collect();
+        assert_eq!(statuses, ["expired", "allowed", "pending"]);
     }
 }

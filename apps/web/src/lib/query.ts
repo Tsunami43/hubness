@@ -1,5 +1,6 @@
-import { useCallback } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { QueryClient, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
+import { guardAction } from './action';
 
 /**
  * Server data cache for the whole app (TanStack Query): one entry per query key, shared by
@@ -60,4 +61,19 @@ export function useApi<T>(
     loading: q.isFetching,
     reload,
   };
+}
+
+/**
+ * A user action over the API (save, submit, delete): `{ run, busy, error, setError }`.
+ * `run(...args)` does nothing while a previous run is busy, clears `error` when it starts, puts
+ * a failure's text into `error` and resolves to `fn`'s result (`undefined` on failure), so a
+ * caller can go on only after a success. `fn` may change on every render: the latest one runs.
+ */
+export function useAction<A extends unknown[], R>(fn: (...args: A) => Promise<R>) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const latest = useRef(fn);
+  latest.current = fn;
+  const [run] = useState(() => guardAction((...args: A) => latest.current(...args), { busy: setBusy, error: setError }));
+  return { run, busy, error, setError };
 }

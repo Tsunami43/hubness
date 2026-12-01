@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ExternalLink, Info, Library, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AgentKind, McpAgentInfo, McpCatalogEntry, McpCatalogVar, McpInstallOption, McpResponse, McpServerInfo, McpTransport } from '@hubness/shared';
 import { api } from '../../lib/api';
-import { useApi } from '../../lib/query';
+import { useAction, useApi } from '../../lib/query';
+import { filledValues, nameTaken } from '../../lib/mcpValues';
 import { AgentIcon } from '../../components/AgentIcon';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { Select } from '../../components/Select';
@@ -10,6 +11,8 @@ import { confirmDialog } from '../../components/Confirm';
 import { Button, Checkbox, ErrorLine, Field, Sheet, Spinner, inputCls } from '../../components/ui';
 import { AgentHeads, EmptyRow, ExtPage, RowMenu, Toggle, errText, matches, useProjectParam } from '../../components/harness/kit';
 import { t } from '../../i18n';
+import { useQueryClient } from '@tanstack/react-query';
+import { ProjectMcpSection } from './ProjectMcp';
 
 /**
  * Harness → Extensions → MCP servers: servers × agents, read from each agent's own config
@@ -31,7 +34,10 @@ export function HarnessMcp() {
   const p = project || undefined;
   const { data, setData, loading, error } = useApi(['harness-mcp', project], () => api.mcp(p));
   const [query, setQuery] = useState('');
-  const [catalog, setCatalog] = useState(false);
+  const [catalog, setCatalog] = useState<false | 'agents' | 'hub'>(false);
+  // the servers the hub keeps (the "For projects" section reads the same cache): their names are taken there
+  const hubServers = useApi(['mcp-servers'], () => api.mcpServers()).data;
+  const client = useQueryClient();
   const [form, setForm] = useState<FormInit | null>(null);
   const [details, setDetails] = useState<McpServerInfo | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -67,7 +73,7 @@ export function HarnessMcp() {
       loading={!data && loading}
       actions={
         <>
-          <Button size="sm" variant="primary" onClick={() => setCatalog(true)}>
+          <Button size="sm" variant="primary" onClick={() => setCatalog('agents')}>
             <Library className="size-3.5" /> {t('mcp.catalog')}
           </Button>
           <Button size="sm" onClick={() => setForm({})}>
@@ -128,19 +134,28 @@ export function HarnessMcp() {
           <ErrorLine error={actError} />
         </div>
       ) : null}
+      <ProjectMcpSection onAdd={() => setCatalog('hub')} />
+      {/* the catalog also serves the hub's own servers: it opens without the agents' matrix (then only for the hub) */}
+      <CatalogSheet
+        open={catalog !== false}
+        dest={data ? catalog || 'agents' : 'hub'}
+        hubOnly={!data}
+        agents={data?.agents ?? []}
+        existing={(data?.servers ?? []).map((s) => s.name)}
+        hubExisting={(hubServers ?? []).map((s) => s.name)}
+        project={p}
+        onClose={() => setCatalog(false)}
+        onDone={(r) => {
+          setData(r);
+          setCatalog(false);
+        }}
+        onHubDone={() => {
+          setCatalog(false);
+          void client.invalidateQueries({ queryKey: ['mcp-servers'] });
+        }}
+      />
       {data ? (
         <>
-          <CatalogSheet
-            open={catalog}
-            agents={data.agents}
-            existing={data.servers.map((s) => s.name)}
-            project={p}
-            onClose={() => setCatalog(false)}
-            onDone={(r) => {
-              setData(r);
-              setCatalog(false);
-            }}
-          />
           <Sheet open={form !== null} onClose={() => setForm(null)} title={form?.name ? t('mcp.editTitle', { name: form.name }) : t('mcp.addManual')}>
             {form ? (
               <ManualForm
@@ -371,28 +386,16 @@ function ManualForm({ init, agents, project, onDone, onCancel }: { init: FormIni
   const [url, setUrl] = useState(init.url ?? '');
   const [headers, setHeaders] = useState(init.transport === 'stdio' ? '' : (init.keys ?? []).map((k) => `${k}: `).join('\n'));
   const [picked, setPicked] = useState<AgentKind[]>(init.agents ?? agents.filter((a) => a.supported && !a.error).map((a) => a.kind));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async () => {
-    setError(null);
+  const { run: add, busy, error, setError } = useAction(async (spec: Parameters<typeof api.mcpAdd>[0]) => onDone(await api.mcpAdd(spec, project)));
+  const submit = () => {
     const pairs = transport === 'stdio' ? parsePairs(env, '=') : parsePairs(headers, ':');
     if ('bad' in pairs) return setError(t('mcp.badLine', { line: pairs.bad }));
-    setBusy(true);
-    try {
-      const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, transport));
-      onDone(
-        await api.mcpAdd(
-          transport === 'stdio'
-            ? { name: name.trim(), transport, command: command.trim(), args: args.split('\n').map((x) => x.trim()).filter(Boolean), env: pairs.ok, agents: kinds }
-            : { name: name.trim(), transport, url: url.trim(), headers: pairs.ok, agents: kinds },
-          project,
-        ),
-      );
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, transport));
+    return add(
+      transport === 'stdio'
+        ? { name: name.trim(), transport, command: command.trim(), args: args.split('\n').map((x) => x.trim()).filter(Boolean), env: pairs.ok, agents: kinds }
+        : { name: name.trim(), transport, url: url.trim(), headers: pairs.ok, agents: kinds },
+    );
   };
   const area = `${inputCls} min-h-16 font-mono text-[13px]`;
   return (
@@ -476,7 +479,32 @@ function useDebounced<T>(value: T, ms: number): T {
 const optionLabel = (o: McpInstallOption) =>
   o.kind === 'remote' ? `${t('mcp.optRemote')} (${o.transport.toUpperCase()}) · ${o.url}` : `${o.kind === 'docker' ? 'Docker' : o.kind === 'pypi' ? 'PyPI' : 'npm'} · ${[o.command, ...o.args].join(' ')}`;
 
-function CatalogSheet({ open, agents, existing, project, onClose, onDone }: { open: boolean; agents: McpAgentInfo[]; existing: string[]; project?: string; onClose: () => void; onDone: (r: McpResponse) => void }) {
+function CatalogSheet({
+  open,
+  dest,
+  hubOnly,
+  agents,
+  existing,
+  hubExisting,
+  project,
+  onClose,
+  onDone,
+  onHubDone,
+}: {
+  open: boolean;
+  /** Where an install goes first: the agents' configs, or the hub (for projects). */
+  dest: 'agents' | 'hub';
+  /** The agents' configs are not known (their list failed to load): only the hub can take a server. */
+  hubOnly: boolean;
+  agents: McpAgentInfo[];
+  /** Names of the servers in the agents' configs, and of the ones the hub keeps. */
+  existing: string[];
+  hubExisting: string[];
+  project?: string;
+  onClose: () => void;
+  onDone: (r: McpResponse) => void;
+  onHubDone: () => void;
+}) {
   const [q, setQ] = useState('');
   const query = useDebounced(q.trim(), 350);
   const [pick, setPick] = useState<McpCatalogEntry | null>(null);
@@ -489,13 +517,19 @@ function CatalogSheet({ open, agents, existing, project, onClose, onDone }: { op
       setQ('');
     }
   }, [open]);
+  // the search may change while a page is loading: that page belongs to the old results
+  const currentQuery = useRef(query);
+  currentQuery.current = query;
   const loadMore = async () => {
     if (!more.cursor) return;
+    const asked = query;
     setMore((m) => ({ ...m, loading: true, error: null }));
     try {
-      const r = await api.mcpCatalog(query, more.cursor);
+      const r = await api.mcpCatalog(asked, more.cursor);
+      if (currentQuery.current !== asked) return;
       setMore((m) => ({ entries: [...m.entries, ...r.entries], cursor: r.nextCursor, loading: false, error: null }));
     } catch (e) {
+      if (currentQuery.current !== asked) return;
       setMore((m) => ({ ...m, loading: false, error: errText(e) }));
     }
   };
@@ -503,7 +537,7 @@ function CatalogSheet({ open, agents, existing, project, onClose, onDone }: { op
   return (
     <Sheet open={open} onClose={onClose} title={pick ? pick.title : t('mcp.catalog')} wide>
       {pick ? (
-        <InstallForm entry={pick} agents={agents} existing={existing} project={project} onBack={() => setPick(null)} onDone={onDone} />
+        <InstallForm entry={pick} dest={dest} hubOnly={hubOnly} agents={agents} existing={existing} hubExisting={hubExisting} project={project} onBack={() => setPick(null)} onDone={onDone} onHubDone={onHubDone} />
       ) : (
         <div className="space-y-3">
           <p className="text-xs text-muted">{t('mcp.catalogHint')}</p>
@@ -581,7 +615,31 @@ function VarInput({ v, value, onChange }: { v: McpCatalogVar; value: string; onC
   );
 }
 
-function InstallForm({ entry, agents, existing, project, onBack, onDone }: { entry: McpCatalogEntry; agents: McpAgentInfo[]; existing: string[]; project?: string; onBack: () => void; onDone: (r: McpResponse) => void }) {
+function InstallForm({
+  entry,
+  dest: initialDest,
+  hubOnly,
+  agents,
+  existing,
+  hubExisting,
+  project,
+  onBack,
+  onDone,
+  onHubDone,
+}: {
+  entry: McpCatalogEntry;
+  dest: 'agents' | 'hub';
+  hubOnly: boolean;
+  agents: McpAgentInfo[];
+  existing: string[];
+  hubExisting: string[];
+  project?: string;
+  onBack: () => void;
+  onDone: (r: McpResponse) => void;
+  onHubDone: () => void;
+}) {
+  const [pickedDest, setDest] = useState(initialDest);
+  const dest = hubOnly ? 'hub' : pickedDest;
   const [idx, setIdx] = useState(0);
   const opt = entry.options[idx]!;
   const [name, setName] = useState(entry.suggestedName);
@@ -590,39 +648,33 @@ function InstallForm({ entry, agents, existing, project, onBack, onDone }: { ent
   const vars = opt.kind === 'remote' ? opt.headers : opt.env;
   const [values, setValues] = useState<Record<string, string>>({});
   const [picked, setPicked] = useState<AgentKind[]>(agents.filter((a) => canHave(a, opt.transport)).map((a) => a.kind));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { run: add, busy, error, setError } = useAction(async (spec: Parameters<typeof api.mcpAdd>[0]) => {
+    if (dest === 'agents') return onDone(await api.mcpAdd(spec, project));
+    // kept by the hub: attached to projects later (their MCP tab, or the agent's hub_mcp_bind)
+    const { agents: _agents, ...def } = spec;
+    await api.createMcpServer({ ...def, description: entry.description, catalog: entry.id });
+    onHubDone();
+  });
   useEffect(() => {
     setArgs(opt.args.join('\n'));
     setUrl(opt.url ?? '');
     setValues(Object.fromEntries(vars.map((v) => [v.name, v.value ?? ''])));
   }, [idx]);
   const options = useMemo(() => entry.options.map((o, i) => ({ value: String(i), label: optionLabel(o) })), [entry]);
-  const submit = async () => {
-    setError(null);
+  const submit = () => {
     const argList = args.split('\n').map((x) => x.trim()).filter(Boolean);
     const missing = vars.filter((v) => v.required && !(values[v.name] ?? '').trim()).map((v) => v.name);
     if (missing.length) return setError(t('mcp.fillRequired', { names: missing.join(', ') }));
     const left = [...(opt.kind === 'remote' ? [url] : argList), ...Object.values(values)].find((s) => PLACEHOLDER.test(s));
     if (left) return setError(t('mcp.fillPlaceholders', { text: left.match(PLACEHOLDER)![0] }));
     // optional values left empty are not written
-    const filled = Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''));
+    const filled = filledValues(values);
     const kinds = picked.filter((k) => canHave(agents.find((a) => a.kind === k)!, opt.transport));
-    setBusy(true);
-    try {
-      onDone(
-        await api.mcpAdd(
-          opt.kind === 'remote'
-            ? { name: name.trim(), transport: opt.transport, url: url.trim(), headers: filled, agents: kinds }
-            : { name: name.trim(), transport: 'stdio', command: opt.command ?? '', args: argList, env: filled, agents: kinds },
-          project,
-        ),
-      );
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    return add(
+      opt.kind === 'remote'
+        ? { name: name.trim(), transport: opt.transport, url: url.trim(), headers: filled, agents: kinds }
+        : { name: name.trim(), transport: 'stdio', command: opt.command ?? '', args: argList, env: filled, agents: kinds },
+    );
   };
   return (
     <form
@@ -649,7 +701,7 @@ function InstallForm({ entry, agents, existing, project, onBack, onDone }: { ent
         <div className="mb-1 text-xs text-muted">{t('mcp.installOption')}</div>
         <Select value={String(idx)} onChange={(v) => setIdx(Number(v))} options={options} label={t('mcp.installOption')} className="w-full" />
       </div>
-      <Field label={t('mcp.name')} hint={existing.includes(name.trim()) ? t('mcp.nameTaken') : t('mcp.nameHint')}>
+      <Field label={t('mcp.name')} hint={dest === 'hub' ? (nameTaken(hubExisting, name) ? t('pmcp.nameTaken') : t('pmcp.nameHint')) : existing.includes(name.trim()) ? t('mcp.nameTaken') : t('mcp.nameHint')}>
         <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} />
       </Field>
       {opt.kind === 'remote' ? (
@@ -669,8 +721,18 @@ function InstallForm({ entry, agents, existing, project, onBack, onDone }: { ent
           ))}
         </div>
       ) : null}
-      <AgentChecks agents={agents} picked={picked} setPicked={setPicked} transport={opt.transport} />
-      <p className="text-xs text-muted">{t('mcp.secretsHint')}</p>
+      <div>
+        <div className="mb-1 text-xs text-muted">{t('pmcp.where')}</div>
+        <Select
+          value={dest}
+          onChange={setDest}
+          options={[...(hubOnly ? [] : [{ value: 'agents' as const, label: t('pmcp.whereAgents') }]), { value: 'hub' as const, label: t('pmcp.whereHub') }]}
+          label={t('pmcp.where')}
+          className="w-full"
+        />
+      </div>
+      {dest === 'agents' ? <AgentChecks agents={agents} picked={picked} setPicked={setPicked} transport={opt.transport} /> : null}
+      <p className="text-xs text-muted">{dest === 'agents' ? t('mcp.secretsHint') : t('pmcp.valuesHint')}</p>
       {error ? <ErrorLine error={error} /> : null}
       <Button type="submit" size="sm" variant="primary" loading={busy}>
         {t('mcp.install')}

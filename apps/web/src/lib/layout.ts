@@ -70,7 +70,6 @@ export const activeTab = (g: Group) => g.tabs.find((t) => t.key === g.active) ??
 
 /** Where a tool tab is open (group id), if anywhere. */
 export const findKey = (l: Layout, key: string) => l.groups.find((g) => g.tabs.some((t) => t.key === key))?.id ?? null;
-export const findTool = (l: Layout, id: string) => findKey(l, `t:${id}`);
 
 /** Groups in reading order (tree order) — for Alt+1…n and «next group». */
 export function groupOrder(l: Layout): string[] {

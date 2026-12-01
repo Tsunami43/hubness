@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.9"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -16,10 +16,10 @@ rust-version = "1.91"
 # is committed and builds/installs use --locked.
 [workspace.dependencies]
 # workspace crates
-hubness-client = { version = "=0.4.9", path = "crates/client" }
-hubness-core = { version = "=0.4.9", path = "crates/core" }
-hubness-server = { version = "=0.4.9", path = "crates/server" }
-hubness-tui = { version = "=0.4.9", path = "crates/tui" }
+hubness-client = { version = "=0.5.0", path = "crates/client" }
+hubness-core = { version = "=0.5.0", path = "crates/core" }
+hubness-server = { version = "=0.5.0", path = "crates/server" }
+hubness-tui = { version = "=0.5.0", path = "crates/tui" }
 
 # shared
 anyhow = "=1.0.105"
@@ -33,6 +33,8 @@ tokio = "=1.54.1"
 # hubness binary: `hubness update` unpacks release archives
 flate2 = "=1.1.11"
 tar = { version = "=0.4.46", default-features = false }
+# and checks the signature of their checksums (the release key, see RELEASING.md)
+minisign-verify = "=0.3.0"
 
 # server
 aes-gcm = "=0.11.1"
@@ -67,7 +69,11 @@ crossterm = { version = "=0.29.0", features = ["event-stream"] }
 edtui = "=0.11.9"
 pulldown-cmark = "=0.13.6"
 ratatui = "=0.30.2"
+# the display width of text (wide characters), the version ratatui itself uses
+unicode-width = "=0.2.3"
 syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
+# bat's syntax definitions (TypeScript, TSX, TOML, Dockerfile…) on top of syntect's defaults
+two-face = { version = "=0.5.3", default-features = false, features = ["syntect-default-fancy"] }
 tui-term = "=0.3.4"
 vt100 = "=0.16.2"
 

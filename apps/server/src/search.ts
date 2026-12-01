@@ -1,7 +1,9 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SearchFile, SearchOptions, SearchResult } from '@hubness/shared';
+import { childEnv } from './config.ts';
+import { execSync } from './proc.ts';
 import { HttpError } from './errors.ts';
 import { listFiles } from './fsops.ts';
 
@@ -17,7 +19,7 @@ const MAX_LINE = 400;
 const TIMEOUT_MS = 15_000;
 
 let rgOk: boolean | null = null;
-const hasRg = () => (rgOk ??= spawnSync('rg', ['--version'], { timeout: 3000 }).status === 0);
+const hasRg = () => (rgOk ??= execSync('rg', ['--version'], { timeoutMs: 3000 }).code === 0);
 
 const globs = (s: string | undefined) =>
   (s ?? '')
@@ -53,7 +55,7 @@ function searchRg(cwd: string, q: string, opts: SearchOptions): Promise<SearchRe
   args.push('--', q, '.');
 
   return new Promise((resolve, reject) => {
-    const child = spawn('rg', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('rg', args, { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     const byPath = new Map<string, SearchFile>();
     let total = 0;
     let truncated = false;
@@ -129,7 +131,8 @@ function globRe(g: string): RegExp {
   return new RegExp(g.includes('/') ? `^${re}$` : `(^|/)${re}(/|$)`);
 }
 
-async function searchNode(cwd: string, q: string, opts: SearchOptions): Promise<SearchResult> {
+/** The search without ripgrep (exported for tests). */
+export async function searchNode(cwd: string, q: string, opts: SearchOptions): Promise<SearchResult> {
   const source = opts.regex ? q : escapeRe(q);
   const re = new RegExp(opts.word ? `\\b(?:${source})\\b` : source, opts.caseSensitive ? 'g' : 'gi');
   const inc = globs(opts.include).map(globRe);
@@ -144,7 +147,9 @@ async function searchNode(cwd: string, q: string, opts: SearchOptions): Promise<
     let content: Buffer;
     try {
       const abs = join(cwd, path);
-      if (statSync(abs).size > 2 * 1024 * 1024) continue;
+      const st = statSync(abs);
+      // a FIFO (a folder walk outside git lists one) would block the read and the event loop
+      if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
       content = readFileSync(abs);
     } catch {
       continue;

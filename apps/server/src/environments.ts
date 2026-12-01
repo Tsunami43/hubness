@@ -1,12 +1,12 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import type { EnvironmentStatus, Project, ProjectGroup, ProjectRuntime } from '@hubness/shared';
-import { config, repoRoot } from './config.ts';
+import { childEnv, config, repoRoot } from './config.ts';
 import { groups, projectRuntime, projects } from './db/index.ts';
 import { HttpError } from './errors.ts';
-import { shq } from './terminal.ts';
+import { execSync, shq } from './proc.ts';
 import { AGENTS } from './agents/registry.ts';
 import { sh } from './system/exec.ts';
 
@@ -19,6 +19,7 @@ import { sh } from './system/exec.ts';
  *   ~/.aws…) and docker.sock are hidden; only the scope's repositories and agent
  *   state folders are writable. The network is shared (agents need the model API and
  *   the hub MCP). This closes off "the agent peeked into a neighboring repository".
+ *   The agents' own config stays read-only: they run it outside the sandbox too.
  * - **docker** — Run and Shell in the project container (modeled on Coder: the container
  *   is disposable, home is a persistent folder; not root; no docker.sock; labels with the
  *   project id). The agent stays on the server (CLI and login live there), sandboxed.
@@ -33,12 +34,12 @@ let dockerOk: boolean | null = null;
 let bwrapOk: boolean | null = null;
 
 export function dockerAvailable(): boolean {
-  if (dockerOk === null) dockerOk = spawnSync('docker', ['version', '--format', '{{.Server.Version}}'], { timeout: 5000 }).status === 0;
+  if (dockerOk === null) dockerOk = execSync('docker', ['version', '--format', '{{.Server.Version}}'], { timeoutMs: 5000 }).code === 0;
   return dockerOk;
 }
 
 export function sandboxAvailable(): boolean {
-  if (bwrapOk === null) bwrapOk = spawnSync('bwrap', ['--ro-bind', '/', '/', '--dev', '/dev', 'true'], { timeout: 5000 }).status === 0;
+  if (bwrapOk === null) bwrapOk = execSync('bwrap', ['--ro-bind', '/', '/', '--dev', '/dev', 'true'], { timeoutMs: 5000 }).code === 0;
   return bwrapOk;
 }
 
@@ -131,6 +132,9 @@ function hiddenPaths(scopeRepos: string[]): string[] {
     config.dataDir,
     config.hubHome,
     join(repoRoot, '.env'),
+    // the service's settings (hub.env): nothing of the hub's is the agent's to read
+    join(HOME, '.config/hubness'),
+    process.env.XDG_CONFIG_HOME?.startsWith('/') ? join(process.env.XDG_CONFIG_HOME, 'hubness') : null,
     ...['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.password-store', '.netrc', '.git-credentials', '.mozilla', '.pki'].map((d) => join(HOME, d)),
     ...['.config/google-chrome', '.config/chromium', '.config/BraveSoftware', '.config/gh', '.config/gcloud', '.local/share/keyrings'].map((d) => join(HOME, d)),
     '/var/run/docker.sock',
@@ -138,39 +142,53 @@ function hiddenPaths(scopeRepos: string[]): string[] {
     `/run/user/${userInfo().uid}`,
   ];
   const existing = [...new Set(list.filter((p): p is string => Boolean(p) && existsSync(p!)))];
-  // don't mount folders nested in an already hidden one: the mount point would reveal another project's name
-  return existing.filter((p) => !existing.some((q) => q !== p && p.startsWith(q + '/')));
+  // don't mount folders nested in an already hidden one: the mount point would reveal another
+  // project's name — unless a repository of the scope lies between the two (it is shown again
+  // inside the hidden folder, and what is hidden inside the repository stays hidden)
+  const under = (p: string, q: string) => p.startsWith(q + '/');
+  const shownBetween = (p: string, q: string) => scopeRepos.some((r) => (r === q || under(r, q)) && under(p, r));
+  return existing.filter((p) => !existing.some((q) => q !== p && under(p, q) && !shownBetween(p, q)));
 }
 
-/** Agent state folders — writable (login, history, cache). */
-const agentState = () => [...['.cache', '.npm', '.bun'].map((d) => join(HOME, d)), ...AGENTS.flatMap((a) => a.statePaths())];
+/**
+ * Agent folders: state writable (login, history, cache), the agents' own config read-only —
+ * they run it outside the sandbox too. Sorted so a folder comes before what lies in it: the
+ * deeper mount wins, and for the same path read-only wins.
+ */
+function agentMounts(): [flag: string, path: string][] {
+  const rw = [...['.cache', '.npm', '.bun'].map((d) => join(HOME, d)), ...AGENTS.flatMap((a) => a.statePaths())];
+  const ro = AGENTS.flatMap((a) => a.configPaths());
+  const all: [string, string][] = [...rw.map((p) => ['--bind', p] as [string, string]), ...ro.map((p) => ['--ro-bind', p] as [string, string])];
+  return all.filter(([, p]) => existsSync(p)).sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+}
 
 /**
  * bwrap arguments for a scope (project or group).
  * rw — the scope's repositories and cwd; everything else is read-only.
+ *
+ * bwrap mounts in the order given and a mount covers what was mounted under it before: the
+ * mounts are sorted so a folder comes before what lies in it, whatever its kind. A repository
+ * inside a hidden folder is shown again, and a repository that holds hidden or read-only paths
+ * (a project in the home folder) never brings them back.
  */
 export function bwrapArgs(opts: { repos: string[]; cwd: string; interactive?: boolean }): string[] {
   // own PID namespace: when the agent/command exits, no processes are left inside
   const args = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--tmpfs', '/tmp', '--die-with-parent'];
   // without a controlling terminal the agent can't inject input into another tty (TIOCSTI)
   if (!opts.interactive) args.push('--new-session');
-  for (const p of hiddenPaths(opts.repos)) {
-    if (statSync(p).isDirectory()) args.push('--tmpfs', p);
-    else args.push('--ro-bind', '/dev/null', p);
-  }
-  // the agent's MCP server needs the hub code (hub-mcp.ts); .data and .env are already hidden above
+  const mounts: [at: string, args: string[]][] = [];
+  const hide = (p: string) => mounts.push([p, statSync(p).isDirectory() ? ['--tmpfs', p] : ['--ro-bind', '/dev/null', p]]);
+  const hidden = hiddenPaths(opts.repos);
+  hidden.forEach(hide);
+  // the agent's MCP server needs the hub code (hub-mcp.ts); .data and .env inside it stay hidden
   if (existsSync(repoRoot)) {
-    args.push('--ro-bind', repoRoot, repoRoot);
-    for (const p of [config.dataDir, join(repoRoot, '.env')]) {
-      if (!existsSync(p) || !p.startsWith(repoRoot + '/')) continue;
-      if (statSync(p).isDirectory()) args.push('--tmpfs', p);
-      else args.push('--ro-bind', '/dev/null', p);
-    }
+    mounts.push([repoRoot, ['--ro-bind', repoRoot, repoRoot]]);
+    for (const p of [config.dataDir, join(repoRoot, '.env')]) if (existsSync(p) && p.startsWith(repoRoot + '/') && !hidden.includes(p)) hide(p);
   }
-  for (const p of agentState()) if (existsSync(p)) args.push('--bind', p, p);
+  for (const [flag, p] of agentMounts()) mounts.push([p, [flag, p, p]]);
   // interactive shell history is separate (the host one with typed commands is not visible)
+  const hist = join(config.dataDir, 'shell-history');
   if (opts.interactive) {
-    const hist = join(config.dataDir, 'shell-history');
     // bound below as is (HISTFILE lives there): it must exist even without fish/zsh folders
     mkdirSync(hist, { recursive: true });
     for (const [dir, target] of [
@@ -180,12 +198,16 @@ export function bwrapArgs(opts: { repos: string[]; cwd: string; interactive?: bo
       // a mount point can't be created on a read-only system — only existing folders
       if (!existsSync(target)) continue;
       mkdirSync(dir, { recursive: true });
-      args.push('--bind', dir, target);
+      mounts.push([target, ['--bind', dir, target]]);
     }
-    args.push('--bind', hist, hist, '--setenv', 'HISTFILE', join(hist, 'bash_history'));
+    mounts.push([hist, ['--bind', hist, hist]]);
   }
-  for (const r of opts.repos) args.push('--bind', r, r);
-  if (!opts.repos.includes(opts.cwd)) args.push('--bind', opts.cwd, opts.cwd);
+  for (const r of opts.repos) mounts.push([r, ['--bind', r, r]]);
+  if (!opts.repos.includes(opts.cwd)) mounts.push([opts.cwd, ['--bind', opts.cwd, opts.cwd]]);
+  // a stable sort: for the same path the later mount still wins
+  mounts.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (const [, m] of mounts) args.push(...m);
+  if (opts.interactive) args.push('--setenv', 'HISTFILE', join(hist, 'bash_history'));
   args.push('--chdir', opts.cwd);
   return args;
 }
@@ -284,7 +306,7 @@ export function execCommand(
   command: string | null,
   env: Record<string, string>,
   opts: { noSandbox?: boolean } = {},
-): { command: string; cwd: string; env: Record<string, string>; label: string; onKill?: () => void } {
+): { command: string; cwd: string; env: Record<string, string>; label: string; onKill?: () => void; /** The command runs inside the bubblewrap sandbox. */ sandboxed?: boolean } {
   const cwd = scopeCwd(scope);
   if (scope.kind === 'project' && runtimeOf(scope.project).environment === 'docker') {
     const rt = runtimeOf(scope.project);
@@ -302,16 +324,20 @@ export function execCommand(
       env: {},
       label: `${command ?? 'shell'} · docker ${rt.image}`,
       onKill: () => {
-        spawn('docker', ['exec', name, 'sh', '-c', `kill -TERM -$(cat ${tag}) 2>/dev/null; sleep 2; kill -KILL -$(cat ${tag}) 2>/dev/null; rm -f ${tag}`], {
+        const kill = spawn('docker', ['exec', name, 'sh', '-c', `kill -TERM -$(cat ${tag}) 2>/dev/null; sleep 2; kill -KILL -$(cat ${tag}) 2>/dev/null; rm -f ${tag}`], {
           stdio: 'ignore',
-        }).unref();
+          env: childEnv(),
+        });
+        // no docker anymore: never an unhandled 'error' (it would take the hub down)
+        kill.on('error', () => {});
+        kill.unref();
       },
     };
   }
   const inner = command === null ? `exec ${shq(userShell())} -l` : `exec bash -lc ${shq(command)}`;
   if (scopeSandbox(scope) && !opts.noSandbox) {
     const args = bwrapArgs({ repos: scopeRepos(scope), cwd, interactive: true });
-    return { command: `exec bwrap ${args.map(shq).join(' ')} -- bash -c ${shq(inner)}`, cwd, env, label: `${command ?? userShell()} · sandbox` };
+    return { command: `exec bwrap ${args.map(shq).join(' ')} -- bash -c ${shq(inner)}`, cwd, env, label: `${command ?? userShell()} · sandbox`, sandboxed: true };
   }
   return { command: inner, cwd, env, label: command ?? userShell() };
 }

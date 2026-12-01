@@ -97,9 +97,11 @@ pub fn find_chrome() -> Option<String> {
     {
         return Some(v);
     }
+    // PATH order first, then the order of the candidates
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .find_map(|d| CANDIDATES.iter().map(|n| d.join(n)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()))
+        .find_map(|d| CANDIDATES.iter().find_map(|n| crate::proc::which_in(d.as_os_str(), n)))
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -735,7 +737,7 @@ async fn navigate(cdp: &Cdp, sid: &str, hub_session: &str, url: &str, preview_fo
         preview_key = preview::preview_key_by_port(pp);
         // a hub with accounts: the proxy of that port lets this browser in by its pass — not
         // a hub credential (see `auth::preview_pass`), and the proxy strips it again
-        let pass = json!({ "name": crate::auth::PREVIEW_COOKIE, "value": crate::auth::preview_pass(pp), "url": to, "httpOnly": true });
+        let pass = json!({ "name": crate::auth::preview_cookie(pp), "value": crate::auth::preview_pass(pp), "url": to, "httpOnly": true });
         let _ = cdp.send("Network.setCookie", pass, Some(sid)).await;
         alias = Some((from, to));
     }

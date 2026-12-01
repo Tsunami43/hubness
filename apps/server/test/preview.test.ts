@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import type { AddressInfo } from 'node:net';
 import { chromeArgs, startupError } from '../src/browser.ts';
-import { addPreviewLog, clearPreviewLogs, closePreview, ensurePreview, injectHtml, injectPoint, previewKeyByPort, previewLogs } from '../src/preview.ts';
+import { addPreviewLog, clearPreviewLogs, closePreview, ensurePreview, injectHtml, injectPoint, previewKeyByPort, previewLocation, previewLogs } from '../src/preview.ts';
 
 const TAG = '<script src="/__hubness/preview.js"></script>';
 
@@ -228,6 +228,26 @@ test('preview: an app that is down answers 502 / 503 with a hint, not a hang', a
   }
 });
 
+test('preview: a request addressed to a foreign host name is refused (DNS rebinding)', async () => {
+  const key = 'proxy:rebinding';
+  const pp = (await ensurePreview(key, () => null))!;
+  keys.push(key);
+  const { request } = await import('node:http');
+  const status = (host: string) =>
+    new Promise<number>((ok, fail) => {
+      request(`http://127.0.0.1:${pp}/`, { headers: { host } }, (res) => {
+        res.resume();
+        ok(res.statusCode ?? 0);
+      })
+        .on('error', fail)
+        .end();
+    });
+  assert.equal(await status('evil.example'), 403);
+  assert.equal(await status(`evil.example:${pp}`), 403);
+  assert.equal(await status(`localhost:${pp}`), 503, 'past the check: the app is not running');
+  assert.equal(await status(`127.0.0.1:${pp}`), 503);
+});
+
 test('preview: a page that streams is shown as it comes; an app that dies mid-answer ends the answer', async () => {
   let finish: (() => void) | null = null;
   const port = await app((req, res) => {
@@ -303,4 +323,17 @@ test('agent browser: a failed start says why and what to do (the same text as br
   assert.equal(startupError('Browser.getVersion timed out', '[1:2:3:ERROR:dbus/bus.cc:405] Failed to connect to the bus: x\n'), "Chromium didn't start: Browser.getVersion timed out", 'the usual dbus complaints are not the reason');
   assert.deepEqual(chromeArgs('  --no-sandbox   --disable-foo=1 '), ['--no-sandbox', '--disable-foo=1']);
   assert.deepEqual(chromeArgs(''), []);
+});
+
+test('preview: an absolute redirect to the app itself keeps only its path', () => {
+  for (const loc of ['http://localhost:8000/items/', 'HTTP://LOCALHOST:8000/items/', 'http://127.0.0.1:8000/items/', '//localhost:8000/items/', 'https://[::1]:8000/items/', 'http://0.0.0.0:8000/items/'])
+    assert.equal(previewLocation(loc, '127.0.0.1', 8000), '/items/', loc);
+  assert.equal(previewLocation('http://localhost:8000', '127.0.0.1', 8000), '/');
+  assert.equal(previewLocation('http://localhost:8000?next=1', '127.0.0.1', 8000), '/?next=1');
+  assert.equal(previewLocation('http://localhost:8000//evil.example/x', '127.0.0.1', 8000), '/evil.example/x', 'never a protocol-relative URL');
+  assert.equal(previewLocation('http://172.17.0.2:8000/x', '172.17.0.2', 8000), '/x', 'the container address');
+  assert.equal(previewLocation('http://localhost/x', '127.0.0.1', 80), '/x', 'port 80 needs no port');
+  // left alone: other ports, other hosts, relative paths, user info
+  for (const loc of ['http://localhost:9000/x', 'https://example.com/login', '/items/', 'items/', 'http://user@localhost:8000/x', 'mailto:a@b'])
+    assert.equal(previewLocation(loc, '127.0.0.1', 8000), loc, loc);
 });

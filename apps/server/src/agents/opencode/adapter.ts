@@ -1,7 +1,9 @@
 import type { PermissionMode } from '@hubness/shared';
 import '../../config.ts';
 import { createAcpAdapter } from '../acp.ts';
-import { runCli } from '../kit.ts';
+import { runCli, type Json } from '../kit.ts';
+
+export const OPENCODE_LABEL = 'Opencode';
 
 /** Opencode CLI binary. */
 export const OPENCODE_BIN = process.env.HUBNESS_OPENCODE_BIN ?? 'opencode';
@@ -11,8 +13,6 @@ export const OPENCODE_BIN = process.env.HUBNESS_OPENCODE_BIN ?? 'opencode';
  * are passed via inline config (OPENCODE_CONFIG_CONTENT): opencode ignores the ACP
  * mcpServers parameter. Tested on opencode 2.0.23.
  */
-
-type Json = Record<string, any>;
 
 function permissionConfig(mode: PermissionMode): Json {
   switch (mode) {
@@ -49,7 +49,7 @@ export function describeRetry(u: Record<string, any>): { retry: string; error: s
 
 export const opencodeAdapter = createAcpAdapter({
   kind: 'opencode',
-  label: 'Opencode',
+  label: OPENCODE_LABEL,
   mcpViaParam: false,
   nativePermissions: true,
   describeInfo: describeRetry,
@@ -57,7 +57,12 @@ export const opencodeAdapter = createAcpAdapter({
     const inlineConfig = {
       ...permissionConfig(mode),
       mcp: Object.fromEntries(
-        ctx.mcpServers.map((m) => [m.name, { type: 'local', command: [m.command, ...m.args], environment: m.env, enabled: true }]),
+        ctx.mcpServers.map((m) => [
+          m.name,
+          m.transport === 'http' || m.transport === 'sse'
+            ? { type: 'remote', url: m.url, headers: m.headers ?? {}, enabled: true }
+            : { type: 'local', command: [m.command, ...m.args], environment: m.env, enabled: true },
+        ]),
       ),
     };
     return { cmd: OPENCODE_BIN, args: ['acp'], env: { OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig) } };
@@ -66,7 +71,6 @@ export const opencodeAdapter = createAcpAdapter({
     await call('session/set_config_option', { sessionId, configId: 'mode', value: mode === 'plan' ? 'plan' : 'build' }).catch(() => {});
   },
 });
-
 
 export async function opencodeVersion(): Promise<string | null> {
   return (await runCli(OPENCODE_BIN, ['--version'], 10_000))?.trim() || null;

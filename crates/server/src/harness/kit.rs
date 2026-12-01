@@ -2,47 +2,39 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use hubness_core::{HarnessAccount, HarnessAction, HarnessActionId, HarnessVersion, McpTransport, VersionStatus};
 use serde_json::{Value, json};
 
+use crate::AppState;
 use crate::agents::acp::models_key;
 use crate::db::kv;
 use crate::error::{ApiResult, HttpError};
-use crate::{AppState, agents};
+use crate::proc::{self, Capture};
 
-pub(super) use crate::terminal::shq;
+pub(super) use crate::proc::shq;
 
-/// Run a CLI with stdin closed; stdout on success, `None` on failure or timeout.
+/// Run a CLI for a status check: stdout, or `None` when it failed or timed out. A bare name runs
+/// the first real install on PATH (a path runs as given); when only a lazy mise wrapper has it,
+/// the CLI counts as not installed (running the wrapper would download the tool just to answer).
 pub(super) async fn run_cli(cmd: &str, args: &[&str], timeout: Duration, env: &[(String, String)]) -> Option<String> {
-    // a lazy mise wrapper would download the tool just to answer a status check: not installed
-    if !cmd.contains('/') && agents::find_on_path(cmd).is_some_and(|r| r.is_err()) {
+    let found = if cmd.contains('/') { None } else { proc::which(cmd) };
+    if found.as_deref().is_some_and(proc::is_lazy_wrapper) {
         return None;
     }
-    let mut c = tokio::process::Command::new(cmd);
-    c.args(args).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(timeout, c.output()).await.ok()?.ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let bin = found.map_or_else(|| cmd.into(), PathBuf::into_os_string);
+    let r = proc::exec(bin, args).envs(env.iter().cloned()).timeout(timeout).capture(Capture::Out).run().await;
+    r.ok().then_some(r.out)
 }
 
 /// Run a command once: exit code and stdout+stderr without ANSI colors (the TS `runOnce`).
 pub(super) async fn run_once(cmd: &str, args: &[&str]) -> (Option<i32>, String) {
-    let child = tokio::process::Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(Duration::from_secs(60), child).await {
-        Ok(Ok(o)) => {
-            let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            (o.status.code(), strip_ansi(&text).trim().to_string())
-        }
-        Ok(Err(e)) => (None, e.to_string()),
-        Err(_) => (None, String::new()),
+    let r = proc::exec(cmd, args).timeout(Duration::from_secs(60)).run().await;
+    match r.error {
+        Some(e) => (None, e),
+        None => (r.code, strip_ansi(&format!("{}{}", r.out, r.err)).trim().to_string()),
     }
 }
 
@@ -73,22 +65,33 @@ pub(super) fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-pub(super) fn version_info(installed: Option<&str>, latest: Option<&str>, source: &str, update: Option<&str>) -> Value {
+pub(super) fn version_info(installed: Option<&str>, latest: Option<&str>, source: &str, update: Option<&str>) -> HarnessVersion {
     let status = match (installed, latest) {
-        (None, _) => "not-installed",
-        (Some(_), None) => "unknown",
-        (Some(i), Some(l)) if cmp_version(i, l).is_lt() => "update-available",
-        _ => "up-to-date",
+        (None, _) => VersionStatus::NotInstalled,
+        (Some(_), None) => VersionStatus::Unknown,
+        (Some(i), Some(l)) if cmp_version(i, l).is_lt() => VersionStatus::UpdateAvailable,
+        _ => VersionStatus::UpToDate,
     };
-    json!({ "installed": installed, "latest": latest, "status": status, "source": source, "updateCommand": update })
+    HarnessVersion {
+        installed: installed.map(String::from),
+        latest: latest.map(String::from),
+        status,
+        source: source.to_string(),
+        update_command: update.map(String::from),
+    }
 }
 
-pub(super) fn action(id: &str, command: &str, runnable: bool, interactive: bool) -> Value {
-    json!({ "id": id, "command": command, "runnable": runnable, "interactive": interactive })
+pub(super) fn action(id: HarnessActionId, command: &str, runnable: bool, interactive: bool) -> HarnessAction {
+    HarnessAction { id, command: command.to_string(), runnable, interactive }
 }
 
-pub(super) fn act(id: &str, command: &str) -> Value {
+pub(super) fn act(id: HarnessActionId, command: &str) -> HarnessAction {
     action(id, command, true, true)
+}
+
+/// The agent's one login as an account row (`accountMode: single`).
+pub(super) fn single_account(id: &str, label: &str, detail: Option<String>, logged_in: bool) -> HarnessAccount {
+    HarnessAccount { id: id.to_string(), label: label.to_string(), detail, logged_in, active: true, provider: None, provider_name: None }
 }
 
 pub(super) fn not_found(bin: &str) -> String {
@@ -141,7 +144,10 @@ pub(super) async fn npm_latest(pkg: &str) -> Option<String> {
 /// Full path of a binary found on PATH (a real install, never a lazy mise wrapper), with
 /// symlinks resolved.
 pub(super) fn resolve_bin(bin: &str) -> Option<PathBuf> {
-    let found = if bin.contains('/') { Some(PathBuf::from(bin)).filter(|p| p.is_file()) } else { agents::find_on_path(bin)?.ok() }?;
+    let found = if bin.contains('/') { Some(PathBuf::from(bin)).filter(|p| p.is_file()) } else { proc::which(bin) }?;
+    if proc::is_lazy_wrapper(&found) {
+        return None;
+    }
     Some(std::fs::canonicalize(&found).unwrap_or(found))
 }
 
@@ -150,6 +156,14 @@ pub(super) use crate::paths::home;
 pub(super) fn env_set(k: &str) -> bool {
     std::env::var(k).is_ok_and(|v| !v.is_empty())
 }
+
+/// A folder from the environment (an empty value counts as unset).
+pub(super) fn env_dir(k: &str) -> Option<PathBuf> {
+    std::env::var(k).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The transports most agents support.
+pub(super) const ALL_TRANSPORTS: &[McpTransport] = &McpTransport::ALL;
 
 /// Models an ACP agent declared in its last session (stored in kv).
 pub(super) fn kv_models(s: &AppState, kind: &str) -> Vec<String> {

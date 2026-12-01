@@ -8,13 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hubness_core::{
+    ExtensionScope, SkillAgentInfo, SkillContent, SkillEntry, SkillFile, SkillImportFound, SkillImportPreview, SkillRow, SkillsResponse,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
+use crate::agents::{self, AGENTS, Agent};
 use crate::error::{ApiResult, HttpError};
-use crate::harness::LABELS;
 
-use super::items::{Dir, HEAD_BYTES, cut, field, is_dir, is_file, layout, names, parse_frontmatter, read_head};
+use super::items::{Dir, HEAD_BYTES, cut, field, is_dir, is_file, names, parse_frontmatter, read_head};
 use super::p;
 
 const MAX_FILES: usize = 500;
@@ -23,7 +25,6 @@ const MAX_DEPTH: usize = 8;
 const MAX_SKILL_MD: u64 = 1024 * 1024;
 const IMPORT_TTL: Duration = Duration::from_secs(15 * 60);
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
-const SCOPES: [&str; 3] = ["user", "project", "plugin"];
 
 pub(super) fn name_ok(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -39,19 +40,19 @@ fn now_ms() -> u128 {
 
 // ---------- where the agents keep skills ----------
 
-fn skill_dirs(kind: &str, project: Option<&Path>) -> Vec<Dir> {
-    layout(kind, project).skills
+fn skill_dirs(agent: &dyn Agent, project: Option<&Path>) -> Vec<Dir> {
+    agent.extensions(project).skills
 }
 
 /// The user skills folder the hub writes: the last one that exists, else the last one named.
-fn write_dir(kind: &str) -> Option<PathBuf> {
-    let dirs: Vec<PathBuf> = skill_dirs(kind, None).into_iter().filter(|(_, s)| *s == "user").map(|(d, _)| d).collect();
+fn write_dir(agent: &dyn Agent) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = skill_dirs(agent, None).into_iter().filter(|(_, s)| *s == ExtensionScope::User).map(|(d, _)| d).collect();
     dirs.iter().rev().find(|d| is_dir(d)).or(dirs.last()).cloned()
 }
 
 struct Found {
     agent: &'static str,
-    scope: &'static str,
+    scope: ExtensionScope,
     /// The skill folder.
     dir: PathBuf,
     name: String,
@@ -59,11 +60,11 @@ struct Found {
 
 fn scan(project: Option<&Path>) -> Vec<Found> {
     let mut out = vec![];
-    for (kind, _, _) in LABELS {
-        for (dir, scope) in skill_dirs(kind, project) {
+    for a in AGENTS {
+        for (dir, scope) in skill_dirs(*a, project) {
             for n in names(&dir) {
                 if is_file(&dir.join(&n).join("SKILL.md")) {
-                    out.push(Found { agent: kind, scope, dir: dir.join(&n), name: n });
+                    out.push(Found { agent: a.kind(), scope, dir: dir.join(&n), name: n });
                 }
             }
         }
@@ -71,14 +72,11 @@ fn scan(project: Option<&Path>) -> Vec<Found> {
     out
 }
 
-fn rank(scope: &str) -> usize {
-    SCOPES.iter().position(|s| *s == scope).unwrap_or(SCOPES.len())
-}
-
 /// The best copy: user over project over plugin, agents in registry order.
 fn best<'a>(all: impl IntoIterator<Item = &'a Found>) -> Option<&'a Found> {
     let mut v: Vec<&Found> = all.into_iter().collect();
-    v.sort_by_key(|f| rank(f.scope));
+    // stable: user over project over plugin (the order of ExtensionScope), agents in registry order
+    v.sort_by_key(|f| f.scope);
     v.first().copied()
 }
 
@@ -87,43 +85,42 @@ fn description(dir: &Path) -> String {
     cut(field(&f, "description"), 1000)
 }
 
-fn matrix(found: &[Found]) -> Value {
+fn matrix(found: &[Found]) -> SkillsResponse {
     let mut names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
     names.sort();
     names.dedup();
-    let skills: Vec<Value> = names
+    let skills = names
         .into_iter()
         .map(|name| {
             let all: Vec<&Found> = found.iter().filter(|f| f.name == name).collect();
-            let entries: Vec<Value> = all.iter().map(|f| json!({ "agent": f.agent, "scope": f.scope, "path": p(&f.dir) })).collect();
-            let mut agents = serde_json::Map::new();
-            for (kind, _, _) in LABELS {
-                agents.insert(kind.to_string(), json!(best(all.iter().copied().filter(|f| f.agent == *kind)).map(|f| f.scope)));
+            SkillRow {
+                name: name.to_string(),
+                description: best(all.iter().copied()).map(|f| description(&f.dir)).unwrap_or_default(),
+                agents: AGENTS
+                    .iter()
+                    .map(|a| (a.kind().to_string(), best(all.iter().copied().filter(|f| f.agent == a.kind())).map(|f| f.scope)))
+                    .collect(),
+                entries: all.iter().map(|f| SkillEntry { agent: f.agent.to_string(), scope: f.scope, path: p(&f.dir) }).collect(),
             }
-            json!({
-                "name": name,
-                "description": best(all.iter().copied()).map(|f| description(&f.dir)).unwrap_or_default(),
-                "agents": agents,
-                "entries": entries,
-            })
         })
         .collect();
-    let agents: Vec<Value> = LABELS
+    let agents = AGENTS
         .iter()
-        .map(|(kind, label, _)| {
-            let dir = write_dir(kind);
-            json!({ "kind": kind, "label": label, "supported": dir.is_some(), "dir": dir.as_deref().map(p) })
+        .map(|a| {
+            let dir = write_dir(*a);
+            SkillAgentInfo {
+                kind: a.kind().to_string(),
+                label: a.label().to_string(),
+                supported: dir.is_some(),
+                dir: dir.as_deref().map(p),
+            }
         })
         .collect();
-    json!({ "skills": skills, "agents": agents })
+    SkillsResponse { skills, agents }
 }
 
-pub(super) fn skills_matrix(project: Option<&Path>) -> Value {
+pub(super) fn skills_matrix(project: Option<&Path>) -> SkillsResponse {
     matrix(&scan(project))
-}
-
-fn agent_or_404(kind: &str) -> ApiResult<(&'static str, &'static str)> {
-    LABELS.iter().find(|(k, _, _)| *k == kind).map(|(k, l, _)| (*k, *l)).ok_or_else(|| HttpError::not_found("Unknown agent"))
 }
 
 // ---------- skill folders ----------
@@ -279,10 +276,10 @@ struct Target {
 }
 
 fn writable(kind: &str) -> ApiResult<Target> {
-    let (agent, label) = agent_or_404(kind)?;
-    let dir =
-        write_dir(agent).ok_or_else(|| HttpError::bad_request(format!("{label}: the hub doesn't know where this agent keeps skills")))?;
-    Ok(Target { agent, label, dir })
+    let a = agents::get(kind)?;
+    let label = a.label();
+    let dir = write_dir(a).ok_or_else(|| HttpError::bad_request(format!("{label}: the hub doesn't know where this agent keeps skills")))?;
+    Ok(Target { agent: a.kind(), label, dir })
 }
 
 fn targets_of(kinds: &[String]) -> ApiResult<Vec<Target>> {
@@ -304,13 +301,13 @@ fn targets_of(kinds: &[String]) -> ApiResult<Vec<Target>> {
 
 // ---------- reading ----------
 
-pub(super) fn skill_content(name: &str, agent: Option<&str>, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn skill_content(name: &str, agent: Option<&str>, project: Option<&Path>) -> ApiResult<SkillContent> {
     check_name(name)?;
     let found = scan(project);
     let all = found.iter().filter(|f| f.name == name);
     let pick = match agent.filter(|a| !a.is_empty()) {
         Some(a) => {
-            let (k, _) = agent_or_404(a)?;
+            let k = agents::get(a)?.kind();
             best(all.filter(|f| f.agent == k))
         }
         None => best(all),
@@ -321,18 +318,18 @@ pub(super) fn skill_content(name: &str, agent: Option<&str>, project: Option<&Pa
         return Err(HttpError::new(413, "SKILL.md is too large to show"));
     }
     let content = String::from_utf8_lossy(&std::fs::read(&md)?).into_owned();
-    let files: Vec<Value> = tree(&pick.dir, true)?.into_iter().map(|f| json!({ "path": f.rel, "size": f.size })).collect();
-    Ok(json!({ "name": name, "agent": pick.agent, "scope": pick.scope, "path": p(&pick.dir), "content": content, "files": files }))
+    let files = tree(&pick.dir, true)?.into_iter().map(|f| SkillFile { path: f.rel, size: f.size }).collect();
+    Ok(SkillContent { name: name.to_string(), agent: pick.agent.to_string(), scope: pick.scope, path: p(&pick.dir), content, files })
 }
 
 // ---------- changes (user folders only) ----------
 
 /// Copy a skill to one more agent, from the agent that has it (user copies first).
-pub(super) fn skill_connect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn skill_connect(name: &str, kind: &str, project: Option<&Path>) -> ApiResult<SkillsResponse> {
     check_name(name)?;
     let found = scan(project);
     let t = writable(kind)?;
-    if found.iter().any(|f| f.agent == t.agent && f.scope == "user" && f.name == name) {
+    if found.iter().any(|f| f.agent == t.agent && f.scope == ExtensionScope::User && f.name == name) {
         return Ok(matrix(&found));
     }
     let from = best(found.iter().filter(|f| f.name == name)).ok_or_else(|| HttpError::not_found("Skill not found"))?;
@@ -345,14 +342,14 @@ pub(super) fn skill_connect(name: &str, kind: &str, project: Option<&Path>) -> A
 }
 
 /// Move one agent's user copy into the hub trash.
-pub(super) fn skill_disconnect(data_dir: &Path, name: &str, kind: &str, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn skill_disconnect(data_dir: &Path, name: &str, kind: &str, project: Option<&Path>) -> ApiResult<SkillsResponse> {
     check_name(name)?;
     let found = scan(project);
-    let (agent, _) = agent_or_404(kind)?;
-    let own: Vec<&Found> = found.iter().filter(|f| f.agent == agent && f.scope == "user" && f.name == name).collect();
+    let agent = agents::get(kind)?.kind();
+    let own: Vec<&Found> = found.iter().filter(|f| f.agent == agent && f.scope == ExtensionScope::User && f.name == name).collect();
     if own.is_empty() {
         if let Some(other) = found.iter().find(|f| f.agent == agent && f.name == name) {
-            let from = if other.scope == "plugin" { "a plugin" } else { "the project" };
+            let from = if other.scope == ExtensionScope::Plugin { "a plugin" } else { "the project" };
             return Err(HttpError::new(409, format!("It comes from {from} ({}) — the hub doesn't change it", p(&other.dir))));
         }
         return Err(HttpError::not_found("This agent does not have the skill"));
@@ -364,9 +361,9 @@ pub(super) fn skill_disconnect(data_dir: &Path, name: &str, kind: &str, project:
 }
 
 /// Move every user copy into the hub trash.
-pub(super) fn skill_delete(data_dir: &Path, name: &str, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn skill_delete(data_dir: &Path, name: &str, project: Option<&Path>) -> ApiResult<SkillsResponse> {
     check_name(name)?;
-    let own: Vec<Found> = scan(project).into_iter().filter(|f| f.scope == "user" && f.name == name).collect();
+    let own: Vec<Found> = scan(project).into_iter().filter(|f| f.scope == ExtensionScope::User && f.name == name).collect();
     if own.is_empty() {
         return Err(HttpError::not_found("Skill not found"));
     }
@@ -426,8 +423,10 @@ fn install(
     Ok(())
 }
 
-fn skill_markdown(name: &str, description: &str, body: &str) -> String {
+pub(super) fn skill_markdown(name: &str, description: &str, body: &str) -> String {
     let nl = if body.ends_with('\n') { "" } else { "\n" };
+    // a name YAML would read as a number or null (`123`, `null`) is quoted
+    let name = super::items::yaml_value(name);
     format!("---\nname: {name}\ndescription: {}\n---\n\n{body}{nl}", serde_json::to_string(description).expect("json"))
 }
 
@@ -440,7 +439,7 @@ pub(super) struct SkillBody {
     replace: Option<bool>,
 }
 
-pub(super) fn skill_create(data_dir: &Path, b: SkillBody, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn skill_create(data_dir: &Path, b: SkillBody, project: Option<&Path>) -> ApiResult<SkillsResponse> {
     check_name(&b.name)?;
     let description = b.description.trim();
     if description.is_empty() {
@@ -561,7 +560,7 @@ fn find_skills(root: &Path) -> Vec<Candidate> {
     out
 }
 
-pub(super) async fn skill_import_preview(data_dir: &Path, raw: &str) -> ApiResult<Value> {
+pub(super) async fn skill_import_preview(data_dir: &Path, raw: &str) -> ApiResult<SkillImportPreview> {
     let url = import_url(raw)?;
     sweep_imports(data_dir);
     let id = uuid::Uuid::new_v4().to_string();
@@ -592,13 +591,13 @@ pub(super) async fn skill_import_preview(data_dir: &Path, raw: &str) -> ApiResul
         let why = out.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("failed").trim().to_string();
         return Err(HttpError::new(422, format!("git clone failed: {}", cut(&why, 300))));
     }
-    let skills: Vec<Value> =
-        find_skills(&repo).into_iter().map(|c| json!({ "name": c.name, "description": c.description, "path": c.path })).collect();
+    let skills: Vec<SkillImportFound> =
+        find_skills(&repo).into_iter().map(|c| SkillImportFound { name: c.name, description: c.description, path: c.path }).collect();
     if skills.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(HttpError::new(422, "No skills found in the repository (folders with a SKILL.md)"));
     }
-    Ok(json!({ "id": id, "url": url, "skills": skills }))
+    Ok(SkillImportPreview { id, url, skills })
 }
 
 #[derive(Deserialize)]
@@ -609,7 +608,7 @@ pub(super) struct ImportBody {
     replace: Option<bool>,
 }
 
-pub(super) fn skill_import(data_dir: &Path, b: ImportBody, project: Option<&Path>) -> ApiResult<Value> {
+pub(super) fn skill_import(data_dir: &Path, b: ImportBody, project: Option<&Path>) -> ApiResult<SkillsResponse> {
     if b.id.len() != 36 || !b.id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c) || c == '-') {
         return Err(HttpError::bad_request("id: bad import id"));
     }
@@ -669,6 +668,8 @@ mod tests {
 
     #[test]
     fn markdown() {
-        assert_eq!(skill_markdown("n", "say \"hi\"", "Body"), "---\nname: n\ndescription: \"say \\\"hi\\\"\"\n---\n\nBody\n");
+        assert_eq!(skill_markdown("notes", "say \"hi\"", "Body"), "---\nname: notes\ndescription: \"say \\\"hi\\\"\"\n---\n\nBody\n");
+        assert_eq!(skill_markdown("123", "d", "Body"), "---\nname: \"123\"\ndescription: \"d\"\n---\n\nBody\n");
+        assert_eq!(skill_markdown("pdf", "d", "Body"), "---\nname: pdf\ndescription: \"d\"\n---\n\nBody\n");
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod composer;
 pub mod feed;
+pub mod git_logins;
 pub mod group;
 pub mod harness;
 pub mod harness_ext;
@@ -10,6 +11,7 @@ pub mod harness_skills;
 pub mod home;
 pub mod kit;
 pub mod project;
+pub mod project_mcp;
 pub mod projects;
 pub mod session;
 pub mod settings;

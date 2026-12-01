@@ -10,11 +10,17 @@ import { decrypt, deleteSecret, encrypt, listSecrets, resetKeys, secretEnv, setS
 import { createRun, listRuns, suggestRuns, updateRun, deleteRun } from '../src/runs.ts';
 import { bwrapArgs, execCommand, runtimeOf, setRuntime } from '../src/environments.ts';
 import { csrfGuard } from '../src/csrf.ts';
-import { childEnv, config } from '../src/config.ts';
+import { childEnv, config, isLoopback } from '../src/config.ts';
 import { closePreview, ensurePreview } from '../src/preview.ts';
 import { HttpError } from '../src/errors.ts';
 import { createEntry, deleteEntry, readFileSafe, renameEntry, writeFileSafe } from '../src/fsops.ts';
 import { _searchNode, searchFiles } from '../src/search.ts';
+import { ops as gitOps } from '../src/git.ts';
+import { resolveBin, runCli } from '../src/agents/kit.ts';
+import { exec, execSync, shq, shqAlways, which } from '../src/proc.ts';
+import { runOnce } from '../src/terminal.ts';
+import { sh } from '../src/system/exec.ts';
+import { execFileSync } from 'node:child_process';
 
 const repo = makeRepo(join(tmp, 'shop', 'web'));
 const other = makeRepo(join(tmp, 'shop', 'billing'));
@@ -147,6 +153,22 @@ test('system project never runs in the sandbox', () => {
   assert.ok(!spec.command.includes('bwrap'));
 });
 
+test('loopback hosts match the Rust server: localhost, 127.0.0.0/8 and ::1 only', () => {
+  for (const h of ['localhost', '127.0.0.1', '127.5.5.5', '::1', '0:0:0:0:0:0:0:1']) assert.ok(isLoopback(h), h);
+  for (const h of ['0.0.0.0', '::', '192.168.1.5', '[::1]', '127.1', '::ffff:127.0.0.1', 'example.com', '']) assert.ok(!isLoopback(h), h);
+});
+
+test('the server refuses to start on a non-loopback host (it has no sign-in)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const r = spawnSync(process.execPath, [join(import.meta.dirname, '../src/index.ts')], {
+    env: { ...process.env, HUBNESS_HOST: '0.0.0.0', HUBNESS_PORT: '0' },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /HUBNESS_HOST=0\.0\.0\.0 is reachable from other machines/);
+});
+
 test('child processes do not inherit hub settings, secrets or pnpm variables', () => {
   process.env.HUBNESS_SECRET_KEY = 'x'.repeat(40);
   process.env.npm_config_registry = 'https://example.invalid';
@@ -157,6 +179,82 @@ test('child processes do not inherit hub settings, secrets or pnpm variables', (
   assert.ok(env.PATH);
   delete process.env.HUBNESS_SECRET_KEY;
   delete process.env.npm_config_registry;
+});
+
+test('spawned tools, CLIs and git do not see hub settings or secrets', async () => {
+  const dir = makeRepo(join(tmp, 'env-leak'));
+  execFileSync('git', ['-C', dir, 'config', 'user.name', 't']);
+  execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t']);
+  // the hub runs no repository hooks (#28): a git first on PATH reports what git itself gets
+  const seen = join(tmp, 'env-leak-git.txt');
+  const bin = join(tmp, 'env-leak-bin');
+  mkdirSync(bin, { recursive: true });
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "\${HUBNESS_SECRET_KEY-unset}" >> ${seen}\nexec ${realGit} "$@"\n`);
+  chmodSync(join(bin, 'git'), 0o755);
+  writeFileSync(join(dir, 'a.txt'), 'a');
+  const probe = ['-c', 'echo "${HUBNESS_SECRET_KEY-unset}"'];
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  process.env.HUBNESS_SECRET_KEY = 'x'.repeat(40);
+  try {
+    assert.equal((await gitOps.commit(dir, 'init', true)).ok, true);
+    const lines = readFileSync(seen, 'utf8').trim().split('\n');
+    assert.ok(lines.length > 0 && lines.every((l) => l === 'unset'), `git: ${lines.join(', ')}`);
+    assert.equal((await runCli('sh', probe))?.trim(), 'unset', 'runCli');
+    assert.equal((await runCli('sh', probe, 5_000, { A: '1' }))?.trim(), 'unset', 'runCli with env');
+    assert.equal((await runOnce('sh', probe)).output, 'unset', 'runOnce');
+    assert.equal((await sh('sh', probe)).out.trim(), 'unset', 'system sh');
+  } finally {
+    delete process.env.HUBNESS_SECRET_KEY;
+    process.env.PATH = path;
+  }
+});
+
+test('proc: one runner, PATH lookup that skips lazy mise wrappers, shell quoting', async () => {
+  const r = await exec('printf', ['%s', '$HOME; echo hi']);
+  assert.deepEqual([r.code, r.out, r.error], [0, '$HOME; echo hi', undefined], 'no shell');
+  const missing = await exec('definitely-not-a-command-xyz', []);
+  assert.equal(missing.code, null);
+  assert.match(missing.error ?? '', /ENOENT/);
+  const slow = await exec('sleep', ['5'], { timeoutMs: 100 });
+  assert.deepEqual([slow.code, slow.error, slow.timedOut], [null, undefined, true], 'killed on timeout');
+  assert.equal((await exec('cat', [], { input: 'fed' })).out, 'fed');
+  assert.equal((await sh('definitely-not-a-command-xyz', [])).code, 127);
+  assert.equal((await sh('sleep', ['5'], 100)).code, 1);
+  const sync = execSync('cat', [], { input: 'fed' });
+  assert.deepEqual([sync.code, sync.out], [0, 'fed']);
+  const slowSync = execSync('sleep', ['5'], { timeoutMs: 100 });
+  assert.deepEqual([slowSync.code, slowSync.timedOut], [null, true]);
+  assert.ok(execSync('definitely-not-a-command-xyz', []).error);
+
+  const root = join(tmp, 'proc-path');
+  const wrappers = join(root, 'mise', 'command-wrappers', 'bin');
+  const local = join(root, 'bin');
+  for (const d of [wrappers, local]) mkdirSync(d, { recursive: true });
+  for (const [dir, name] of [[wrappers, 'tool'], [wrappers, 'only-wrapped'], [local, 'tool']]) {
+    writeFileSync(join(dir, name), '#!/bin/sh\necho ran\n');
+    chmodSync(join(dir, name), 0o755);
+  }
+  const path = `${wrappers}:${local}`;
+  assert.equal(which('tool', path), join(local, 'tool'));
+  assert.equal(which('only-wrapped', path), join(wrappers, 'only-wrapped'));
+  assert.equal(which('missing', path), null);
+  const saved = process.env.PATH;
+  process.env.PATH = `${path}:${saved}`;
+  try {
+    assert.equal((await runCli('tool', []))?.trim(), 'ran', 'the real install runs');
+    assert.equal(await runCli('only-wrapped', []), null, 'a lazy wrapper is not run for a status');
+    assert.equal(resolveBin('only-wrapped'), null);
+    assert.equal(resolveBin('tool'), join(local, 'tool'));
+  } finally {
+    process.env.PATH = saved;
+  }
+
+  assert.equal(shq('/usr/bin/ssh'), '/usr/bin/ssh');
+  assert.equal(shq("it's here"), `'it'\\''s here'`);
+  assert.equal(shq(''), "''");
+  assert.equal(shqAlways('/usr/bin/ssh'), "'/usr/bin/ssh'");
 });
 
 // ---------- csrf and preview ----------

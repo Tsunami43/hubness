@@ -138,12 +138,13 @@ export function jsonStore(f: JsonFormat & { userFile(): string; projectFiles(dir
     put(file, def) {
       const cfg = readJsonFile(file) ?? structuredClone(f.init ?? {});
       if (!isObj(cfg[f.key])) cfg[f.key] = {};
-      cfg[f.key][def.name] = f.fromDef(def);
+      // an own property whatever the name: `servers.__proto__ = …` would set the prototype and write nothing
+      Object.defineProperty(cfg[f.key], def.name, { value: f.fromDef(def), enumerable: true, writable: true, configurable: true });
       writeConfig(file, JSON.stringify(cfg, null, 2) + '\n');
     },
     remove(file, name) {
       const cfg = readJsonFile(file);
-      if (!cfg || !isObj(cfg[f.key]) || !(name in cfg[f.key])) return false;
+      if (!cfg || !isObj(cfg[f.key]) || !Object.hasOwn(cfg[f.key], name)) return false;
       delete cfg[f.key][name];
       writeConfig(file, JSON.stringify(cfg, null, 2) + '\n');
       return true;
@@ -388,7 +389,7 @@ export function tomlStore(f: TomlFormat): McpStore {
     },
     remove(file, name) {
       const t = readTomlFile(file);
-      if (!t || !isObj(t.doc.mcp_servers) || !(name in t.doc.mcp_servers)) return false;
+      if (!t || !isObj(t.doc.mcp_servers) || !Object.hasOwn(t.doc.mcp_servers, name)) return false;
       const text = removeBlocks(t.text.split('\n'), name).join('\n');
       commit(file, text, withoutServer(t.doc, name));
       return true;

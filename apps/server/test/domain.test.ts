@@ -82,3 +82,64 @@ test('legacy groups (projects.kind = group) migrate to project_groups', () => {
   migrateLegacyGroups(db); // idempotent
   assert.equal(groups.list().filter((x) => x.id === 'old-g').length, 1);
 });
+
+test('a restart expires the permission requests of interrupted sessions', async () => {
+  const { events, recoverInterruptedSessions } = await import('../src/db/sessions.ts');
+  const s = sessions.create({ projectId: null, title: 'cut off', agent });
+  const ap = (uid: string, seq: number, status: 'allowed' | 'pending') =>
+    ({ kind: 'approval', requestId: uid, toolName: 'Bash', input: {}, status, uid, seq, ts: new Date().toISOString() }) as const;
+  events.put(s.id, ap('a1', 1, 'allowed'));
+  events.put(s.id, ap('a2', 2, 'pending'));
+  sessions.update(s.id, { status: 'waiting' });
+  recoverInterruptedSessions();
+  assert.equal(sessions.get(s.id)!.status, 'idle');
+  const all = events.list(s.id);
+  assert.deepEqual(all.filter((e) => e.kind === 'approval').map((e) => (e as { status: string }).status), ['allowed', 'expired']);
+  assert.equal(all.at(-1)!.kind, 'notice');
+});
+
+test('Stop of a compose run stops its containers: the compose stop command', async () => {
+  const { composeStopCommand } = await import('../src/runs.ts');
+  // the same cases as the Rust server's `compose_stop_of_a_run` test: keep the two lists alike
+  const stops: [string, string][] = [
+    ['docker compose up --build', 'docker compose stop'],
+    ['docker-compose up', 'docker-compose stop'],
+    ['docker compose -f dev.yml -p shop --profile web up -d', 'docker compose -f dev.yml -p shop --profile web stop'],
+    ['npm i && docker compose up', 'docker compose stop'],
+    ['docker compose --project-name up-stack up', 'docker compose --project-name up-stack stop'],
+    ['docker compose -p up up', 'docker compose -p up stop'],
+    ['docker compose --file=dev.yml up', 'docker compose --file=dev.yml stop'],
+    // the stop runs where the `up` ran
+    ['cd infra && docker compose up', 'cd infra && docker compose stop'],
+    ['cd a; cd b && docker compose -f x.yml up --build', 'cd a && cd b && docker compose -f x.yml stop'],
+    ['COMPOSE_FILE=dev.yml FOO=1 docker compose up', 'COMPOSE_FILE=dev.yml FOO=1 docker compose stop'],
+    ['docker compose -f $HOME/c.yml up', 'docker compose -f $HOME/c.yml stop'],
+  ];
+  for (const [command, stop] of stops) assert.equal(composeStopCommand(command), stop, command);
+  const none = [
+    // not an `up`: nothing to stop on Stop
+    'docker compose logs -f --tail=200',
+    'docker compose down',
+    'npm run dev',
+    'docker run -p 80:80 nginx',
+    'echo docker compose up-to-date',
+    'docker compose up-to-date',
+    'mydocker compose up',
+    // a subcommand before `up`: `… stop` in its place would start a container
+    'docker compose run --rm migrate up',
+    'docker compose exec db tool up',
+    'sudo docker compose up',
+    // what a shell would expand or nest is never guessed
+    'docker compose -f $(pwd)/c.yml up',
+    'docker compose -f `pwd`/c.yml up',
+    'docker compose -f "my file.yml" up',
+    "docker compose -f 'c.yml' up",
+    '(cd infra && docker compose up)',
+    'docker compose up | tee log',
+    'docker compose up > log',
+    'sleep 1 & docker compose up',
+    'cd a b && docker compose up',
+    'true\ndocker compose up',
+  ];
+  for (const c of none) assert.equal(composeStopCommand(c), null, c);
+});

@@ -22,6 +22,8 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 6, name: "SSH connections and their project / group bindings", up: ssh_connections },
     Migration { version: 7, name: "one account: the first one stays", up: single_account },
     Migration { version: 8, name: "git logins: the last check and the account picture", up: git_login_checks },
+    Migration { version: 9, name: "several git logins per host and their project / group bindings", up: git_logins },
+    Migration { version: 10, name: "MCP servers kept by the hub and their project / group bindings", up: project_mcp_servers },
 ];
 
 const BASELINE_SQL: &str = r#"
@@ -309,12 +311,99 @@ ALTER TABLE git_credentials ADD COLUMN avatar_type TEXT NOT NULL DEFAULT '';
     )
 }
 
+/// v9 — several git logins per host. A login is its own row (`git_logins`, the secret still
+/// encrypted with the host as its context, so rows of v8 move over as they are); one of a host's
+/// logins is its default, and a project or group may pick another one per host
+/// (`git_login_bindings`, `agents` — the agent's own git in that project may use it too).
+fn git_logins(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "
+CREATE TABLE IF NOT EXISTS git_logins (
+  id TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  author_name TEXT NOT NULL DEFAULT '',
+  author_email TEXT NOT NULL DEFAULT '',
+  check_status TEXT NOT NULL DEFAULT '',
+  checked_at TEXT,
+  check_error TEXT NOT NULL DEFAULT '',
+  account TEXT NOT NULL DEFAULT '',
+  avatar BLOB,
+  avatar_type TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_logins_default ON git_logins(host) WHERE is_default = 1;
+INSERT INTO git_logins (id, host, username, kind, secret, is_default, check_status, checked_at, check_error, account, avatar, avatar_type, created_at, updated_at)
+  SELECT lower(hex(randomblob(16))), host, username, kind, secret, 1, check_status, checked_at, check_error, account, avatar, avatar_type, updated_at, updated_at
+  FROM git_credentials;
+DROP TABLE git_credentials;
+CREATE TABLE IF NOT EXISTS git_login_bindings (
+  login_id TEXT NOT NULL REFERENCES git_logins(id) ON DELETE CASCADE,
+  host TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  agents INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_project ON git_login_bindings(project_id, host) WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_group ON git_login_bindings(group_id, host) WHERE group_id IS NOT NULL;
+",
+    )
+}
+
+/// v10 — MCP servers the hub keeps for projects and groups (Grafana for one project): the
+/// definition with its variables and headers encrypted (secrets.rs, the server and the name as
+/// the context), attached to projects and groups with a note on what it is for there. The hub
+/// hands them to agent sessions there for each turn; they are not written to the agents' own
+/// configs.
+fn project_mcp_servers(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  transport TEXT NOT NULL,
+  command TEXT NOT NULL DEFAULT '',
+  args TEXT NOT NULL DEFAULT '[]',
+  url TEXT NOT NULL DEFAULT '',
+  env TEXT NOT NULL DEFAULT '{}',
+  headers TEXT NOT NULL DEFAULT '{}',
+  description TEXT NOT NULL DEFAULT '',
+  catalog TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_bindings (
+  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  note TEXT NOT NULL DEFAULT '',
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS mcp_bindings_project ON mcp_bindings(project_id);
+CREATE INDEX IF NOT EXISTS mcp_bindings_group ON mcp_bindings(group_id);
+",
+    )
+}
+
 pub fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
 
 /// Bring the database up to the latest version. Returns the versions applied.
 pub fn migrate(db: &Connection, list: &[Migration]) -> anyhow::Result<Vec<i64>> {
+    // a newer hubness (either server) has used this file: its new columns would break our inserts
+    let known = list.iter().map(|m| m.version).max().unwrap_or(0);
+    let at = schema_version(db)?;
+    if at > known {
+        anyhow::bail!(
+            "The database is at schema version {at}, newer than this hubness knows ({known}): a newer hubness has used this data folder. Update hubness, or start it with another data folder."
+        );
+    }
     let mut sorted: Vec<&Migration> = list.iter().collect();
     sorted.sort_by_key(|m| m.version);
     let mut applied = vec![];
@@ -341,12 +430,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_database_from_a_newer_hubness_is_refused() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db, MIGRATIONS).unwrap();
+        db.execute_batch("PRAGMA user_version = 99").unwrap();
+        let err = migrate(&db, MIGRATIONS).unwrap_err().to_string();
+        assert!(err.contains("schema version 99, newer than this hubness knows (10)"), "{err}");
+        assert_eq!(schema_version(&db).unwrap(), 99, "left as it is");
+    }
+
+    #[test]
     fn fresh_database_reaches_the_latest_version_once() {
         let db = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(schema_version(&db).unwrap(), 8);
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(schema_version(&db).unwrap(), 10);
         assert!(migrate(&db, MIGRATIONS).unwrap().is_empty());
         assert!(has_column(&db, "sessions", "archived_at").unwrap());
+    }
+
+    #[test]
+    fn git_logins_of_v8_become_their_hosts_defaults() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db, &MIGRATIONS[..8]).unwrap();
+        db.execute_batch(
+            "INSERT INTO git_credentials (host, username, kind, secret, updated_at, account) VALUES
+               ('github.com', 'me', 'token', 'v1:x', '2026-01-01T00:00:00Z', 'octo');",
+        )
+        .unwrap();
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![9, 10]);
+        let row: (String, String, i64, String, String) = db
+            .query_row("SELECT id, host, is_default, account, created_at FROM git_logins", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap();
+        assert_eq!(row.0.len(), 32);
+        assert_eq!((row.1.as_str(), row.2, row.3.as_str(), row.4.as_str()), ("github.com", 1, "octo", "2026-01-01T00:00:00Z"));
+        assert!(db.prepare("SELECT 1 FROM git_credentials").is_err(), "the old table is gone");
     }
 
     #[test]

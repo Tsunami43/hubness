@@ -10,9 +10,13 @@ export type EventBody = HubEvent extends infer E
 
 export interface McpServerSpec {
   name: string;
+  /** stdio (the default) — the agent starts `command`; http / sse — it connects to `url`. */
+  transport?: 'stdio' | 'http' | 'sse';
   command: string;
   args: string[];
   env: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
 }
 
 export interface RunContext {
@@ -47,7 +51,6 @@ export interface RunContext {
 /** Why a turn was stopped: by the user (Stop) or by hub exit/restart. */
 export type StopReason = 'user' | 'shutdown';
 
-/** Feed message about the stop. */
 /** Feed notice for a run cut off by a hub restart (also added on startup to sessions left running). */
 export const INTERRUPTED_NOTICE = 'Interrupted: hubness restarted. Send a message to continue.';
 
@@ -63,6 +66,9 @@ export interface RunHandle {
 export interface AgentAdapter {
   start(ctx: RunContext): RunHandle;
 }
+
+/** Harness page data of one agent; the core adds the module's kind and label. */
+export type AgentHarness = Omit<HarnessInfo, 'kind' | 'label'>;
 
 /** Cheap availability check of an agent for pickers (the core caches it). */
 export interface AgentStatus {
@@ -87,13 +93,23 @@ export interface AgentModule {
   /** Models for the session agent picker. */
   models(): Promise<AgentModelsResponse>;
   /** Harness page data; refresh — also re-read caches the CLI keeps (models, latest version). */
-  harness(refresh: boolean): Promise<HarnessInfo>;
+  harness(refresh: boolean): Promise<AgentHarness>;
   /** Set the agent's own default model (null — its built-in default). Present when harness().defaultModelEdit is set. */
   setDefaultModel?(model: string | null): void;
   /** Operation on a provider credential (accountMode: providers). Returns the CLI output. */
   accountOp?(provider: string, account: string, op: 'switch' | 'logout'): Promise<string>;
-  /** Agent state the sandbox mounts writable (login, history, caches): absolute paths. */
+  /**
+   * Agent state the sandbox mounts writable (login, history, caches): absolute paths.
+   * Called right before a sandboxed launch: may create folders that must exist to be mounted.
+   */
   statePaths(): string[];
+  /**
+   * The agent's own config (settings, hooks, MCP servers, plugins, instructions): read-only in
+   * the sandbox, also where it lies inside a state path — the agent runs it outside the sandbox
+   * too (system sessions, unsandboxed projects, the user's terminal). A deeper path wins: state
+   * inside a read-only config folder stays writable.
+   */
+  configPaths(): string[];
   /** Extra files the agent needs in a new project to pick up AGENTS.md (name → content). */
   contextFiles?: Record<string, string>;
   /**
@@ -126,6 +142,14 @@ export interface ExtensionLayout {
   rules: RulesSpec[];
   agents: ExtensionDir[];
   commands: ExtensionDir[];
+  /**
+   * How a new subagent file names itself: by default `name` and `description` in its
+   * frontmatter; with a mode (OpenCode), the file name is the name and the frontmatter
+   * carries `mode: <subagentMode>`.
+   */
+  subagentMode?: string;
+  /** How plugins of this agent are installed: commands or a config snippet, shown on the Plugins page. */
+  pluginsHowTo?: string;
   /** What the agent's config lists itself (plugins, plugin skills, agents in its JSON). */
   more?(): { skills?: ExtensionDir[]; agents?: SubagentInfo[]; plugins?: PluginInfo[] };
 }

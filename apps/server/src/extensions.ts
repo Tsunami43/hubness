@@ -1,16 +1,28 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import type { CommandInfo, HarnessExtensions, RulesFileContent, RulesFileInfo, SkillInfo, SubagentInfo } from '@hubness/shared';
-import { agentOr404 } from './agents/registry.ts';
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
+import type {
+  CommandInfo,
+  ExtensionCreateInput,
+  ExtensionTargets,
+  HarnessExtensions,
+  HarnessExtensionsAll,
+  RulesFileContent,
+  RulesFileInfo,
+  SkillInfo,
+  SubagentInfo,
+} from '@hubness/shared';
+import { AGENTS, agentOr404 } from './agents/registry.ts';
 import { writeConfig } from './agents/mcp-config.ts';
 import type { ExtensionDir, ExtensionLayout } from './agents/types.ts';
+import { config } from './config.ts';
 import { projects } from './db/index.ts';
 import { HttpError } from './errors.ts';
 
 /**
  * What an agent is extended with (Harness page): skills, rules files, subagents, commands
- * and plugins, read from the folders each agent module names. Read-only, except the rules
- * files the listing itself names, which can be opened and saved.
+ * and plugins, read from the folders each agent module names. The rules files the listing
+ * names can be opened and saved; subagents and commands can be created in the agents' user
+ * or project folders, and their markdown files edited or moved into the hub trash.
  */
 
 const HEAD_BYTES = 64 * 1024;
@@ -119,6 +131,30 @@ const isDir = (p: string) => {
   }
 };
 
+/** The real path of `path`, or of its nearest folder that exists (a file not written yet). */
+function realOf(path: string): string | null {
+  for (let p = path; ; p = dirname(p)) {
+    try {
+      return realpathSync(p);
+    } catch {
+      if (dirname(p) === p) return null;
+    }
+  }
+}
+
+/**
+ * Whether `path` really lies in the project folder. A repository can carry symlinks
+ * (`.claude/agents/x.md -> ~/.bashrc`): what leads out of the project is neither listed nor written.
+ */
+function inProject(root: string, path: string): boolean {
+  const base = realOf(root);
+  const real = realOf(path);
+  return Boolean(base && real) && (real === base || real!.startsWith(base + sep));
+}
+
+/** The files of a subagent / command folder the hub may show and change: all of a user folder, of a project one those inside the project. */
+const allowed = (d: ExtensionDir, root: string | null) => (path: string) => d.scope !== 'project' || !root || inProject(root, path);
+
 function skillsIn({ dir, scope }: ExtensionDir): SkillInfo[] {
   return names(dir).flatMap((n) => {
     const path = join(dir, n, 'SKILL.md');
@@ -128,27 +164,31 @@ function skillsIn({ dir, scope }: ExtensionDir): SkillInfo[] {
   });
 }
 
-function agentsIn({ dir, scope }: ExtensionDir): SubagentInfo[] {
+function agentsIn(d: ExtensionDir, root: string | null): SubagentInfo[] {
+  const { dir, scope } = d;
+  const ok = allowed(d, root);
   return names(dir).flatMap((n) => {
     const path = join(dir, n);
-    if (!n.endsWith('.md') || !isFile(path)) return [];
+    if (!n.endsWith('.md') || !isFile(path) || !ok(path)) return [];
     const { fields } = parseFrontmatter(readHead(path));
     return [{ name: fields.name || n.slice(0, -3), description: cut(fields.description ?? '', 1000), model: fields.model || null, path, scope }];
   });
 }
 
-function commandsIn({ dir, scope }: ExtensionDir): CommandInfo[] {
+function commandsIn(d: ExtensionDir, root: string | null): CommandInfo[] {
+  const { dir, scope } = d;
+  const ok = allowed(d, root);
   const one = (path: string, name: string): CommandInfo => {
     const { fields, body } = parseFrontmatter(readHead(path));
     return { name, description: cut(fields.description || firstLine(body), 1000), path, scope };
   };
   return names(dir).flatMap((n) => {
     const path = join(dir, n);
-    if (n.endsWith('.md') && isFile(path)) return [one(path, n.slice(0, -3))];
+    if (n.endsWith('.md') && isFile(path)) return ok(path) ? [one(path, n.slice(0, -3))] : [];
     // a sub-folder is a namespace: frontend/review.md → frontend:review
     if (isDir(path))
       return names(path)
-        .filter((m) => m.endsWith('.md') && isFile(join(path, m)))
+        .filter((m) => m.endsWith('.md') && isFile(join(path, m)) && ok(join(path, m)))
         .map((m) => one(join(path, m), `${n}:${m.slice(0, -3)}`));
     return [];
   });
@@ -177,15 +217,25 @@ function layoutOf(kind: string, projectDir: string | null): ExtensionLayout {
   return agent.extensions?.(projectDir) ?? { skills: [], rules: [], agents: [], commands: [] };
 }
 
+/** The folder a new file of `scope` goes to: the first of that scope that exists, else the first. */
+function targetDir(dirs: ExtensionDir[], scope: 'user' | 'project'): string | null {
+  const of = dirs.filter((d) => d.scope === scope);
+  return (of.find((d) => isDir(d.dir)) ?? of[0])?.dir ?? null;
+}
+
+const targetsOf = (dirs: ExtensionDir[]): ExtensionTargets => ({ user: targetDir(dirs, 'user'), project: targetDir(dirs, 'project') });
+
 export function extensionsOf(kind: string, projectDir: string | null): HarnessExtensions {
   const layout = layoutOf(kind, projectDir);
   const more = layout.more?.() ?? {};
   return {
+    pluginsHowTo: layout.pluginsHowTo ?? null,
+    targets: { agents: targetsOf(layout.agents), commands: targetsOf(layout.commands) },
     kind,
     skills: [...layout.skills, ...(more.skills ?? [])].flatMap(skillsIn),
     rules: rulesOf(layout),
-    agents: [...layout.agents.flatMap(agentsIn), ...(more.agents ?? [])],
-    commands: layout.commands.flatMap(commandsIn),
+    agents: [...layout.agents.flatMap((d) => agentsIn(d, projectDir)), ...(more.agents ?? [])],
+    commands: layout.commands.flatMap((d) => commandsIn(d, projectDir)),
     plugins: more.plugins ?? [],
   };
 }
@@ -224,4 +274,110 @@ export function readListedFile(kind: string, projectDir: string | null, path: st
   if (!isFile(path)) return { path, exists: false, content: '' };
   if (statSync(path).size > MAX_RULES) throw new HttpError(413, 'The file is too large to show here');
   return { path, exists: true, content: readFileSync(path, 'utf8') };
+}
+
+export const extensionsAll = (projectDir: string | null): HarnessExtensionsAll => ({ agents: AGENTS.map((a) => extensionsOf(a.kind, projectDir)) });
+
+const ITEM_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_BODY = 256 * 1024;
+
+/** Move a subagent or command file into the hub trash (<data>/trash/extensions). */
+function toTrash(path: string, kind: string): void {
+  const dir = join(config.dataDir, 'trash', 'extensions');
+  mkdirSync(dir, { recursive: true });
+  let target = join(dir, `${Date.now()}-${kind}-${basename(path)}`);
+  for (let i = 2; existsSync(target); i++) target = join(dir, `${Date.now()}-${kind}-${i}-${basename(path)}`);
+  try {
+    renameSync(path, target);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+    cpSync(path, target);
+    rmSync(path, { force: true });
+  }
+}
+
+/** Plain words YAML reads as something else than the string (null, booleans in both YAML versions, numbers). */
+const YAML_WORD = /^(null|true|false|yes|no|on|off|y|n|nan|inf|infinity)$/i;
+
+/**
+ * A frontmatter value: plain only when YAML reads it back as the same string — it starts with a
+ * letter (a leading `-` opens a list, a digit may be a number or a date) and is no YAML word;
+ * JSON-quoted (valid YAML) otherwise. `yaml_value` in items.rs is the same.
+ */
+export const yamlValue = (v: string) => (/^[A-Za-z][A-Za-z0-9 _./-]*$/.test(v) && !v.endsWith(' ') && !YAML_WORD.test(v) ? v : JSON.stringify(v));
+
+/**
+ * A new subagent or command: `<name>.md` with frontmatter in the target folder of `scope` of
+ * every picked agent. All targets are checked before any is written; an existing file is
+ * replaced only with `replace` (the old one goes to the hub trash).
+ */
+export function createItem(type: 'agents' | 'commands', input: ExtensionCreateInput, projectDir: string | null): HarnessExtensionsAll {
+  const name = input.name.trim();
+  if (!ITEM_NAME.test(name)) throw new HttpError(400, 'name: letters, digits, - and _ (at most 64)');
+  if (type === 'agents' && !input.description.trim()) throw new HttpError(400, 'description is required');
+  if (!input.body.trim()) throw new HttpError(400, type === 'agents' ? 'instructions are required' : 'the prompt is required');
+  if (Buffer.byteLength(input.body) > MAX_BODY) throw new HttpError(413, 'body: at most 256 KB');
+  if (input.scope === 'project' && !projectDir) throw new HttpError(400, 'Pick a project for a project subagent or command');
+  if (!input.agents.length) throw new HttpError(400, 'Pick at least one agent');
+  const what = type === 'agents' ? 'subagents' : 'commands';
+  // every file in the way is named: `replace` swaps them all
+  const taken: { label: string; file: string }[] = [];
+  const files = [...new Set(input.agents)].map((kind) => {
+    const agent = agentOr404(kind);
+    const layout = layoutOf(agent.kind, projectDir);
+    const dir = targetDir(layout[type], input.scope);
+    if (!dir) throw new HttpError(400, `${agent.label} has no ${input.scope === 'project' ? 'project ' : ''}${what}`);
+    const file = join(dir, `${name}.md`);
+    // a project's folder may be a symlink out of the project (a cloned repository): nothing is written through it
+    if (input.scope === 'project' && projectDir && !inProject(projectDir, dir))
+      throw new HttpError(409, `${dir} leads out of the project folder — the hub does not write there`);
+    if (existsSync(file) && !input.replace) taken.push({ label: agent.label, file });
+    const fields: [string, string][] =
+      type === 'commands'
+        ? input.description.trim()
+          ? [['description', input.description.trim()]]
+          : []
+        : layout.subagentMode
+          ? [
+              ['description', input.description.trim()],
+              ['mode', layout.subagentMode],
+            ]
+          : [
+              ['name', name],
+              ['description', input.description.trim()],
+            ];
+    const head = fields.length ? `---\n${fields.map(([k, v]) => `${k}: ${yamlValue(v)}`).join('\n')}\n---\n\n` : '';
+    const text = `${head}${input.body.trim()}\n`;
+    return { kind: agent.kind, file, text };
+  });
+  if (taken.length === 1) throw new HttpError(409, `${taken[0]!.label} already has “${name}” (${taken[0]!.file}) — pass replace to swap it (the old one goes to the hub trash)`);
+  if (taken.length)
+    throw new HttpError(409, `${taken.map((x) => x.label).join(', ')} already have “${name}” (${taken.map((x) => x.file).join(', ')}) — pass replace to swap them (the old ones go to the hub trash)`);
+  for (const f of files) {
+    if (existsSync(f.file)) toTrash(f.file, f.kind);
+    writeConfig(f.file, f.text, false);
+  }
+  return extensionsAll(projectDir);
+}
+
+/** A subagent or command markdown file of the agent's user or project folders (the only ones it may change). */
+function writableItem(kind: string, projectDir: string | null, path: string | undefined): string {
+  if (!path) throw new HttpError(400, 'path is required');
+  const ext = extensionsOf(kind, projectDir);
+  const hit = [...ext.agents, ...ext.commands].find((x) => x.path === path);
+  if (!hit || hit.scope === 'plugin' || !path.endsWith('.md')) throw new HttpError(403, 'Not a subagent or command file of this agent');
+  return path;
+}
+
+export function saveItem(kind: string, projectDir: string | null, path: string | undefined, content: string): RulesFileContent {
+  const p = writableItem(kind, projectDir, path);
+  if (Buffer.byteLength(content) > MAX_RULES) throw new HttpError(413, 'content: at most 1 MB');
+  writeConfig(p, content, false);
+  return { path: p, exists: true, content };
+}
+
+export function deleteItem(kind: string, projectDir: string | null, path: string | undefined): HarnessExtensionsAll {
+  const p = writableItem(kind, projectDir, path);
+  if (existsSync(p)) toTrash(p, kind);
+  return extensionsAll(projectDir);
 }

@@ -1,5 +1,6 @@
 import { childEnv } from './config.ts';
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { exec, execSync } from './proc.ts';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -19,9 +20,6 @@ import type { JobInfo } from '@hubness/shared';
 
 const OUTPUT_LIMIT = 512 * 1024;
 const KEEP_AFTER_EXIT_MS = 15 * 60_000;
-
-/** Escaping for sh: 'a'\''b'. */
-export const shq = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
 interface Job {
   info: JobInfo;
@@ -139,7 +137,7 @@ function childPids(pid: number): number[] {
     const raw =
       process.platform === 'linux'
         ? readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8')
-        : execFileSync('pgrep', ['-P', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] });
+        : execSync('pgrep', ['-P', String(pid)], { timeoutMs: 2000, capture: 'out' }).out;
     return raw.trim().split(/\s+/).filter(Boolean).map(Number);
   } catch {
     return [];
@@ -185,15 +183,9 @@ export function killAllJobs() {
   for (const j of jobs.values()) if (j.info.status === 'running') killJob(j.info.id);
 }
 
-/** Non-interactive run (logout, switching): stdout+stderr and exit code. */
-export function runOnce(cmd: string, args: string[], env?: Record<string, string>, timeoutMs = 60_000) {
-  return new Promise<{ code: number | null; output: string }>((resolve) => {
-    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } });
-    let output = '';
-    const timer = setTimeout(() => p.kill(), timeoutMs);
-    p.stdout.on('data', (d: Buffer) => (output += d.toString()));
-    p.stderr.on('data', (d: Buffer) => (output += d.toString()));
-    p.on('error', (e) => (clearTimeout(timer), resolve({ code: null, output: e.message })));
-    p.on('close', (code) => (clearTimeout(timer), resolve({ code, output: output.replace(/\x1b\[[0-9;]*m/g, '').trim() })));
-  });
+/** Non-interactive run (logout, switching): stdout+stderr without ANSI colors and exit code. */
+export async function runOnce(cmd: string, args: string[], env?: Record<string, string>, timeoutMs = 60_000) {
+  const r = await exec(cmd, args, { env, timeoutMs });
+  if (r.error !== undefined) return { code: null, output: r.error };
+  return { code: r.code, output: (r.out + r.err).replace(/\x1b\[[0-9;]*m/g, '').trim() };
 }

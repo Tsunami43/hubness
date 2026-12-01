@@ -6,12 +6,13 @@ import { config, repoRoot } from './config.ts';
 import { groups, kv, projects, sessions, DEFAULT_INSTRUCTIONS_KEY, SESSION_INSTRUCTIONS_KEY } from './db/index.ts';
 import { HttpError } from './errors.ts';
 import * as git from './git.ts';
-import { gitAuthFor } from './git-auth.ts';
-import { isCloneUrl, repoNameFromUrl, resolveProvider, stripCredentials } from './git-providers.ts';
+import { bindGitLogin, gitAuthFor, gitLoginOr404 } from './git-auth.ts';
+import { isCloneUrl, parseRemote, repoNameFromUrl, resolveProvider, stripCredentials } from './git-providers.ts';
 import { groupContext, type RepoContext } from './context.ts';
 import { repoLanguages } from './languages.ts';
 import { groupWorkspace, projectWorkspace, removeWorkspaces } from './workspaces/index.ts';
-import { shq, startJob } from './terminal.ts';
+import { execSync, shq } from './proc.ts';
+import { startJob } from './terminal.ts';
 
 /**
  * Catalog of projects and groups (model as in Replit/Coder: projects are what the hub
@@ -282,8 +283,8 @@ export async function createRepo(b: { name?: unknown; groupId?: unknown }): Prom
   const group = groupFrom(b.groupId);
   const { dir, slug } = targetDir(typeof b.name === 'string' ? b.name : '', group);
   mkdirSync(dir, { recursive: true });
-  const { execFileSync } = await import('node:child_process');
-  execFileSync('git', ['init', '-q', dir]);
+  const init = execSync('git', ['init', '-q', dir]);
+  if (init.code !== 0) throw new Error(`Command failed: git init -q ${dir}\n${init.error ?? init.err}`);
   const p = projects.create(slug, dir, 'normal');
   if (group) addToGroup(group, [p.id]);
   return projects.get(p.id)!;
@@ -294,16 +295,18 @@ export async function createRepo(b: { name?: unknown; groupId?: unknown }): Prom
  * or host key confirmation are visible. The project appears when git
  * clone has finished successfully (not earlier).
  */
-export function cloneRepo(b: { url?: unknown; name?: unknown; groupId?: unknown; cols?: number; rows?: number }): JobInfo {
+export function cloneRepo(b: { url?: unknown; name?: unknown; groupId?: unknown; loginId?: unknown; cols?: number; rows?: number }): JobInfo {
   const url = typeof b.url === 'string' ? b.url.trim() : '';
   if (!isCloneUrl(url)) throw new HttpError(400, 'Use an https://, ssh:// or git@host:path repository URL');
+  // the login chosen (null: none), else the host's default (System → Git access); without one git asks in the terminal
+  const login = typeof b.loginId === 'string' ? gitLoginOr404(b.loginId) : b.loginId === null ? null : undefined;
+  if (login && login.host !== parseRemote(url)?.host) throw new HttpError(400, `The login is for ${login.host}, the repository is on another host`);
   const name = (typeof b.name === 'string' && b.name.trim()) || repoNameFromUrl(url);
   if (!name) throw new HttpError(400, 'Couldn’t derive a folder name from the URL');
   const group = groupFrom(b.groupId);
   const { dir, slug } = targetDir(name, group);
   mkdirSync(dirname(dir), { recursive: true });
-  // a login stored for the host (System → Git access) is used; otherwise git asks in the terminal
-  const auth = gitAuthFor([url]);
+  const auth = gitAuthFor([url], null, login);
   return startJob({
     title: `Clone ${slug}`,
     command: ['git', ...auth.args.map(shq), 'clone', '--progress', '--', shq(url), shq(dir)].join(' '),
@@ -315,6 +318,9 @@ export function cloneRepo(b: { url?: unknown; name?: unknown; groupId?: unknown;
       const p = projects.byPath(dir) ?? projects.create(slug, dir, 'normal');
       const g = group && groups.get(group.id);
       if (g) addToGroup(g, [p.id]);
+      // the login it was cloned with is the one it pushes with, and its author signs the commits
+      if (login) bindGitLogin(p.id, login.id);
+      void git.syncAuthor(dir, p.id);
     },
   });
 }

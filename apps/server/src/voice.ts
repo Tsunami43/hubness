@@ -1,12 +1,12 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import type { JobInfo, VoiceModel, VoiceProvider, VoiceSettings, VoiceSettingsInput } from '@hubness/shared';
-import { childEnv, config } from './config.ts';
+import { config } from './config.ts';
 import { kv } from './db/index.ts';
 import { HttpError } from './errors.ts';
-import { shq, startJob } from './terminal.ts';
+import { exec, isFile, shq, which } from './proc.ts';
+import { startJob } from './terminal.ts';
 
 /**
  * Voice input: a recording from the browser becomes text for the chat input, with whisper.cpp
@@ -19,7 +19,9 @@ export const MAX_AUDIO = 25 * 1024 * 1024;
 const KEY = 'settings.voice';
 const MODELS_BASE = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main';
 const WHISPER_REPO = 'https://github.com/ggml-org/whisper.cpp';
-const WHISPER_ARCHIVE = 'https://github.com/ggml-org/whisper.cpp/archive/refs/heads/master.tar.gz';
+/** A released whisper.cpp, not a moving branch: the same source on every build (bump on purpose). */
+const WHISPER_VERSION = 'v1.9.5';
+const WHISPER_ARCHIVE = `https://github.com/ggml-org/whisper.cpp/archive/refs/tags/${WHISPER_VERSION}.tar.gz`;
 /** The portable cmake the hub downloads when the host has none (Kitware's release archives). */
 const CMAKE_VERSION = '3.31.6';
 const PROVIDERS: VoiceProvider[] = ['off', 'local'];
@@ -46,25 +48,6 @@ const dirs = () => {
 };
 const modelFile = (id: string) => join(dirs().models, `ggml-${id}.bin`);
 const managedBinary = () => join(dirs().bin, 'whisper-cli');
-
-function which(bin: string): string | null {
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const p = join(dir, bin);
-    try {
-      if (statSync(p).isFile()) return p;
-    } catch {}
-  }
-  return null;
-}
-
-const isFile = (p: string) => {
-  try {
-    return statSync(p).isFile();
-  } catch {
-    return false;
-  }
-};
 
 /** whisper-cli to run: the hub's own build first, then PATH (`whisper-cpp` is the Homebrew/Nix name). */
 function findBinary(): { path: string; managed: boolean } | null {
@@ -206,15 +189,10 @@ export function deleteModel(id: string): VoiceSettings {
 
 // ---------- transcription ----------
 
-function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; err: string }> {
-  return new Promise((resolve) => {
-    const p = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'], env: childEnv() });
-    let err = '';
-    const timer = setTimeout(() => p.kill('SIGKILL'), timeoutMs);
-    p.stderr.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-4000)));
-    p.on('error', (e) => (clearTimeout(timer), resolve({ code: null, err: e.message })));
-    p.on('close', (code) => (clearTimeout(timer), resolve({ code, err })));
-  });
+/** A tool's exit code (null: failed to start or killed) and the tail of its stderr. */
+async function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; err: string }> {
+  const r = await exec(cmd, args, { timeoutMs, capture: 'err', killSignal: 'SIGKILL' });
+  return { code: r.code, err: r.error ?? r.err.slice(-4000) };
 }
 
 const lastLine = (s: string) =>

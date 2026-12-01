@@ -23,6 +23,7 @@ pub mod git_providers;
 pub mod harness;
 pub mod home;
 pub mod http;
+pub mod hub_tools;
 pub mod inbox;
 pub mod kanban;
 pub mod languages;
@@ -31,6 +32,8 @@ pub mod manifest;
 pub mod mcp;
 pub mod paths;
 pub mod preview;
+pub mod proc;
+pub mod project_mcp;
 pub mod routes;
 pub mod runs;
 pub mod runtime;
@@ -41,6 +44,7 @@ pub mod ssh;
 pub mod system;
 pub mod tailscale;
 pub mod terminal;
+pub mod untrusted;
 pub mod users;
 pub mod version;
 pub mod voice;
@@ -126,7 +130,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     if !auth::is_loopback(&cfg.host) && accounts == 0 {
         anyhow::bail!("HUBNESS_HOST={} is reachable from other machines: create an account first with `hubness user add <name>`", cfg.host);
     }
-    auth::init(state.db.clone())?;
+    auth::init(state.db.clone(), &cfg)?;
     // agents and key scratch folders left by a crashed run
     ssh::sweep_runtime(&cfg.data_dir);
     let listener = tokio::net::TcpListener::bind((cfg.host.as_str(), cfg.port)).await?;
@@ -139,7 +143,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             println!("hubness: plain HTTP — use an HTTPS reverse proxy or a VPN across untrusted networks");
         }
     } else {
-        println!("hubness: no accounts yet — open to this machine only; create one in the web app or with `hubness user add <name>`");
+        println!("hubness: no account yet — create it in the web app on this machine or with `hubness user add <name>`");
     }
     // previews of a hub behind Tailscale Serve get their ports passed through it
     tailscale::init(addr.port(), &cfg.host);

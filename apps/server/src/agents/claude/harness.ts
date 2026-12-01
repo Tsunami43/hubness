@@ -1,13 +1,14 @@
 import { existsSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { HarnessAccount, HarnessAction, HarnessAuth, HarnessInfo, LimitWindow } from '@hubness/shared';
+import type { HarnessAccount, HarnessAction, HarnessAuth, LimitWindow } from '@hubness/shared';
 import { kv } from '../../db/index.ts';
 import { HttpError } from '../../errors.ts';
-import { shq } from '../../terminal.ts';
+import { shq } from '../../proc.ts';
 import { action, cachedLatest, npmLatest, parseVersion, readJson, resolveBin, runCli, versionInfo, type Json } from '../kit.ts';
 import { CLAUDE_BIN, DEFAULT_CLAUDE_PROFILE, profileClaudeJson, profileEnv, type ClaudeProfile } from './accounts.ts';
 import { claudeModelList } from './models.ts';
+import type { AgentHarness } from '../types.ts';
 
 /**
  * Claude Code harness: version and update, login, subscription limits, default model.
@@ -155,9 +156,9 @@ function claudeUpdateCommand(real: string | null): string {
   return `${shq(CLAUDE_BIN)} update`;
 }
 
-export async function claudeHarness(refresh = false): Promise<HarnessInfo> {
+export async function claudeHarness(refresh = false): Promise<AgentHarness> {
   const active = DEFAULT_CLAUDE_PROFILE;
-  const [versionOut, real] = await Promise.all([runCli(CLAUDE_BIN, ['--version']), resolveBin(CLAUDE_BIN)]);
+  const [versionOut, real] = [await runCli(CLAUDE_BIN, ['--version']), resolveBin(CLAUDE_BIN)];
   const installed = parseVersion(versionOut);
   const latest = await cachedLatest(KIND, 'npm', () => npmLatest('@anthropic-ai/claude-code'));
   const npmPrefix = real?.match(/^(.*)\/lib\/node_modules\//)?.[1];
@@ -179,8 +180,6 @@ export async function claudeHarness(refresh = false): Promise<HarnessInfo> {
   const { limits, asOf } = mergeLimits(cliCachedLimits(readJson(profileClaudeJson(active))), kv.get<LimitWindow[]>(limitsKey(active.id)));
   const models = installed ? await claudeModelList(refresh) : [];
   return {
-    kind: KIND,
-    label: 'Claude Code',
     protocol: 'cli',
     pinned: false,
     version,

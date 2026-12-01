@@ -19,7 +19,7 @@ import type { AgentKind, HarnessAccount, HarnessAction, HarnessCommon, AgentInfo
 import { api } from '../lib/api';
 import { reloadAgents, useAgents } from '../lib/agents';
 import { timeAgo, timeUntil } from '../lib/format';
-import { useApi, queryClient } from '../lib/query';
+import { useAction, useApi, queryClient } from '../lib/query';
 import { AgentIcon, ProviderIcon } from '../components/AgentIcon';
 import { Button, ErrorLine, Layer, Spinner } from '../components/ui';
 import { SubmenuIndex, SubmenuLayout, type SubmenuItem } from '../components/SubmenuLayout';
@@ -724,8 +724,10 @@ function DefaultModelList({ info }: { info: HarnessInfo }) {
 function DefaultModelSearch({ info }: { info: HarnessInfo }) {
   const { reload } = useHarness();
   const [model, setModel] = useState<string | undefined>(info.defaultModel ?? undefined);
-  const [saving, setSaving] = useState(false);
-  const { error, act } = useAct(reload);
+  const { run: save, busy: saving, error } = useAction(async () => {
+    await api.harnessDefaultModel(info.kind, model ?? null);
+    await reload();
+  });
   return (
     <Section title={t('harness.defaultModel')} aside={defaultModelHint(info.kind)}>
       <ModelPicker models={info.models.map((m) => m.id)} value={model} onChange={setModel} />
@@ -736,11 +738,7 @@ function DefaultModelSearch({ info }: { info: HarnessInfo }) {
           variant="primary"
           loading={saving}
           disabled={(model ?? null) === (info.defaultModel ?? null)}
-          onClick={async () => {
-            setSaving(true);
-            await act(() => api.harnessDefaultModel(info.kind, model ?? null));
-            setSaving(false);
-          }}
+          onClick={save}
         >
           {t('common.save')}
         </Button>

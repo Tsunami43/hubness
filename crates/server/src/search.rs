@@ -34,9 +34,7 @@ pub struct Options {
 
 fn has_rg() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        std::process::Command::new("rg").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-    })
+    *OK.get_or_init(|| crate::proc::exec("rg", ["--version"]).timeout(std::time::Duration::from_secs(3)).run_sync().ok())
 }
 
 fn globs(s: &Option<String>) -> Vec<String> {
@@ -98,6 +96,8 @@ async fn search_rg(cwd: &Path, opts: &Options) -> ApiResult<SearchResult> {
     let mut child = tokio::process::Command::new("rg")
         .args(&args)
         .current_dir(cwd)
+        .env_clear()
+        .envs(crate::config::child_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -221,7 +221,8 @@ fn search_walk(cwd: &Path, opts: &Options) -> ApiResult<SearchResult> {
             return Ok(SearchResult { files, total, truncated: true });
         }
         let abs = cwd.join(&path);
-        if std::fs::metadata(&abs).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(true) {
+        // a FIFO (a folder walk outside git lists one) would block the read
+        if std::fs::metadata(&abs).map(|m| !m.is_file() || m.len() > 2 * 1024 * 1024).unwrap_or(true) {
             continue;
         }
         let Ok(content) = std::fs::read(&abs) else { continue };
@@ -282,5 +283,21 @@ mod tests {
         assert_eq!(r.total, 1);
         assert_eq!(r.files[0].matches[0].ranges, vec![(7, 12)]);
         assert_eq!(utf16_at("привет world", 13), 7);
+    }
+
+    #[test]
+    fn walk_skips_a_named_pipe() {
+        // outside git the folder walk lists the pipe; reading it would block until a writer comes
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "needle
+",
+        )
+        .unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(dir.path().join("pipe")).status().unwrap().success());
+        let opts = Options { q: "needle".into(), regex: false, case_sensitive: false, word: false, include: None, exclude: None };
+        let r = search_walk(dir.path(), &opts).unwrap();
+        assert_eq!(r.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
     }
 }

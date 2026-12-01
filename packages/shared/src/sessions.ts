@@ -82,6 +82,8 @@ export type HubEvent = EventBase &
         questions?: AskQuestion[];
         answers?: Record<string, string>;
         reason?: string;
+        /** A change to the hub asked for through the hub MCP (`hub_*` tools), not a tool of the agent. */
+        hub?: HubActionInfo;
       }
     | { kind: 'notice'; level: 'info' | 'error'; text: string }
     | {
@@ -102,9 +104,6 @@ export type HubEvent = EventBase &
       }
   );
 
-export type HubEventKind = HubEvent['kind'];
-
-/** Session SSE stream messages. */
 /** What the agent showed next to the chat (the open_pane MCP tool). */
 export interface Pane {
   kind: 'url' | 'file' | 'diff';
@@ -114,6 +113,7 @@ export interface Pane {
   at: string;
 }
 
+/** Session SSE stream messages. */
 export type SessionStreamMsg =
   | { type: 'snapshot'; session: Session; events: HubEvent[]; pane?: Pane | null }
   | { type: 'pane'; pane: Pane | null }
@@ -127,6 +127,61 @@ export interface ApprovalDecision {
   decision: 'allow' | 'deny';
   reason?: string;
   answers?: Record<string, string>;
+  /** A hub change: allow this kind of change without asking for the rest of the session. */
+  remember?: boolean;
+  /** A hub change: the values of its fields, by name. */
+  values?: Record<string, string>;
+}
+
+/** What an agent asks to change in the hub, as the approval card shows it. */
+export interface HubActionInfo {
+  /** The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind of change to the same thing for the session. */
+  action: string;
+  /** One line: what happens. */
+  title: string;
+  /** The details, one per line (values of secrets are never among them). */
+  lines: string[];
+  /** Allowed without a question: the same kind was allowed "for this session" before. */
+  remembered?: boolean;
+  /** Values the person fills in on the card (a token for an MCP server); they go with the answer, never into the feed. */
+  fields?: HubActionField[];
+  /** What is written, in full (or its diff against what is there now): folded on the card, opened to read. */
+  details?: HubActionDetail[];
+  /** Always asked: "for this session" is not offered (the change gives agents more than they have, or writes what they all read). */
+  once?: boolean;
+}
+
+/** A longer text of a hub change: the whole text, or a diff (lines starting with `+`, `-`, a space, or `@@`). */
+export interface HubActionDetail {
+  label: string;
+  text: string;
+  diff?: boolean;
+}
+
+export interface HubActionField {
+  name: string;
+  description: string;
+  /** Typed into a masked field. */
+  secret: boolean;
+  required: boolean;
+  /** A starting value (never for a secret). */
+  value?: string;
+  /** For an MCP server: a variable (the default) or a header. */
+  kind?: 'env' | 'header';
+}
+
+/** `POST /sessions/:id/hub`: a hub MCP tool call. */
+export interface HubToolCall {
+  tool: string;
+  args?: Record<string, unknown>;
+}
+
+/** The answer to a hub tool call: its text, or a change waiting for the person (poll `GET /sessions/:id/hub/:requestId`). */
+export interface HubToolResult {
+  text?: string;
+  isError?: boolean;
+  /** The change waits for an answer in the feed. */
+  pending?: string;
 }
 
 export type CardColumn = 'todo' | 'doing' | 'review' | 'done';

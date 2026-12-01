@@ -123,6 +123,9 @@ test('ssh: an agent turn gets an ssh-agent with the keys, aliases and wrappers; 
     assert.equal(s.env.SSH_AUTH_SOCK, undefined, 'the user’s own agent is not hidden');
     assert.deepEqual(s.failed, []);
     assert.ok(Buffer.byteLength(sock) < 100, `a unix socket path must be short: ${sock}`);
+    // macOS: 104 bytes with the NUL, and the base under its temp folder takes ~74
+    // (`/var/folders/xx/<28>/T/hubness-ssh-501/<hash8>`): the rest gets at most 29
+    assert.ok(sock.length - runtimeBase().length <= 29, `the per-turn part fits the macOS socket limit: ${sock}`);
     assert.ok(s.env.PATH!.startsWith(join(s.mount, 'bin') + ':'));
     assert.equal(s.env.GIT_SSH_COMMAND, `'${join(s.mount, 'bin', 'ssh')}'`);
     assert.equal(statSync(s.mount).mode & 0o077, 0, 'the folder is private');
@@ -149,6 +152,33 @@ test('ssh: an agent turn gets an ssh-agent with the keys, aliases and wrappers; 
   assert.throws(() => execFileSync('ssh-add', ['-l'], { env: { ...process.env, SSH_AUTH_SOCK: s.sock }, stdio: 'pipe' }), 'the agent is gone');
   deleteSsh(c.id);
   assert.equal(sessionSetup([{ project: p.id }], 'sess-after'), null, 'a deleted connection leaves the project');
+});
+
+test('ssh: two overlapping turns of one session each keep their own agent and wrappers', (t) => {
+  try {
+    execFileSync('ssh-agent', ['-h'], { stdio: 'ignore' });
+  } catch (e) {
+    if ((e as { code?: string }).code === 'ENOENT') return t.skip('OpenSSH is not installed');
+  }
+  const c = createSsh({ name: 'overlap', host: 'a.example', username: 'u' });
+  const p = projects.create('ssh-overlap', join(tmp, 'ssh-overlap'));
+  setSshBindings({ project: p.id }, { bindings: [{ connectionId: c.id }] });
+  pin(c.id);
+  // the old turn's process lingers after its answer while the next message starts a new turn
+  const first = sessionSetup([{ project: p.id }], 'sess-overlap')!;
+  const second = sessionSetup([{ project: p.id }], 'sess-overlap')!;
+  try {
+    assert.notEqual(second.mount, first.mount, 'one folder per turn');
+    first.dispose();
+    assert.ok(existsSync(second.sock), 'the new turn keeps its socket');
+    assert.ok(existsSync(join(second.mount, 'bin', 'ssh')), 'and its wrappers');
+    assert.match(execFileSync('ssh-add', ['-l'], { env: { ...process.env, SSH_AUTH_SOCK: second.sock }, encoding: 'utf8' }), /hubness:overlap/);
+  } finally {
+    first.dispose();
+    second.dispose();
+  }
+  assert.equal(existsSync(second.mount), false);
+  deleteSsh(c.id);
 });
 
 const agents = () => {

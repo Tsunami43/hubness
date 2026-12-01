@@ -36,8 +36,9 @@ curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh |
 ```
 
 One command, `hubness`, lands in `~/.local/bin`: the hub with the web app inside, the
-terminal UI and self-update (`hubness update`). Linux x86_64 and Apple silicon have ready
-builds; elsewhere add `--from-source`.
+terminal UI and self-update (`hubness update`). The same install serves a machine that only
+uses hubs elsewhere: answer "n" to starting the hub. Linux x86_64 and Apple silicon have
+ready builds; elsewhere add `--from-source`.
 
 ## Usage
 
@@ -45,7 +46,7 @@ builds; elsewhere add `--from-source`.
 hubness server start     # the hub as a service: http://127.0.0.1:8787
 hubness webapp           # open it in the browser
 hubness tui              # or in the terminal
-hubness user add alice   # the hub's account — needed before it listens beyond this machine
+hubness user add alice   # the hub's account (or create it at the first visit in the browser)
 ```
 
 You need git and at least one agent CLI (`claude`, `codex`, `opencode`, `grok`) — the
@@ -68,6 +69,14 @@ pnpm test     # server tests
 
 Node.js 24+, pnpm 11 and Rust 1.91+. See [CLAUDE.md](CLAUDE.md) for the architecture and
 [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+
+> **The TypeScript server (`pnpm dev`, `pnpm start`) is for development only.** It has no
+> authentication: anything that reaches its port drives the whole API. That includes the
+> agents it runs — a sandboxed one too, the sandbox shares the host network — so an agent can
+> answer its own approval cards there, also the ones that guard changes to the hub itself
+> (`hub_*` tools). Run agents you do not fully trust only on the installed hub (`hubness`,
+> the Rust server): it requires its account on every request, and an agent's own token opens
+> nothing but its session's tool calls.
 
 ## License
 

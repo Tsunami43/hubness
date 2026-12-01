@@ -302,7 +302,7 @@ impl SettingsTab {
                 }
                 let next = if docker { "local" } else { "docker" };
                 ctx.confirm(
-                    &format!("env-where:{next}"),
+                    format!("env-where:{next}"),
                     "Where Run and Shell execute",
                     format!(
                         "Switch to {}? Changing the environment stops what is running in this project.",
@@ -402,7 +402,7 @@ impl Screen for SettingsTab {
             "x" => {
                 if let Some(Act::Group(gid)) = self.form.current() {
                     let name = self.groups.iter().find(|g| g["id"] == gid.as_str()).and_then(|g| g["name"].as_str()).unwrap_or("the group");
-                    ctx.confirm(&format!("leave:{gid}"), "Remove from the group", format!("Remove this project from {name}?"), false);
+                    ctx.confirm(format!("leave:{gid}"), "Remove from the group", format!("Remove this project from {name}?"), false);
                 }
                 return;
             }

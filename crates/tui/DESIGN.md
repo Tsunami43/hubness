@@ -50,7 +50,7 @@ Every other letter is a screen action, listed by `?` and in the palette. Screens
 | `Space c` / `p` / `s` / `h` / `,` | chats / projects / system / agents / settings |
 | `Space a` | +actions: the actions of this screen |
 | `Space w` | +windows: `h j k l` focus the pane left / below / above / right, `w` next |
-| `Space t` | +tabs: `n` / `p` next / previous, `1…9` a tab by its name |
+| `Space t` | +tabs: `n` / `p` next / previous, then every tab by its name: `1…9`, `0` the tenth, letters after it |
 | `Space e` | toggle the sidebar |
 | `Space r` | reload |
 | `Space H` | switch hub: the saved hubs, or add one (also `:` → Switch hub) |
@@ -107,6 +107,7 @@ in the status line). `i` / `a` / `o` type, `Esc` stops typing, `:w` / `Ctrl+S` s
   imports skills from a git repository (`owner/repo` or an https URL; an existing different
   skill is replaced only after a confirm), `x` removes a skill from every agent.
 - A tab that needs it explains itself in a muted line under the tab bar and in the `?` title.
+- A tab bar wider than the screen scrolls: the active tab is always in view, `‹` / `›` mark tabs out of view.
 - Choosing several items (agents, skills to import) uses the picker: `Enter` ticks a row, the
   first row (`Home`) finishes.
 - An agent tab has sections: `[` / `]` switch between the overview, skills, rules, agents,
@@ -133,6 +134,11 @@ in the status line). `i` / `a` / `o` type, `Esc` stops typing, `:w` / `Ctrl+S` s
 - Rounded borders; the focused pane uses the theme's active border color, others are muted.
 - A status line at the bottom: the mode, where you are, messages, running agents, the hub.
 - Nerd Font icons (Omarchy ships Nerd Fonts); `HUBNESS_TUI_ICONS=0` turns them off.
+  Files (tree, search results, git changes) get the web app's per-type icons in their
+  colors (`ui/icons.rs`).
+- Code is highlighted with syntect plus bat's grammars (`two-face`: TypeScript, TSX, TOML,
+  Dockerfile…), in the viewer and the editor alike; the colors are the palette's, mapped to
+  scopes by the same rules as the web app's highlighter (`ui/code.rs`).
 
 ## Hubs and signing in
 

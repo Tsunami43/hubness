@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::{Opener, enc};
 use crate::core::{Action, Ctx, Handled, Screen};
+use crate::ui::icons::file_icon_span;
 use crate::ui::{Theme, block, code};
 
 /// Changed files split like the web app: rows to stage (worktree changes, untracked,
@@ -90,6 +91,9 @@ pub struct GitTab {
     result: Option<OpResult>,
     /// Sign-in being collected: (host, kind, username).
     login: Option<(String, String, String)>,
+    /// The login the project uses for the host being signed in to (`GET /git-logins/:id`): it is
+    /// renewed, its username and kind offered first; null — none, a new login is added.
+    login_target: Value,
     watching: bool,
 }
 
@@ -116,8 +120,24 @@ impl GitTab {
             last_op: None,
             result: None,
             login: None,
+            login_target: Value::Null,
             watching: false,
         }
+    }
+
+    /// How to sign in: the kind of the login being renewed first.
+    fn ask_login_kind(&mut self, ctx: &mut Ctx) {
+        let Some(host) = self.login.as_ref().map(|l| l.0.clone()) else { return };
+        let mut items: Vec<(String, String)> =
+            vec![("token".into(), "Access token (recommended)".into()), ("password".into(), "Login and password".into())];
+        if self.login_target["kind"] == "password" {
+            items.reverse();
+        }
+        let title = match self.login_target["name"].as_str().filter(|n| !n.is_empty()).or(self.login_target["username"].as_str()) {
+            Some(who) => format!("Sign in again: {who} on {host}"),
+            None => format!("Sign in to {host}"),
+        };
+        ctx.pick("login-kind", title, items);
     }
 
     fn api(&self, rest: &str) -> String {
@@ -391,6 +411,7 @@ impl GitTab {
                         Span::styled(x, Style::default().fg(if f["conflicted"] == true { t.danger } else { t.ok })),
                         Span::styled(y, Style::default().fg(t.danger)),
                         Span::raw(" "),
+                        file_icon_span(&name, false, false),
                         Span::styled(dir, t.muted_style()),
                         Span::styled(name, if staged { Style::default().fg(t.ok) } else { Style::default() }),
                     ]))
@@ -582,12 +603,10 @@ impl Screen for GitTab {
             }
             "L" => {
                 if let Some(host) = self.result.as_ref().and_then(|r| r.auth["host"].as_str()) {
+                    // first which login the project uses there: that one is renewed
                     self.login = Some((host.to_string(), String::new(), String::new()));
-                    ctx.pick(
-                        "login-kind",
-                        format!("Sign in to {host}"),
-                        vec![("token".into(), "Access token (recommended)".into()), ("password".into(), "Login and password".into())],
-                    );
+                    self.login_target = Value::Null;
+                    ctx.get("login-which", format!("/projects/{}/git-logins", enc(&self.id)));
                 }
             }
             "-" => self.space(ctx),
@@ -609,7 +628,7 @@ impl Screen for GitTab {
             (Panel::Files, "d") => {
                 if let Some((f, _)) = self.sel_file().filter(|(f, _)| f["conflicted"] != true) {
                     let p = f["path"].as_str().unwrap_or_default().to_string();
-                    ctx.confirm(&format!("discard:{p}"), "Discard", format!("Discard the changes of {p}? This can't be undone."), true);
+                    ctx.confirm(format!("discard:{p}"), "Discard", format!("Discard the changes of {p}? This can't be undone."), true);
                 }
             }
             (Panel::Files, "c") => {
@@ -637,25 +656,25 @@ impl Screen for GitTab {
             (Panel::Branches, "M") => {
                 if let (Some(b), Some(cur)) = (self.sel_branch().filter(|b| b["current"] != true), &branch) {
                     let name = b["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("merge:{name}"), "Merge", format!("Merge {name} into {cur}?"), false);
+                    ctx.confirm(format!("merge:{name}"), "Merge", format!("Merge {name} into {cur}?"), false);
                 }
             }
             (Panel::Branches, "r") => {
                 if let (Some(b), Some(cur)) = (self.sel_branch().filter(|b| b["current"] != true), &branch) {
                     let name = b["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("rebase:{name}"), "Rebase", format!("Rebase {cur} onto {name}?"), false);
+                    ctx.confirm(format!("rebase:{name}"), "Rebase", format!("Rebase {cur} onto {name}?"), false);
                 }
             }
             (Panel::Branches, "d") => {
                 if let Some(b) = self.sel_branch().filter(|b| b["current"] != true && b["remote"] != true) {
                     let name = b["name"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("delete-branch:{name}"), "Delete branch", format!("Delete the branch {name}?"), true);
+                    ctx.confirm(format!("delete-branch:{name}"), "Delete branch", format!("Delete the branch {name}?"), true);
                 }
             }
             (Panel::Commits, "b") => {
                 if let Some(c) = self.sel_commit() {
                     ctx.prompt(
-                        &format!("branch-at:{}", c["hash"].as_str().unwrap_or_default()),
+                        format!("branch-at:{}", c["hash"].as_str().unwrap_or_default()),
                         format!("New branch at {}", c["short"].as_str().unwrap_or_default()),
                         "",
                     );
@@ -671,7 +690,7 @@ impl Screen for GitTab {
                 if let Some(c) = self.sel_commit() {
                     let short = c["short"].as_str().unwrap_or_default();
                     ctx.confirm(
-                        &format!("revert:{}", c["hash"].as_str().unwrap_or_default()),
+                        format!("revert:{}", c["hash"].as_str().unwrap_or_default()),
                         "Revert",
                         format!("Make a commit that reverts {short}?"),
                         false,
@@ -683,7 +702,7 @@ impl Screen for GitTab {
                     let short = c["short"].as_str().unwrap_or_default();
                     let target = branch.clone().unwrap_or_else(|| "HEAD".into());
                     ctx.pick(
-                        &format!("reset:{}", c["hash"].as_str().unwrap_or_default()),
+                        format!("reset:{}", c["hash"].as_str().unwrap_or_default()),
                         format!("Reset {target} to {short}"),
                         vec![
                             ("soft".into(), "soft — keep the changes staged".into()),
@@ -712,7 +731,7 @@ impl Screen for GitTab {
             (Panel::Stash, "d") => {
                 if let Some(s) = self.sel_stash() {
                     let r = s["ref"].as_str().unwrap_or_default();
-                    ctx.confirm(&format!("drop:{r}"), "Drop stash", format!("Drop {r}? This can't be undone."), true);
+                    ctx.confirm(format!("drop:{r}"), "Drop stash", format!("Drop {r}? This can't be undone."), true);
                 }
             }
             _ => {}
@@ -818,7 +837,7 @@ impl Screen for GitTab {
                 if op == "delete-branch" && !r.ok && r.output.to_lowercase().contains("not fully merged") && body["force"] != true {
                     let name = body["branch"].as_str().unwrap_or_default();
                     ctx.confirm(
-                        &format!("force-delete:{name}"),
+                        format!("force-delete:{name}"),
                         "Not merged",
                         format!("{name} is not fully merged. Delete it anyway?"),
                         true,
@@ -827,6 +846,21 @@ impl Screen for GitTab {
                 self.result = Some(r);
                 self.load_status(ctx);
                 self.load_rest(ctx);
+            }
+            "login-which" => {
+                // the login the project uses for the host (its own, its group's or the default); none — a new one
+                let Some(host) = self.login.as_ref().map(|l| l.0.clone()) else { return };
+                let used = result.ok().and_then(|v| {
+                    v["effective"].as_array()?.iter().find(|c| c["host"] == host.as_str())?["loginId"].as_str().map(str::to_string)
+                });
+                match used {
+                    Some(id) => ctx.get("login-row", format!("/git-logins/{}", enc(&id))),
+                    None => self.ask_login_kind(ctx),
+                }
+            }
+            "login-row" => {
+                self.login_target = result.unwrap_or(Value::Null);
+                self.ask_login_kind(ctx);
             }
             _ => self.on_answer(key, result, ctx),
         }
@@ -932,7 +966,7 @@ impl GitTab {
                 if let Some(mode) = text {
                     if mode == "hard" {
                         ctx.confirm(
-                            &format!("reset-hard:{arg}"),
+                            format!("reset-hard:{arg}"),
                             "reset --hard",
                             "Reset --hard throws away every uncommitted change. Continue?",
                             true,
@@ -955,7 +989,9 @@ impl GitTab {
                 (Some(kind), Some(l)) => {
                     l.1 = kind;
                     let host = l.0.clone();
-                    ctx.prompt("login-user", format!("Username on {host}"), "");
+                    // renewing a login: its username stays unless changed
+                    let user = self.login_target["username"].as_str().unwrap_or_default().to_string();
+                    ctx.prompt("login-user", format!("Username on {host}"), user);
                 }
                 _ => self.login = None,
             },
@@ -969,18 +1005,21 @@ impl GitTab {
             },
             "login-secret" => {
                 if let (Some(secret), Some((host, kind, user))) = (text.filter(|s| !s.is_empty()), self.login.take()) {
-                    ctx.send(
-                        "login-saved",
-                        Method::PUT,
-                        format!("/git-credentials/{}", enc(&host)),
-                        json!({ "username": user, "kind": kind, "secret": secret }),
-                    );
+                    let body = json!({ "username": user, "kind": kind, "secret": secret });
+                    match self.login_target["id"].as_str() {
+                        Some(id) => ctx.send("login-saved", Method::PATCH, format!("/git-logins/{}", enc(id)), body),
+                        None => {
+                            let mut body = body;
+                            body["host"] = json!(host);
+                            ctx.send("login-saved", Method::POST, "/git-logins".to_string(), body);
+                        }
+                    }
                 } else {
                     self.login = None;
                 }
             }
             "login-saved" => {
-                // a credential list came back: retry the operation that was refused
+                // the login came back: retry the operation that was refused
                 ctx.info("login saved");
                 if let Some((op, label, body)) = self.last_op.clone() {
                     self.run(&op, &label, body, ctx);

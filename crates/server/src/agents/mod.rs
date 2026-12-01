@@ -1,23 +1,96 @@
-//! Agents known to the hub. The core talks to agents only through `start` and `RunHandle`
-//! (the TS `AgentModule`/`AgentAdapter`): Claude Code (stream-json) and the ACP agents
-//! Codex, OpenCode and Grok.
+//! Agents known to the hub. The core talks to agents only through the `Agent` trait (the TS
+//! `AgentModule`) and `RunHandle` (`AgentAdapter`): Claude Code (stream-json) and the ACP
+//! agents Codex, OpenCode and Grok. Each agent is one `Agent` impl (in `harness/<kind>.rs`)
+//! plus one line in `AGENTS`.
 
 pub mod acp;
 pub mod claude;
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use hubness_core::{AgentConfig, PermissionMode};
+use futures_util::future::BoxFuture;
+use hubness_core::{AgentConfig, AgentModelsResponse, HarnessInfo, ModelStyle, PermissionMode};
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinHandle;
 
+use crate::AppState;
+use crate::error::{ApiResult, HttpError};
+use crate::extensions::{Layout, McpStore};
+use crate::harness::{claude::ClaudeCode, codex::Codex, grok::Grok, opencode::Opencode};
 use crate::runtime::Turn;
 
-/// Registered agent kinds, in the order of the TS registry.
-pub const KINDS: &[&str] = &["opencode", "claude-code", "grok", "codex"];
+/// Registered agents in UI order (the order of the TS registry).
+pub(crate) static AGENTS: &[&dyn Agent] = &[&Opencode, &ClaudeCode, &Grok, &Codex];
+
+/// The agent new sessions get when none is chosen.
+pub const DEFAULT_KIND: &str = crate::harness::claude::CLAUDE;
+
+/// Cheap availability check of an agent, for pickers.
+#[derive(Debug, Clone)]
+pub struct AgentStatus {
+    pub available: bool,
+    pub detail: String,
+    pub version: Option<String>,
+    /// `None` when the agent has no sign-in of its own (or isn't installed).
+    pub signed_in: Option<bool>,
+}
+
+/// An agent's folders on a host home, for the sandbox: state it writes while it works (login,
+/// history, caches) and its own config, read-only — the agent runs that config outside the
+/// sandbox too. Only existing paths are mounted.
+#[derive(Debug, Default)]
+pub struct StatePaths {
+    pub writable: Vec<PathBuf>,
+    pub read_only: Vec<PathBuf>,
+}
+
+/// One agent: identity, harness data (status, models, the Harness page), where it keeps its
+/// config (MCP servers, skills, rules…) and state, and how a turn is started.
+pub(crate) trait Agent: Sync {
+    fn kind(&self) -> &'static str;
+    fn label(&self) -> &'static str;
+    /// How the model picker offers models: `options` (the agent's own list) or `search`.
+    fn model_style(&self) -> ModelStyle {
+        ModelStyle::Search
+    }
+    fn status(&self) -> BoxFuture<'_, AgentStatus>;
+    /// The models for the model picker.
+    fn models<'a>(&'a self, s: &'a AppState) -> BoxFuture<'a, AgentModelsResponse>;
+    /// The full info of the Harness page; `refresh` also re-reads what is cached for hours.
+    fn harness<'a>(&'a self, s: &'a AppState, refresh: bool) -> BoxFuture<'a, HarnessInfo>;
+    /// Save the agent's default model in its own config.
+    fn set_default_model(&self, _model: Option<&str>) -> ApiResult<()> {
+        Err(HttpError::not_found("This agent has no default model setting"))
+    }
+    /// The CLI that manages provider accounts (`accountMode: providers`) with
+    /// `<cli> auth switch|logout <provider> <account>`.
+    fn accounts_cli(&self) -> Option<String> {
+        None
+    }
+    /// Where and in which format the agent keeps its MCP servers.
+    fn mcp_store(&self) -> McpStore;
+    /// The folders and files of skills, rules, subagents, commands and plugins.
+    fn extensions(&self, project: Option<&Path>) -> Layout;
+    /// Its folders on the home `h` (`data_dir`: the hub data, for legacy profiles).
+    fn state_paths(&self, h: &Path, data_dir: &Path) -> StatePaths;
+    /// Start a turn. `Err` — a message for the feed.
+    fn start(&self, turn: Arc<Turn>) -> Result<Started, String>;
+}
+
+pub(crate) fn find(kind: &str) -> Option<&'static dyn Agent> {
+    AGENTS.iter().copied().find(|a| a.kind() == kind)
+}
+
+/// The agent `kind`, or a 404.
+pub(crate) fn get(kind: &str) -> ApiResult<&'static dyn Agent> {
+    find(kind).ok_or_else(|| HttpError::not_found("Unknown agent"))
+}
 
 pub fn is_known(kind: &str) -> bool {
-    KINDS.contains(&kind)
+    find(kind).is_some()
 }
 
 /// Agent config of a new session: a registered agent; no mode → the hub default. New
@@ -55,6 +128,12 @@ pub struct ApprovalDecision {
     pub decision: Decision,
     pub reason: Option<String>,
     pub answers: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A hub change: allow this kind of change without asking for the rest of the session.
+    #[serde(default)]
+    pub remember: Option<bool>,
+    /// A hub change: the values of its fields, by name.
+    #[serde(default)]
+    pub values: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -75,41 +154,10 @@ pub type Started = (Arc<dyn RunHandle>, JoinHandle<()>);
 
 /// Start a turn with the session's agent. `Err` — a message for the feed.
 pub fn start(kind: &str, turn: Arc<Turn>) -> Result<Started, String> {
-    match kind {
-        "claude-code" => claude::start(turn),
-        "codex" => acp::start(&acp::CODEX, turn),
-        "opencode" => acp::start(&acp::OPENCODE, turn),
-        "grok" => acp::start(&acp::GROK, turn),
-        k => Err(format!("Agent “{k}” is not supported anymore — start a new session")),
+    match find(kind) {
+        Some(agent) => agent.start(turn),
+        None => Err(format!("Agent “{kind}” is not supported anymore — start a new session")),
     }
-}
-
-/// A lazy command wrapper of mise (Omarchy puts `~/.local/share/mise/command-wrappers` first
-/// on PATH): running one makes mise download and install its own copy of the tool.
-pub fn is_lazy_wrapper(path: &std::path::Path) -> bool {
-    path.to_string_lossy().contains("/mise/command-wrappers/")
-}
-
-/// Where `name` is on PATH: the first real binary (lazy mise wrappers skipped), or the wrapper
-/// when that is all there is (`Err`), or nothing.
-pub fn find_on_path(name: &str) -> Option<Result<std::path::PathBuf, std::path::PathBuf>> {
-    find_in(&std::env::var("PATH").ok()?, name)
-}
-
-fn find_in(path: &str, name: &str) -> Option<Result<std::path::PathBuf, std::path::PathBuf>> {
-    let mut wrapper = None;
-    for dir in path.split(':').filter(|d| !d.is_empty()) {
-        let p = std::path::Path::new(dir).join(name);
-        if !p.is_file() {
-            continue;
-        }
-        if is_lazy_wrapper(&p) {
-            wrapper.get_or_insert(p);
-        } else {
-            return Some(Ok(p));
-        }
-    }
-    wrapper.map(Err)
 }
 
 /// The agent CLI to run: the `env` override, else a real install found on PATH (preferred over a
@@ -125,8 +173,8 @@ pub fn resolve(name: &str) -> String {
     if name.contains('/') {
         return name.to_string();
     }
-    match find_on_path(name) {
-        Some(Ok(p)) => p.to_string_lossy().into_owned(),
+    match crate::proc::which(name) {
+        Some(p) if !crate::proc::is_lazy_wrapper(&p) => p.to_string_lossy().into_owned(),
         _ => name.to_string(),
     }
 }
@@ -139,24 +187,35 @@ pub fn kill_group(pid: u32, signal: i32) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The last lines an agent wrote to stderr (for the notice when it exits on its own).
+pub type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
-    #[test]
-    fn real_installs_win_over_lazy_mise_wrappers() {
-        let dir = tempfile::tempdir().unwrap();
-        let wrappers = dir.path().join("mise/command-wrappers/bin");
-        let local = dir.path().join("bin");
-        for d in [&wrappers, &local] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(wrappers.join("tool"), "").unwrap();
-        std::fs::write(wrappers.join("only-wrapped"), "").unwrap();
-        std::fs::write(local.join("tool"), "").unwrap();
-        let path = format!("{}:{}", wrappers.display(), local.display());
-        assert_eq!(find_in(&path, "tool"), Some(Ok(local.join("tool"))));
-        assert_eq!(find_in(&path, "only-wrapped"), Some(Err(wrappers.join("only-wrapped"))));
-        assert_eq!(find_in(&path, "missing"), None);
-    }
+/// Copy an agent's stderr into the run log, keeping its last 50 lines.
+pub fn read_stderr(turn: Arc<Turn>, stderr: tokio::process::ChildStderr) -> (JoinHandle<()>, StderrTail) {
+    let tail = StderrTail::default();
+    let reader = {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                turn.raw(&format!("[stderr] {}", line.trim_end()));
+                let mut t = tail.lock().expect("stderr tail");
+                t.push_back(line);
+                if t.len() > 50 {
+                    t.pop_front();
+                }
+            }
+        })
+    };
+    (reader, tail)
+}
+
+/// The feed's line for an agent that exited on its own: its exit code and the last 15 lines of
+/// its stderr.
+pub fn exit_notice(label: &str, code: Option<i32>, tail: &StderrTail) -> String {
+    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "null".into());
+    let joined = tail.lock().expect("stderr tail").iter().cloned().collect::<Vec<_>>().join("\n");
+    let all: Vec<&str> = joined.trim().split('\n').collect();
+    let t = all[all.len().saturating_sub(15)..].join("\n");
+    if t.is_empty() { format!("{label} exited with code {code}") } else { format!("{label} exited with code {code}:\n{t}") }
 }

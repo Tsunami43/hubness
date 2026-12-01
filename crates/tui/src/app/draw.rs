@@ -77,7 +77,7 @@ impl App {
         let (mode, color) = if self.modal.is_some() {
             if matches!(self.modal, Some((_, Modal::Pick { ref key, .. }, _)) if key == "palette") {
                 ("COMMAND", t.warn)
-            } else if matches!(self.modal, Some((_, Modal::Input { ref key, .. }, _)) if is_live_filter(key)) {
+            } else if matches!(self.modal, Some((_, Modal::Input { ref key, .. }, _)) if key.is_live()) {
                 ("FILTER", t.ok)
             } else {
                 ("PROMPT", t.magenta)
@@ -296,10 +296,28 @@ impl App {
     }
 }
 
+/// The inner width of a dialog `wide` columns wide on a screen of `screen` columns: the
+/// dialog shrinks to the screen, and its block takes its border and padding.
+fn dialog_inner(wide: u16, screen: u16) -> usize {
+    block("", true).inner(Rect::new(0, 0, wide.min(screen), 3)).width.max(1) as usize
+}
+
+/// The height of a confirm dialog (64 columns, or the screen): its message as wrapped at that
+/// width, an empty row, the keys, the border.
+fn confirm_height(message: &str, screen: u16) -> u16 {
+    (crate::ui::wrapped_rows(message, dialog_inner(64, screen)) + 4).clamp(5, u16::MAX as usize) as u16
+}
+
+/// The height of a message dialog (80 columns, or the screen): its text as wrapped at that
+/// width, one spare row, the border.
+fn message_height(text: &str, screen: u16) -> u16 {
+    (crate::ui::wrapped_rows(text, dialog_inner(80, screen)) + 3).min(u16::MAX as usize) as u16
+}
+
 fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
     let t = Theme::get();
     match modal {
-        Modal::Input { title, key, .. } if is_live_filter(key) => {
+        Modal::Input { title, key, .. } if key.is_live() => {
             // a live filter sits at the bottom, like Vim's `/`, so the list stays in view
             let h = 3.min(area.height);
             let r = Rect { x: area.x, y: area.y + area.height - h, width: area.width, height: h };
@@ -315,9 +333,9 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
             input.draw(f, r, block(title.clone(), true), true, "");
         }
         Modal::Confirm { title, message, danger, .. } => {
-            // wrapped lines count too (62 columns inside, with slack for word wrapping)
-            let lines = message.lines().map(|l| l.chars().count().div_ceil(56).max(1)).sum::<usize>() as u16 + 4;
-            let r = centered(area, 64, lines.max(5));
+            // as tall as the text is at the width the dialog really gets (a narrow terminal
+            // wraps it into more rows), so the keys under it are never cut off
+            let r = centered(area, 64, confirm_height(message, area.width));
             f.render_widget(Clear, r);
             let b = block(title.clone(), true);
             let inner = b.inner(r);
@@ -334,7 +352,7 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
         }
         Modal::Message { title, text } => {
-            let r = centered(area, 80, (text.lines().count() as u16 + 3).min(area.height));
+            let r = centered(area, 80, message_height(text, area.width).min(area.height));
             f.render_widget(Clear, r);
             f.render_widget(Paragraph::new(text.clone()).wrap(Wrap { trim: false }).block(block(title.clone(), true)), r);
         }
@@ -355,7 +373,8 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
             f.render_widget(b, r);
             let [q, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
             f.render_widget(Paragraph::new(Line::from(vec![Span::styled("› ", t.accent_style()), Span::raw(filter.clone())])), q);
-            f.set_cursor_position((q.x + 2 + filter.chars().count() as u16, q.y));
+            let typed = (crate::ui::width(filter) as u16).min(q.width.saturating_sub(3));
+            f.set_cursor_position((q.x + 2 + typed, q.y));
             let rows = list.height as usize;
             let start = selected.saturating_sub(rows.saturating_sub(1));
             let items: Vec<ListItem> = visible
@@ -378,4 +397,55 @@ fn draw_modal(f: &mut Frame, area: Rect, modal: &Modal, input: &TextInput) {
         }
     }
     let _ = Direction::Vertical;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// The screen with a modal drawn on it, as rows of text.
+    fn drawn(modal: &Modal, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a terminal");
+        terminal.draw(|f| draw_modal(f, f.area(), modal, &TextInput::default())).expect("drawn");
+        let buf = terminal.backend().buffer().clone();
+        (0..height).map(|y| (0..width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect()
+    }
+
+    fn version_question() -> Modal {
+        let message = "This hub runs hubness 0.5.1, this TUI is 0.5.0: screens whose API changed between them may fail.\n\nInstall hubness 0.5.1 here and reopen the TUI on this hub?\n\ny: install it · n: keep 0.5.0 for this hub version · Esc: decide later";
+        Modal::Confirm { title: "Match the hub's version".into(), message: message.into(), key: Reply::from("follow"), danger: true }
+    }
+
+    #[test]
+    fn a_confirm_shows_its_keys_on_a_narrow_terminal_too() {
+        // a desktop, a split pane, a phone
+        for width in [120u16, 64, 50, 40, 32] {
+            let rows = drawn(&version_question(), width, 30);
+            let text = rows.join("\n");
+            assert!(text.contains("[y] confirm"), "{width} columns: the keys are cut off\n{text}");
+            assert!(text.contains("decide later"), "{width} columns: the end of the message is cut off\n{text}");
+        }
+        // taller as it gets narrower, never taller than needed on a wide screen
+        let message = match version_question() {
+            Modal::Confirm { message, .. } => message,
+            _ => unreachable!(),
+        };
+        assert!(confirm_height(&message, 40) > confirm_height(&message, 120));
+        assert_eq!(confirm_height("Sure?", 120), 5);
+    }
+
+    #[test]
+    fn a_dialog_counts_wide_characters_as_two_columns() {
+        // 40 wide characters are 80 columns: two rows of the dialog, not one
+        let message = "設".repeat(40);
+        assert_eq!(confirm_height(&message, 120), 80usize.div_ceil(dialog_inner(64, 120)) as u16 + 4);
+        let rows = drawn(&Modal::Confirm { title: "t".into(), message, key: Reply::from("k"), danger: false }, 120, 20);
+        assert!(rows.join("\n").contains("[y / Enter] confirm"));
+        let text = "Строка на кириллице, которая переносится на узком экране несколько раз подряд.";
+        let rows = drawn(&Modal::Message { title: "t".into(), text: text.into() }, 30, 20);
+        assert!(rows.join("\n").contains("подряд."), "the end of a message is shown\n{}", rows.join("\n"));
+        assert!(message_height(text, 30) > message_height(text, 120));
+    }
 }

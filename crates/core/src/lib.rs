@@ -5,7 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod agents;
 mod system;
+pub use agents::*;
 pub use system::*;
 pub mod version;
 
@@ -527,12 +529,12 @@ impl GitOpResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum GitCredentialKind {
+pub enum GitLoginKind {
     Token,
     Password,
 }
 
-impl GitCredentialKind {
+impl GitLoginKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Token => "token",
@@ -541,13 +543,27 @@ impl GitCredentialKind {
     }
 }
 
-/// Stored git login for one host (the secret itself never leaves the server).
+/// A stored git login (the secret itself never leaves the server). A host may have several.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitCredentialInfo {
+pub struct GitLoginInfo {
+    pub id: String,
     pub host: String,
+    /// What the person calls it ("Work"); '' — the account stands for it.
+    #[serde(default)]
+    pub name: String,
     pub username: String,
-    pub kind: GitCredentialKind,
+    pub kind: GitLoginKind,
+    /// Used by every project on the host that has no login of its own (one per host).
+    #[serde(default)]
+    pub is_default: bool,
+    /// The commit author of the repositories this login pushes ('' — the hub leaves it alone).
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_email: String,
+    #[serde(default)]
+    pub created_at: String,
     pub updated_at: String,
     /// The last check against the host.
     #[serde(default)]
@@ -561,9 +577,71 @@ pub struct GitCredentialInfo {
     /// Why the check did not end in `ok`.
     #[serde(default)]
     pub error: String,
-    /// The account has a picture: `GET /api/git-credentials/:host/avatar`.
+    /// The account has a picture: `GET /api/git-logins/:id/avatar`.
     #[serde(default)]
     pub avatar: bool,
+}
+
+/// `POST /git-logins` and `PATCH /git-logins/:id` (secret kept when left out).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GitLoginKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+}
+
+/// A project's or group's own login for one host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginBinding {
+    pub host: String,
+    pub login_id: String,
+    /// The agent's own git (push from a chat) may use this login too.
+    #[serde(default)]
+    pub agents: bool,
+}
+
+/// Where the login a project / group uses for a host comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitLoginSource {
+    Project,
+    Group,
+    Default,
+    None,
+}
+
+/// Which login a project / group uses for a host, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginChoice {
+    pub host: String,
+    pub login_id: Option<String>,
+    pub agents: bool,
+    pub source: GitLoginSource,
+    pub group_id: Option<String>,
+}
+
+/// `GET /projects/:id/git-logins`, `GET /groups/:id/git-logins`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLoginsOf {
+    pub bindings: Vec<GitLoginBinding>,
+    pub effective: Vec<GitLoginChoice>,
 }
 
 /// The last check of a git login: `ok` — the host accepted it, `failed` — it refused it,
@@ -605,6 +683,127 @@ pub struct SshConnection {
 pub struct SshBinding {
     pub connection: SshConnection,
     pub note: String,
+}
+
+// ---------- the hub MCP's hub_* tools ----------
+
+/// What an agent asks to change in the hub, as the approval card shows it (the approval
+/// event's `hub`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubActionInfo {
+    /// The kind of change (`ssh.bind`, `project.update`…): "remember" allows this kind of change to
+    /// the same thing for the session.
+    pub action: String,
+    /// One line: what happens.
+    pub title: String,
+    /// The details, one per line (values of secrets are never among them).
+    pub lines: Vec<String>,
+    /// Allowed without a question: the same kind was allowed "for this session" before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered: Option<bool>,
+    /// Values the person fills in on the card (a token for an MCP server); they go with the answer, never into the feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<HubActionField>>,
+    /// What is written, in full (or its diff against what is there now): folded on the card, opened to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<HubActionDetail>>,
+    /// Always asked: "for this session" is not offered (the change gives agents more than they
+    /// have, or writes what they all read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<bool>,
+}
+
+/// A longer text of a hub change: the whole text, or a diff (lines starting with `+`, `-`, a
+/// space, or `@@`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubActionDetail {
+    pub label: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<bool>,
+}
+
+/// A value asked on a hub change's card.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubActionField {
+    pub name: String,
+    pub description: String,
+    /// Typed into a masked field.
+    pub secret: bool,
+    pub required: bool,
+    /// A starting value (never for a secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// For an MCP server: `env` (a variable, the default) or `header`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+// ---------- MCP servers the hub keeps for projects and groups ----------
+
+/// An MCP server the hub keeps, attached to projects and groups and handed to their agent
+/// sessions for each turn. Values of `env` and `headers` never leave the server: only names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMcpServer {
+    pub id: String,
+    pub name: String,
+    pub transport: McpTransport,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub env: Vec<String>,
+    pub headers: Vec<String>,
+    pub description: String,
+    pub catalog: String,
+    pub project_ids: Vec<String>,
+    pub group_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One server attached to a project or group, with what it is for there.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectMcpBinding {
+    pub server: ProjectMcpServer,
+    pub note: String,
+}
+
+/// `POST /sessions/:id/hub`: a hub MCP tool call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HubToolCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// The answer to a hub tool call: its text, or a change waiting for the person (poll
+/// `GET /sessions/:id/hub/:requestId`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HubToolResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    /// The change waits for an answer in the feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+}
+
+impl HubToolResult {
+    pub fn text(t: impl Into<String>) -> Self {
+        Self { text: Some(t.into()), ..Default::default() }
+    }
+    pub fn error(t: impl Into<String>) -> Self {
+        Self { text: Some(t.into()), is_error: Some(true), pending: None }
+    }
+    pub fn pending(id: impl Into<String>) -> Self {
+        Self { pending: Some(id.into()), ..Default::default() }
+    }
 }
 
 /// `POST /api/ssh/:id/test`.
@@ -665,8 +864,8 @@ pub struct User {
     pub created_at: String,
 }
 
-/// `GET /api/auth/status`: `required` — the hub has accounts and asks for a sign-in;
-/// `setup` — no accounts yet (the first one can be created from this machine);
+/// `GET /api/auth/status`: `required` — the hub asks for a sign-in (always, on a server with
+/// accounts); `setup` — the account doesn't exist yet (it can be created from this machine);
 /// `user` — who is signed in with this request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

@@ -21,6 +21,8 @@ export const claudeMcp = jsonStore({
   projectFiles: (dir) => [{ file: join(dir, '.mcp.json') }, { file: claudeJson(), pick: (cfg) => cfg.projects?.[dir]?.mcpServers }],
 });
 
+export const CLAUDE_PLUGINS_HOW_TO = 'claude plugin marketplace add <owner/repo>\nclaude plugin install <plugin>@<marketplace>';
+
 /** Installed plugins (plugins/installed_plugins.json, v1 or v2) and the skills they bring. */
 function plugins(base: string): { plugins: PluginInfo[]; skills: ExtensionDir[] } {
   const installed = readJson(join(base, 'plugins', 'installed_plugins.json'))?.plugins;
@@ -57,6 +59,7 @@ export function claudeExtensions(project: string | null): ExtensionLayout {
     ],
     agents: both('agents', 'agents'),
     commands: both('commands', 'commands'),
+    pluginsHowTo: CLAUDE_PLUGINS_HOW_TO,
     more: () => plugins(base),
   };
 }

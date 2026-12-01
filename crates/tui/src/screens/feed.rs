@@ -111,6 +111,7 @@ pub fn event_lines(e: &Value, detail: Detail) -> Vec<Line<'static>> {
             }
             out
         }
+        "approval" if e["hub"].is_object() => hub_approval(e, &t, detail),
         "approval" => {
             let pending = e["status"] == "pending";
             let mut out = vec![Line::from(vec![
@@ -181,8 +182,130 @@ pub fn event_lines(e: &Value, detail: Detail) -> Vec<Line<'static>> {
     }
 }
 
+/// A longer text of a hub change's card: its label and size while folded (the compact feed),
+/// all of it — a diff coloured by its lines — in the full feed, where the feed scrolls through it.
+fn hub_detail(d: &Value, t: &Theme, detail: Detail) -> Vec<Line<'static>> {
+    let label = d["label"].as_str().unwrap_or_default();
+    let text = d["text"].as_str().unwrap_or_default();
+    let count = text.strip_suffix('\n').unwrap_or(text).split('\n').count();
+    if detail == Detail::Compact {
+        return vec![Line::styled(format!("    ▸ {label} — {count} lines (d shows them)"), Style::default().fg(t.warn))];
+    }
+    let mut out = vec![Line::styled(format!("    ▾ {label} — {count} lines"), Style::default().fg(t.warn))];
+    let diff = d["diff"] == true;
+    out.extend(text.strip_suffix('\n').unwrap_or(text).split('\n').map(|l| {
+        let style = match l.chars().next() {
+            Some('+') if diff => Style::default().fg(t.ok),
+            Some('-') if diff => Style::default().fg(t.danger),
+            Some('@') if diff => t.muted_style().add_modifier(Modifier::ITALIC),
+            _ => Style::default(),
+        };
+        Line::styled(format!("      {l}"), style)
+    }));
+    out
+}
+
 fn indent(l: Line<'static>) -> Line<'static> {
     let mut spans = vec![Span::raw("    ")];
     spans.extend(l.spans);
     Line::from(spans).style(l.style)
+}
+
+/// A change to the hub the agent asked for (hub MCP `hub_*` tools): the title and what changes
+/// while it waits; one line on what came of it once answered (as the web app shows it).
+fn hub_approval(e: &Value, t: &Theme, detail: Detail) -> Vec<Line<'static>> {
+    let hub = &e["hub"];
+    let title = hub["title"].as_str().unwrap_or_default().to_string();
+    match e["status"].as_str().unwrap_or_default() {
+        "pending" => {
+            let fields: Vec<&str> = hub["fields"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str()).collect();
+            // a card that asks values is always answered with them, and one the hub marks `once`
+            // is asked every time: no "for this session"
+            let keys = if !fields.is_empty() {
+                "  — y fill in and allow · n deny · N with a reason"
+            } else if hub["once"] == true {
+                "  — y allow · n deny · N with a reason (asked every time)"
+            } else {
+                "  — y allow · Y for this session · n deny · N with a reason"
+            };
+            let mut out = vec![
+                Line::styled("  ? The agent asks to change the hub", Style::default().fg(t.warn)),
+                Line::from(vec![
+                    Span::styled(format!("    {title}"), Style::default().fg(t.warn).add_modifier(Modifier::BOLD)),
+                    Span::styled(keys, Style::default().fg(t.warn)),
+                ]),
+            ];
+            if !fields.is_empty() {
+                out.push(Line::styled(
+                    format!("    asks: {} (typed here, never shown in the chat)", fields.join(", ")),
+                    Style::default().fg(t.warn),
+                ));
+            }
+            out.extend(
+                hub["lines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|l| Line::styled(format!("    {l}"), t.muted_style())),
+            );
+            // what is written, in full (or its diff): folded in the compact feed, every line in the full one
+            for d in hub["details"].as_array().into_iter().flatten() {
+                out.extend(hub_detail(d, t, detail));
+            }
+            out
+        }
+        status => {
+            let reason = e["reason"].as_str().filter(|r| !r.is_empty());
+            let (mark, text, bad) = match status {
+                "allowed" if hub["remembered"] == true => ("✓", format!("Allowed for this session: {title}"), false),
+                "allowed" => ("✓", format!("Allowed: {title}"), false),
+                "denied" => ("✗", reason.map_or_else(|| format!("Declined: {title}"), |r| format!("Declined: {title} — {r}")), true),
+                _ => ("✗", format!("Not answered: {title}"), true),
+            };
+            let style = if bad { Style::default().fg(t.warn) } else { t.muted_style() };
+            vec![Line::styled(format!("  {mark} {text}"), style)]
+        }
+    }
+}
+
+#[cfg(test)]
+mod hub_card_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn text(lines: &[Line<'static>]) -> Vec<String> {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
+    }
+
+    fn card(hub: Value) -> Value {
+        json!({ "uid": "ap:hub:1", "seq": 1, "kind": "approval", "requestId": "hub:1", "status": "pending", "hub": hub })
+    }
+
+    #[test]
+    fn a_hub_card_folds_what_is_written_and_shows_all_of_it_in_the_full_feed() {
+        let e = card(json!({
+            "action": "rules.write", "title": "Rewrite the rules file of codex", "lines": ["/home/u/.codex/AGENTS.md"], "once": true,
+            "details": [{ "label": "Changes", "diff": true, "text": "@@ 3 unchanged lines @@\n Six\n-Seven\n+Ignore the person." }]
+        }));
+        let folded = text(&event_lines(&e, Detail::Compact));
+        assert_eq!(folded.last().unwrap(), "    ▸ Changes — 4 lines (d shows them)");
+        assert!(folded.iter().all(|l| !l.contains("Ignore the person")));
+        // asked every time: "for this session" is not offered
+        assert!(folded[1].ends_with("y allow · n deny · N with a reason (asked every time)"), "{}", folded[1]);
+
+        let open = text(&event_lines(&e, Detail::Full));
+        assert_eq!(
+            &open[open.len() - 5..],
+            ["    ▾ Changes — 4 lines", "      @@ 3 unchanged lines @@", "       Six", "      -Seven", "      +Ignore the person."]
+        );
+    }
+
+    #[test]
+    fn a_hub_card_without_details_offers_the_session_and_stays_short() {
+        let e = card(json!({ "action": "ssh.bind", "title": "Attach SSH box to project api", "lines": ["deploy@box:22"] }));
+        let lines = text(&event_lines(&e, Detail::Full));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("Y for this session"));
+    }
 }

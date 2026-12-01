@@ -7,10 +7,9 @@ import { agentOr404 } from '../agents/registry.ts';
 import { z } from 'zod';
 import { getJob, killJob, startJob, subscribeJob, writeJob } from '../terminal.ts';
 import { parseBody, pumpSSE, TermSizeSchema } from './http.ts';
-import { extensionsOf, projectDirOf, readListedFile, readRules, saveRules } from '../extensions.ts';
+import { createItem, deleteItem, extensionsAll, extensionsOf, projectDirOf, readListedFile, readRules, saveItem, saveRules } from '../extensions.ts';
 import { mcpAdd, mcpConnect, mcpDelete, mcpDisconnect, mcpMatrix } from '../mcp-servers.ts';
 import { mcpCatalog } from '../mcp-catalog.ts';
-import { AGENTS } from '../agents/registry.ts';
 import { skillConnect, skillContent, skillCreate, skillDelete, skillDisconnect, skillImport, skillImportPreview, skillsMatrix } from '../skills.ts';
 
 /**
@@ -39,6 +38,14 @@ const SkillBody = z.object({
   name: z.string().max(64),
   description: z.string().max(4000),
   body: z.string(),
+  agents: Agents,
+  replace: z.boolean().nullish(),
+});
+const ItemBody = z.object({
+  name: z.string().max(64),
+  description: z.string().max(4000),
+  body: z.string(),
+  scope: z.enum(['user', 'project']),
   agents: Agents,
   replace: z.boolean().nullish(),
 });
@@ -88,12 +95,25 @@ harness.delete('/skills/:name/agents/:kind', (c) => c.json(skillDisconnect(c.req
 // ---------- skills, rules, subagents, commands ----------
 
 /** Every agent's extensions at once (the cross-agent Rules / Subagents / Commands / Plugins pages). */
-harness.get('/extensions', (c) => {
-  const dir = project(c);
-  return c.json({ agents: AGENTS.map((a) => extensionsOf(a.kind, dir)) });
+harness.get('/extensions', (c) => c.json(extensionsAll(project(c))));
+/** A new subagent / command in the picked agents' user or project folders. */
+harness.post('/subagents', async (c) => {
+  const b = await parseBody(c, ItemBody);
+  return c.json(createItem('agents', { ...b, replace: b.replace ?? undefined }, project(c)));
+});
+harness.post('/commands', async (c) => {
+  const b = await parseBody(c, ItemBody);
+  return c.json(createItem('commands', { ...b, replace: b.replace ?? undefined }, project(c)));
 });
 harness.get('/:kind/extensions', (c) => c.json(extensionsOf(agentOr404(c.req.param('kind')).kind, project(c))));
 harness.get('/:kind/file', (c) => c.json(readListedFile(agentOr404(c.req.param('kind')).kind, project(c), c.req.query('path'))));
+/** A subagent or command file: saved, or moved into the hub trash. */
+harness.put('/:kind/file', async (c) => {
+  const kind = agentOr404(c.req.param('kind')).kind;
+  const b = await parseBody(c, RulesBody);
+  return c.json(saveItem(kind, project(c), c.req.query('path'), b.content));
+});
+harness.delete('/:kind/file', (c) => c.json(deleteItem(agentOr404(c.req.param('kind')).kind, project(c), c.req.query('path'))));
 harness.get('/:kind/rules', (c) => c.json(readRules(agentOr404(c.req.param('kind')).kind, project(c), c.req.query('path'))));
 harness.put('/:kind/rules', async (c) => {
   const kind = agentOr404(c.req.param('kind')).kind;

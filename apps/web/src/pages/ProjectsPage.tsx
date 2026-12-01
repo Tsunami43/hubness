@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { Boxes, Check, FolderGit2, Plus, Search, Trash2 } from 'lucide-react';
 import type { Project } from '@hubness/shared';
 import { api } from '../lib/api';
-import { useApi } from '../lib/query';
+import { useAction, useApi } from '../lib/query';
 import { timeAgo } from '../lib/format';
 import { useHubSettings } from '../lib/hubSettings';
 import { NewProject } from '../components/NewProject';
@@ -251,25 +251,15 @@ function NewGroup({ open, onClose, projects, root }: { open: boolean; onClose: (
   const [description, setDescription] = useState('');
   const [ids, setIds] = useState<string[]>([]);
   const [folder, setFolder] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const create = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const g = await api.createGroup({ name, description, folder: folder.trim() || null, projectIds: ids });
-      onClose();
-      setName('');
-      setDescription('');
-      setIds([]);
-      setFolder('');
-      nav(`/groups/${g.id}`);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: create, busy, error } = useAction(async () => {
+    const g = await api.createGroup({ name, description, folder: folder.trim() || null, projectIds: ids });
+    onClose();
+    setName('');
+    setDescription('');
+    setIds([]);
+    setFolder('');
+    nav(`/groups/${g.id}`);
+  });
   return (
     <Sheet
       open={open}

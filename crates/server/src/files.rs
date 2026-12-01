@@ -63,9 +63,12 @@ fn git_ignored(cwd: &Path, names: &[String]) -> Option<HashSet<String>> {
         return Some(HashSet::new());
     }
     let mut child = Command::new("git")
+        .args(crate::git::SAFE_ARGS)
         .arg("-C")
         .arg(cwd)
         .args(["check-ignore", "--stdin"])
+        .env_clear()
+        .envs(crate::config::child_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -125,6 +128,10 @@ pub fn read_file_safe(root: &Path, rel: &str) -> ApiResult<FileContent> {
     let meta = fs::metadata(&abs).map_err(|_| HttpError::not_found("File not found"))?;
     if meta.is_dir() {
         return Err(HttpError::bad_request("This is a folder"));
+    }
+    // a FIFO, socket or device would block the open/read (and a blocking-pool thread with it)
+    if !meta.is_file() {
+        return Err(HttpError::bad_request("Not a regular file"));
     }
     let len = meta.len().min(MAX_FILE);
     let mut buf = Vec::with_capacity(len as usize);
@@ -301,11 +308,14 @@ pub fn browse(path: Option<&str>) -> ApiResult<BrowseResponse> {
 /// outside git — a folder walk.
 pub fn list_files(root: &Path, limit: usize) -> ApiResult<Vec<String>> {
     let root_real = real(root)?;
-    let out = Command::new("git").arg("-C").arg(&root_real).args(["ls-files", "-co", "--exclude-standard"]).stderr(Stdio::null()).output();
-    if let Ok(o) = out
-        && o.status.success()
-    {
-        return Ok(String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.is_empty()).take(limit).map(String::from).collect());
+    let out = crate::proc::exec("git", crate::git::SAFE_ARGS)
+        .arg("-C")
+        .arg(&root_real)
+        .args(["ls-files", "-co", "--exclude-standard"])
+        .capture(crate::proc::Capture::Out)
+        .run_sync();
+    if out.ok() {
+        return Ok(out.out.lines().filter(|l| !l.is_empty()).take(limit).map(String::from).collect());
     }
     fn walk(root: &Path, dir: &Path, limit: usize, out: &mut Vec<String>) {
         let Ok(rd) = fs::read_dir(dir) else { return };

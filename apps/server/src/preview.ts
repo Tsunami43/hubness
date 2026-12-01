@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { PreviewLog } from '@hubness/shared';
 import { config } from './config.ts';
+import { knownHost } from './host.ts';
 import { exposePreview, unexposePreview } from './tailscale.ts';
 
 /**
@@ -75,6 +76,8 @@ export function addPreviewLog(key: string, raw: Partial<PreviewLog>, source: Pre
 /** Log entries of a preview after `since` (a seq). */
 export const previewLogs = (key: string, since = 0): PreviewLog[] => (logs.get(key) ?? []).filter((l) => l.seq > since);
 export const clearPreviewLogs = (key: string) => logs.delete(key);
+/** Is the port one of HUBNESS_PREVIEW_PORTS (a proxy, never an app)? */
+export const inPreviewRange = (port: number) => port >= FROM && port <= TO;
 export const previewKeyByPort = (port: number) => [...previews.values()].find((p) => p.port === port)?.key ?? null;
 
 /**
@@ -186,9 +189,30 @@ function relayHtml(ur: IncomingMessage, res: ServerResponse) {
   });
 }
 
+/**
+ * A redirect the app built from the Host it was given (`localhost:<port>`) points at the app
+ * itself, which the browser can't reach (a phone, Tailscale, a container): keep only its path,
+ * so the browser stays on the preview's own origin, whatever that is (http, https behind Serve).
+ */
+export function previewLocation(location: string, host: string, port: number): string {
+  const m = /^(?:https?:)?\/\/([^/?#]*)(.*)$/is.exec(location);
+  if (!m) return location;
+  const authority = m[1]!.toLowerCase();
+  const names = ['localhost', '127.0.0.1', '[::1]', '0.0.0.0', host.includes(':') ? `[${host.toLowerCase()}]` : host.toLowerCase()];
+  if (!names.some((n) => authority === `${n}:${port}` || (port === 80 && authority === n))) return location;
+  // one leading slash: `//elsewhere` would be another site
+  return `/${m[2]!.replace(/^\/+/, '')}`;
+}
+
 function proxyServer(key: string, target: Target, touch: () => void): Server {
   const server = createServer(async (req, res) => {
     touch();
+    // a preview port is as open as the hub: the same DNS rebinding protection
+    if (!(await knownHost(req.headers.host))) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('This host name is not allowed: add it to HUBNESS_ALLOWED_HOSTS');
+      return;
+    }
     if (ownRoute(key, req, res)) return;
     const t = await target();
     if (!t) {
@@ -210,6 +234,7 @@ function proxyServer(key: string, target: Target, touch: () => void): Server {
       ur.on('error', () => res.destroy());
       ur.on('aborted', () => res.destroy());
       const status = ur.statusCode ?? 502;
+      if (typeof ur.headers.location === 'string') ur.headers.location = previewLocation(ur.headers.location, t.host, t.port);
       const html = page && status !== 204 && status !== 304 && String(ur.headers['content-type'] ?? '').includes('text/html') && !ur.headers['content-encoding'];
       if (html) return relayHtml(ur, res);
       res.writeHead(status, ur.headers);
@@ -229,6 +254,7 @@ function proxyServer(key: string, target: Target, touch: () => void): Server {
     // the client may drop while the target is looked up
     let up: ReturnType<typeof connect> | null = null;
     socket.on('error', () => up?.destroy());
+    if (!(await knownHost(req.headers.host))) return socket.destroy();
     const t = await target();
     if (!t || socket.destroyed) return socket.destroy();
     const conn = connect(t.port, t.host, () => {

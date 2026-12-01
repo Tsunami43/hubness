@@ -1,13 +1,14 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { HarnessAccount, HarnessInfo } from '@hubness/shared';
+import type { HarnessAccount } from '@hubness/shared';
 import { HttpError } from '../../errors.ts';
-import { runOnce, shq } from '../../terminal.ts';
-import { action, cachedLatest, cmpVersion, notFound, parseVersion, readJson, resolveBin, runCli, versionInfo, type Json } from '../kit.ts';
-import type { AgentModule } from '../types.ts';
+import { shq } from '../../proc.ts';
+import { runOnce } from '../../terminal.ts';
+import { action, cachedLatest, cmpVersion, HARNESS_NONE, notFound, parseVersion, readJson, resolveBin, runCli, versionInfo, type Json } from '../kit.ts';
+import type { AgentHarness, AgentModule } from '../types.ts';
 import { opencodeExtensions, opencodeMcp } from './extensions.ts';
-import { OPENCODE_BIN, opencodeAdapter, opencodeModels, opencodeVersion } from './adapter.ts';
+import { OPENCODE_BIN, OPENCODE_LABEL, opencodeAdapter, opencodeModels, opencodeVersion } from './adapter.ts';
 
 /**
  * Opencode harness: version (pacman or GitHub releases), provider credentials
@@ -85,7 +86,7 @@ async function opencodeProviders(): Promise<OcProvider[]> {
   }
 }
 
-function parseStats(out: string | null): HarnessInfo['usage'] {
+function parseStats(out: string | null): AgentHarness['usage'] {
   if (!out) return null;
   const clean = out.replace(/\x1b\[[0-9;]*m/g, '');
   const num = (re: RegExp) => {
@@ -136,22 +137,18 @@ async function connectedModels(providers?: OcProvider[]): Promise<string[]> {
   return all.filter((m) => ids.has(m.split('/')[0]!));
 }
 
-async function opencodeHarness(): Promise<HarnessInfo> {
-  const real = await resolveBin(OPENCODE_BIN);
+async function opencodeHarness(): Promise<AgentHarness> {
+  const real = resolveBin(OPENCODE_BIN);
   const installed = parseVersion(await runCli(OPENCODE_BIN, ['--version']));
   const { latest, source, pacman } = await opencodeSource(real);
   const pkgUpdate = pacman ? 'sudo pacman -Syu opencode' : opencodeUpgradeCommand(real, latest);
   const version = versionInfo(installed, latest, installed ? source : '—', pkgUpdate);
   const base = {
-    kind: KIND,
-    label: 'Opencode',
+    ...HARNESS_NONE,
     protocol: 'acp' as const,
     pinned: false,
     version,
-    auth: null,
     accountMode: 'providers' as const,
-    limits: null,
-    limitsAsOf: null,
     defaultModelEdit: 'search' as const,
   };
   if (!installed) {
@@ -159,9 +156,7 @@ async function opencodeHarness(): Promise<HarnessInfo> {
       ...base,
       actions: [action('install', 'curl -fsSL https://opencode.ai/install | bash'), action('install', 'sudo pacman -S opencode', { runnable: false })],
       accounts: [],
-      defaultModel: null,
       models: [],
-      usage: null,
     };
   }
   // opencode commands run one at a time: in parallel the CLI sometimes returns empty output
@@ -191,7 +186,7 @@ async function opencodeHarness(): Promise<HarnessInfo> {
 
 export const opencodeModule: AgentModule = {
   kind: KIND,
-  label: 'Opencode',
+  label: OPENCODE_LABEL,
   adapter: opencodeAdapter,
   modelStyle: 'search',
   async status() {
@@ -208,7 +203,9 @@ export const opencodeModule: AgentModule = {
     if (r.code !== 0) throw new HttpError(500, r.output || `opencode auth ${op} failed`);
     return r.output;
   },
-  statePaths: () => ['.config/opencode', '.local/share/opencode', '.local/state/opencode'].map((d) => join(homedir(), d)),
+  statePaths: () => ['.local/share/opencode', '.local/state/opencode'].map((d) => join(homedir(), d)),
+  // config, plugins, agents — and the tools it downloads into bin and runs outside the sandbox too
+  configPaths: () => ['.config/opencode', '.local/share/opencode/bin'].map((d) => join(homedir(), d)),
   mcp: opencodeMcp,
   extensions: opencodeExtensions,
 };

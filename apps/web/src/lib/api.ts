@@ -1,4 +1,5 @@
 import type {
+  ExtensionCreateInput,
   HarnessExtensionsAll,
   McpCatalogResponse,
   SkillContent,
@@ -23,13 +24,17 @@ import type {
   GitBranch,
   GitLogResponse,
   GitOpResult,
-  GitCredentialInfo,
+  GitLoginInfo,
+  ProjectMcpBinding,
+  ProjectMcpServer,
+  ProjectMcpServerInput,
+  GitLoginInput,
+  GitLoginsOf,
   PreviewLogsResponse,
   SshBinding,
   SshConnection,
   SshConnectionInput,
   SshTestResult,
-  GitCredentialKind,
   GitStash,
   GitStatus,
   GroupDetail,
@@ -100,7 +105,8 @@ export const api = {
   settings: () => req<HubSettings>('GET', '/settings'),
   saveSettings: (patch: { defaultPermission?: PermissionMode; defaultInstructions?: string; sessionInstructions?: string }) => req<HubSettings>('PUT', '/settings', patch),
   newRepo: (input: { name: string; groupId?: string }) => req<Project>('POST', '/projects/new-repo', input),
-  cloneRepo: (input: { url: string; name?: string; groupId?: string; cols?: number; rows?: number }) => req<JobInfo>('POST', '/projects/clone', input),
+  /** `loginId`: clone (and later push) with this login; null — with none; left out — the host's default. */
+  cloneRepo: (input: { url: string; name?: string; groupId?: string; loginId?: string | null; cols?: number; rows?: number }) => req<JobInfo>('POST', '/projects/clone', input),
   discoverRepos: (path?: string) => req<{ root: string; repos: { path: string; name: string }[] }>('GET', `/projects/discover${q({ path })}`),
   importProjects: (input: { paths: string[]; groupId?: string }) => req<Project[]>('POST', '/projects/import', input),
   removeProject: (id: string) => req<{ ok: true }>('DELETE', `/projects/${id}`),
@@ -159,6 +165,11 @@ export const api = {
     req<RulesFileContent>('PUT', `/harness/${kind}/rules${q({ path, project })}`, { content }),
   extensionFile: (kind: AgentKind, path: string, project?: string) => req<RulesFileContent>('GET', `/harness/${kind}/file${q({ path, project })}`),
   extensionsAll: (project?: string) => req<HarnessExtensionsAll>('GET', `/harness/extensions${q({ project })}`),
+  extensionCreate: (type: 'subagents' | 'commands', input: ExtensionCreateInput, project?: string) =>
+    req<HarnessExtensionsAll>('POST', `/harness/${type}${q({ project })}`, input),
+  saveExtensionFile: (kind: AgentKind, path: string, content: string, project?: string) =>
+    req<RulesFileContent>('PUT', `/harness/${kind}/file${q({ path, project })}`, { content }),
+  extensionDelete: (kind: AgentKind, path: string, project?: string) => req<HarnessExtensionsAll>('DELETE', `/harness/${kind}/file${q({ path, project })}`),
   mcpCatalog: (query: string, cursor?: string) => req<McpCatalogResponse>('GET', `/harness/mcp/catalog${q({ q: query || undefined, cursor })}`),
   skills: (project?: string) => req<SkillsResponse>('GET', `/harness/skills${q({ project })}`),
   skill: (name: string, agent?: AgentKind, project?: string) => req<SkillContent>('GET', `/harness/skills/${encodeURIComponent(name)}${q({ agent, project })}`),
@@ -270,14 +281,27 @@ export const api = {
     req<SshBinding[]>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/ssh` : `/groups/${scope.groupId}/ssh`),
   setSshBindings: (scope: { projectId: string } | { groupId: string }, bindings: { connectionId: string; note: string }[]) =>
     req<SshBinding[]>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/ssh` : `/groups/${scope.groupId}/ssh`, { bindings }),
-  gitCredentials: () => req<GitCredentialInfo[]>('GET', '/git-credentials'),
-  setGitCredential: (host: string, body: { username: string; kind: GitCredentialKind; secret: string }) =>
-    req<GitCredentialInfo[]>('PUT', `/git-credentials/${encodeURIComponent(host)}`, body),
+  mcpServers: () => req<ProjectMcpServer[]>('GET', '/mcp-servers'),
+  createMcpServer: (body: ProjectMcpServerInput) => req<ProjectMcpServer>('POST', '/mcp-servers', body),
+  updateMcpServer: (id: string, body: ProjectMcpServerInput) => req<ProjectMcpServer>('PATCH', `/mcp-servers/${encodeURIComponent(id)}`, body),
+  deleteMcpServer: (id: string) => req<{ ok: true }>('DELETE', `/mcp-servers/${encodeURIComponent(id)}`),
+  mcpBindings: (scope: { projectId: string } | { groupId: string }) =>
+    req<ProjectMcpBinding[]>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/mcp-servers` : `/groups/${scope.groupId}/mcp-servers`),
+  setMcpBindings: (scope: { projectId: string } | { groupId: string }, bindings: { serverId: string; note: string }[]) =>
+    req<ProjectMcpBinding[]>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/mcp-servers` : `/groups/${scope.groupId}/mcp-servers`, { bindings }),
+  gitLogins: () => req<GitLoginInfo[]>('GET', '/git-logins'),
+  createGitLogin: (body: GitLoginInput) => req<GitLoginInfo>('POST', '/git-logins', body),
+  /** What is given changes; the secret is kept when left out (a new username or kind needs it). */
+  updateGitLogin: (id: string, body: GitLoginInput) => req<GitLoginInfo>('PATCH', `/git-logins/${encodeURIComponent(id)}`, body),
   /** Ask the host whether it still accepts the login; refreshes the account name and picture. */
-  checkGitCredential: (host: string) => req<GitCredentialInfo[]>('POST', `/git-credentials/${encodeURIComponent(host)}/check`, {}),
-  deleteGitCredential: (host: string) => req<GitCredentialInfo[]>('DELETE', `/git-credentials/${encodeURIComponent(host)}`),
-  /** Sign in to a GitHub host with the GitHub CLI: a terminal job that prints a one-time code. */
-  ghLogin: (host: string, body: { cols?: number; rows?: number } = {}) => req<JobInfo>('POST', `/git-credentials/${encodeURIComponent(host)}/gh-login`, body),
+  checkGitLogin: (id: string) => req<GitLoginInfo>('POST', `/git-logins/${encodeURIComponent(id)}/check`, {}),
+  deleteGitLogin: (id: string) => req<GitLoginInfo[]>('DELETE', `/git-logins/${encodeURIComponent(id)}`),
+  /** Sign in to a GitHub host with the GitHub CLI: a terminal job that prints a one-time code; renews `loginId` when given. */
+  ghLogin: (body: { host: string; loginId?: string; cols?: number; rows?: number }) => req<JobInfo>('POST', '/git-logins/gh-login', body),
+  gitLoginsOf: (scope: { projectId: string } | { groupId: string }) =>
+    req<GitLoginsOf>('GET', 'projectId' in scope ? `/projects/${scope.projectId}/git-logins` : `/groups/${scope.groupId}/git-logins`),
+  setGitLoginBindings: (scope: { projectId: string } | { groupId: string }, bindings: { loginId: string; agents: boolean }[]) =>
+    req<GitLoginsOf>('PUT', 'projectId' in scope ? `/projects/${scope.projectId}/git-logins` : `/groups/${scope.groupId}/git-logins`, { bindings }),
   voice: () => req<VoiceSettings>('GET', '/voice'),
   saveVoice: (patch: VoiceSettingsInput) => req<VoiceSettings>('PUT', '/voice', patch),
   voiceInstall: (body: { cols?: number; rows?: number } = {}) => req<JobInfo>('POST', '/voice/install', body),
@@ -295,6 +319,4 @@ export const api = {
     if (!res.ok) throw new ApiError(res.status, data?.error ?? t('api.error', { status: res.status }));
     return (data as { text: string }).text;
   },
-  /** The account's new password; ends its other sessions. */
-  changePassword: (body: { currentPassword: string; password: string }) => req<{ ok: true }>('PUT', '/auth/password', body),
 };

@@ -5,7 +5,7 @@
 //! (`--permission-prompt-tool stdio`). Resume — `--resume <session_id>`.
 //!
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::{ApprovalDecision, Decision, RunHandle, Started, StopReason, kill_group, stop_notice};
+use super::{ApprovalDecision, Decision, RunHandle, Started, StderrTail, StopReason, exit_notice, kill_group, read_stderr, stop_notice};
 use crate::config::child_env;
 use crate::runtime::Turn;
 
@@ -49,7 +49,7 @@ fn profile(turn: &Turn, account: Option<&str>) -> (String, Option<String>) {
     }
 }
 
-fn build_args(turn: &Turn) -> Vec<String> {
+fn build_args(turn: &Turn, mcp_file: Option<&str>) -> Vec<String> {
     let s = turn.session();
     let a = &s.agent;
     let mut args: Vec<String> = [
@@ -78,26 +78,60 @@ fn build_args(turn: &Turn) -> Vec<String> {
     if let Some(p) = &turn.system_prompt {
         args.extend(["--append-system-prompt".into(), p.clone()]);
     }
-    if !turn.mcp_servers.is_empty() {
-        let servers: serde_json::Map<String, Value> = turn
-            .mcp_servers
-            .iter()
-            .map(|m| {
-                let env: serde_json::Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-                (m.name.clone(), json!({ "command": m.command, "args": m.args, "env": env }))
-            })
-            .collect();
-        args.extend(["--mcp-config".into(), json!({ "mcpServers": servers }).to_string()]);
-        // hub tools are safe (they only show a pane), so don't ask for permission
+    if let Some(file) = mcp_file {
+        args.extend(["--mcp-config".into(), file.to_string()]);
+        // the pane tools only show something; a hub_* change asks in the hub's own card — no prompt of the agent's
         args.push("--allowedTools".into());
-        for m in &turn.mcp_servers {
+        for m in turn.mcp_servers.iter().filter(|m| m.name == "hub") {
             args.extend([format!("mcp__{}__open_pane", m.name), format!("mcp__{}__close_pane", m.name)]);
+            args.extend(crate::hub_tools::tool_names(&m.name));
         }
     }
     if let Some(id) = &s.agent_session_id {
         args.extend(["--resume".into(), id.clone()]);
     }
     args
+}
+
+/// The MCP config of one agent process: a 0600 file in a private folder under the runtime
+/// folder, removed when dropped. Its env carries the hub's tokens, and any local user can read
+/// a command line, so it never goes there.
+struct McpConfig(std::path::PathBuf);
+
+impl McpConfig {
+    fn write(turn: &Turn) -> std::io::Result<Self> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let servers: serde_json::Map<String, Value> = turn
+            .mcp_servers
+            .iter()
+            .map(|m| {
+                if m.remote() {
+                    let headers: serde_json::Map<String, Value> = m.headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                    return (m.name.clone(), json!({ "type": m.transport, "url": m.url, "headers": headers }));
+                }
+                let env: serde_json::Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                (m.name.clone(), json!({ "command": m.command, "args": m.args, "env": env }))
+            })
+            .collect();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = crate::ssh::runtime_base(turn.data_dir())?.join(format!("mcp-{}", &id[..12]));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let me = Self(dir);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(me.file())?;
+        f.write_all(json!({ "mcpServers": servers }).to_string().as_bytes())?;
+        Ok(me)
+    }
+
+    fn file(&self) -> std::path::PathBuf {
+        self.0.join("mcp.json")
+    }
+}
+
+impl Drop for McpConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Like JavaScript's `s.slice(0, n)` on UTF-16 units.
@@ -250,10 +284,61 @@ impl RunHandle for Handle {
 }
 
 pub fn start(turn: Arc<Turn>) -> Result<Started, String> {
+    let (profile_id, config_dir) = profile(&turn, turn.session().agent.account.as_deref());
+    let mcp = if turn.mcp_servers.is_empty() {
+        None
+    } else {
+        Some(McpConfig::write(&turn).map_err(|e| format!("Could not write the MCP config for Claude Code: {e}"))?)
+    };
+    let mut child = spawn_cli(&turn, mcp.as_ref(), config_dir.as_deref())?;
+    let pid = child.id();
+    let tx = stdin_writer(child.stdin.take().expect("piped stdin"));
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let exited = Arc::new(AtomicBool::new(false));
+
+    let reader = {
+        let (turn, state, tx) = (turn.clone(), state.clone(), tx.clone());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                on_line(&turn, &state, &tx, &profile_id, &line);
+            }
+        })
+    };
+    let (err_reader, tail) = read_stderr(turn.clone(), stderr);
+
+    let done = {
+        let (turn, state, exited) = (turn.clone(), state.clone(), exited.clone());
+        tokio::spawn(async move {
+            let _ = reader.await;
+            let _ = err_reader.await;
+            let status = child.wait().await;
+            exited.store(true, Ordering::SeqCst);
+            // the process is gone: so is its MCP config
+            drop(mcp);
+            on_exit(&turn, &state, status.ok().and_then(|s| s.code()), &tail);
+        })
+    };
+
+    first_message(&turn, &tx);
+    let handle = Handle { turn, state, stdin: tx, pid, exited };
+    Ok((Arc::new(handle), done))
+}
+
+/// Launch the CLI (in the sandbox, if any) in its own process group: stop() kills the whole tree.
+fn spawn_cli(turn: &Turn, mcp: Option<&McpConfig>, config_dir: Option<&str>) -> Result<tokio::process::Child, String> {
     let bin = claude_bin();
-    let session = turn.session();
-    let (profile_id, config_dir) = profile(&turn, session.agent.account.as_deref());
-    let (cmd, args) = turn.wrap.apply(&bin, build_args(&turn));
+    let mcp_file = mcp.map(|m| m.file().to_string_lossy().into_owned());
+    let mut wrap = turn.wrap.clone();
+    // the sandbox hides the runtime folder: show it this one, read-only
+    if let (Some(b), Some(m)) = (&mut wrap.bwrap, mcp) {
+        let dir = m.0.to_string_lossy().into_owned();
+        b.extend(["--ro-bind".into(), dir.clone(), dir]);
+    }
+    let (cmd, args) = wrap.apply(&bin, build_args(turn, mcp_file.as_deref()));
     let mut command = tokio::process::Command::new(&cmd);
     command
         .args(&args)
@@ -264,19 +349,16 @@ pub fn start(turn: Arc<Turn>) -> Result<Started, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // own process group: stop() kills the whole tree
         .process_group(0);
-    if let Some(dir) = &config_dir {
+    if let Some(dir) = config_dir {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let mut child = command.spawn().map_err(|e| format!("Failed to start Claude Code ({bin}): {e}"))?;
-    let pid = child.id();
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    command.spawn().map_err(|e| format!("Failed to start Claude Code ({bin}): {e}"))
+}
 
-    // stdin writer: lines until None (end of input). A CLI that dies right away closes
-    // stdin: write errors are ignored, the exit handler reports the failed turn
+/// The CLI's stdin: lines until `None` (end of input). A CLI that dies right away closes stdin:
+/// write errors are ignored, the exit handler reports the failed turn.
+fn stdin_writer(mut stdin: tokio::process::ChildStdin) -> mpsc::UnboundedSender<Option<String>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Option<String>>();
     tokio::spawn(async move {
         while let Some(Some(line)) = rx.recv().await {
@@ -286,70 +368,11 @@ pub fn start(turn: Arc<Turn>) -> Result<Started, String> {
             let _ = stdin.flush().await;
         }
     });
+    tx
+}
 
-    let state = Arc::new(Mutex::new(State::default()));
-    let exited = Arc::new(AtomicBool::new(false));
-
-    let reader = {
-        let (turn, state, tx) = (turn.clone(), state.clone(), tx.clone());
-        let profile_id = profile_id.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                on_line(&turn, &state, &tx, &profile_id, &line);
-            }
-        })
-    };
-    let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
-    let err_reader = {
-        let (turn, tail) = (turn.clone(), tail.clone());
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                turn.raw(&format!("[stderr] {}", line.trim_end()));
-                let mut t = tail.lock().expect("stderr tail");
-                t.push_back(line);
-                if t.len() > 50 {
-                    t.pop_front();
-                }
-            }
-        })
-    };
-
-    let done = {
-        let (turn, state, exited) = (turn.clone(), state.clone(), exited.clone());
-        tokio::spawn(async move {
-            let _ = reader.await;
-            let _ = err_reader.await;
-            let status = child.wait().await;
-            exited.store(true, Ordering::SeqCst);
-            let (pending, stopped, reason, got_result) = {
-                let mut st = state.lock().expect("claude state");
-                (std::mem::take(&mut st.pending), st.stopped, st.stop_reason, st.got_result)
-            };
-            for (id, _) in pending {
-                turn.patch(&format!("ap:{id}"), json!({ "status": "expired" }), true);
-            }
-            if stopped {
-                let text = stop_notice(reason.unwrap_or(StopReason::User));
-                turn.put(&format!("stop:{}", now_ms()), json!({ "kind": "notice", "level": "info", "text": text }), true);
-            } else if !got_result {
-                let code = status.ok().and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "null".into());
-                let lines: Vec<String> = tail.lock().expect("stderr tail").iter().cloned().collect();
-                let joined = lines.join("\n");
-                let all: Vec<&str> = joined.trim().split('\n').collect();
-                let tail = all[all.len().saturating_sub(15)..].join("\n");
-                let text = if tail.is_empty() {
-                    format!("Claude Code exited with code {code}")
-                } else {
-                    format!("Claude Code exited with code {code}:\n{tail}")
-                };
-                turn.put(&format!("err:exit:{}", now_ms()), json!({ "kind": "notice", "level": "error", "text": text }), true);
-            }
-        })
-    };
-
-    // first user message; images go to the model as content blocks (paths are in the text)
+/// The user message; images go to the model as content blocks (paths are in the text).
+fn first_message(turn: &Turn, tx: &mpsc::UnboundedSender<Option<String>>) {
     let images: Vec<Value> = turn
         .attachments
         .iter()
@@ -364,9 +387,25 @@ pub fn start(turn: Arc<Turn>) -> Result<Started, String> {
         blocks.extend(images);
         Value::Array(blocks)
     };
-    send(&tx, json!({ "type": "user", "message": { "role": "user", "content": content } }));
-    let handle = Handle { turn, state, stdin: tx, pid, exited };
-    Ok((Arc::new(handle), done))
+    send(tx, json!({ "type": "user", "message": { "role": "user", "content": content } }));
+}
+
+/// The process has exited: pending approvals expire; Stopped, or a crash unless it answered.
+fn on_exit(turn: &Turn, state: &Mutex<State>, code: Option<i32>, tail: &StderrTail) {
+    let (pending, stopped, reason, got_result) = {
+        let mut st = state.lock().expect("claude state");
+        (std::mem::take(&mut st.pending), st.stopped, st.stop_reason, st.got_result)
+    };
+    for (id, _) in pending {
+        turn.patch(&format!("ap:{id}"), json!({ "status": "expired" }), true);
+    }
+    if stopped {
+        let text = stop_notice(reason.unwrap_or(StopReason::User));
+        turn.put(&format!("stop:{}", now_ms()), json!({ "kind": "notice", "level": "info", "text": text }), true);
+    } else if !got_result {
+        let text = exit_notice("Claude Code", code, tail);
+        turn.put(&format!("err:exit:{}", now_ms()), json!({ "kind": "notice", "level": "error", "text": text }), true);
+    }
 }
 
 fn on_line(turn: &Turn, state: &Mutex<State>, tx: &mpsc::UnboundedSender<Option<String>>, profile_id: &str, line: &str) {
@@ -403,39 +442,42 @@ fn on_line(turn: &Turn, state: &Mutex<State>, tx: &mpsc::UnboundedSender<Option<
         }
         "user" => on_user(turn, state, &j),
         "control_request" => on_control_request(turn, state, tx, &j),
-        "result" => {
-            state.lock().expect("claude state").got_result = true;
-            if let Some(id) = j["session_id"].as_str() {
-                turn.set_agent_session_id(id);
-            }
-            let key = j.get("uuid").filter(|v| !v.is_null()).map(id_str).unwrap_or_else(|| now_ms().to_string());
-            let is_error = j["is_error"].as_bool().unwrap_or(false);
-            if is_error && let Some(text) = j["result"].as_str() {
-                turn.put(&format!("err:{key}"), json!({ "kind": "notice", "level": "error", "text": text }), true);
-            }
-            let st = state.lock().expect("claude state");
-            let mut res = Map::new();
-            res.insert("kind".into(), json!("result"));
-            res.insert("ok".into(), json!(!is_error));
-            if let Some(d) = j.get("duration_ms").filter(|v| !v.is_null()) {
-                res.insert("durationMs".into(), d.clone());
-            }
-            res.insert("billing".into(), json!(if st.api_key_source.as_deref() == Some("none") { "subscription" } else { "api" }));
-            if let Some(c) = j.get("total_cost_usd").filter(|v| !v.is_null()) {
-                res.insert("costUsd".into(), c.clone());
-            }
-            if let Some(l) = &st.limit {
-                res.insert("limit".into(), l.clone());
-            }
-            if let Some(m) = &st.model {
-                res.insert("model".into(), json!(m));
-            }
-            drop(st);
-            turn.put(&format!("res:{key}"), Value::Object(res), true);
-            let _ = tx.send(None);
-        }
+        "result" => on_result(turn, state, tx, &j),
         _ => {}
     }
+}
+
+/// The turn's answer: the result goes to the feed, and the CLI's input ends (it exits when done).
+fn on_result(turn: &Turn, state: &Mutex<State>, tx: &mpsc::UnboundedSender<Option<String>>, j: &Value) {
+    state.lock().expect("claude state").got_result = true;
+    if let Some(id) = j["session_id"].as_str() {
+        turn.set_agent_session_id(id);
+    }
+    let key = j.get("uuid").filter(|v| !v.is_null()).map(id_str).unwrap_or_else(|| now_ms().to_string());
+    let is_error = j["is_error"].as_bool().unwrap_or(false);
+    if is_error && let Some(text) = j["result"].as_str() {
+        turn.put(&format!("err:{key}"), json!({ "kind": "notice", "level": "error", "text": text }), true);
+    }
+    let st = state.lock().expect("claude state");
+    let mut res = Map::new();
+    res.insert("kind".into(), json!("result"));
+    res.insert("ok".into(), json!(!is_error));
+    if let Some(d) = j.get("duration_ms").filter(|v| !v.is_null()) {
+        res.insert("durationMs".into(), d.clone());
+    }
+    res.insert("billing".into(), json!(if st.api_key_source.as_deref() == Some("none") { "subscription" } else { "api" }));
+    if let Some(c) = j.get("total_cost_usd").filter(|v| !v.is_null()) {
+        res.insert("costUsd".into(), c.clone());
+    }
+    if let Some(l) = &st.limit {
+        res.insert("limit".into(), l.clone());
+    }
+    if let Some(m) = &st.model {
+        res.insert("model".into(), json!(m));
+    }
+    drop(st);
+    turn.put(&format!("res:{key}"), Value::Object(res), true);
+    let _ = tx.send(None);
 }
 
 /// Subscription limits: remembered for the Harness page, and the most utilized window goes

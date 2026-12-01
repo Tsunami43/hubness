@@ -1253,7 +1253,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hubness"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1261,6 +1261,7 @@ dependencies = [
  "hubness-core",
  "hubness-server",
  "hubness-tui",
+ "minisign-verify",
  "reqwest",
  "sha2 0.11.1",
  "tar",
@@ -1269,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "hubness-client"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1282,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "hubness-core"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1290,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "hubness-server"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1327,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "hubness-tui"
-version = "0.4.9"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1338,10 +1339,13 @@ dependencies = [
  "hubness-core",
  "pulldown-cmark",
  "ratatui",
+ "serde",
  "serde_json",
  "syntect",
  "tokio",
  "tui-term",
+ "two-face",
+ "unicode-width",
  "vt100",
 ]
 
@@ -1934,6 +1938,12 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "minisign-verify"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "871285dc19d8d0ebe0eef3d0e99a205f2a71363b122632cbbfa4a6c370a960ce"
 
 [[package]]
 name = "miniz_oxide"
@@ -3787,6 +3797,17 @@ dependencies = [
  "ratatui-core",
  "ratatui-widgets",
  "vt100",
+]
+
+[[package]]
+name = "two-face"
+version = "0.5.3+bat-0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8476eba391d01c32d3ef40325aa305a890d797aa57d906d14ac632479ceb22b5"
+dependencies = [
+ "serde",
+ "serde_derive",
+ "syntect",
 ]
 
 [[package]]

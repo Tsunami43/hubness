@@ -12,7 +12,7 @@ recoverInterruptedSessions();
 
 export { db, tx } from './connection.ts';
 export { cards } from './cards.ts';
-export { gitCredentialRows, secretRows, type GitCredentialRow } from './credentials.ts';
+export { gitBindingRows, gitLoginRows, secretRows, type GitBindingRow, type GitLoginRow, type GitOwner } from './credentials.ts';
 export { groups } from './groups.ts';
 export { DEFAULT_INSTRUCTIONS_KEY, SESSION_INSTRUCTIONS_KEY, kv } from './kv.ts';
 export { projectRuntime, projects } from './projects.ts';

@@ -127,6 +127,12 @@ pub fn clear_preview_logs(key: &str) {
     lock(&LOGS).remove(key);
 }
 
+/// Is the port one of `HUBNESS_PREVIEW_PORTS` (a proxy, never an app)?
+pub fn in_preview_range(port: u16) -> bool {
+    let (from, to) = range();
+    (from..=to).contains(&port)
+}
+
 pub fn preview_key_by_port(port: u16) -> Option<String> {
     lock(&PREVIEWS).iter().find(|(_, p)| p.port == port).map(|(k, _)| k.clone())
 }
@@ -381,6 +387,28 @@ async fn relay_html(mut parts: hyper::http::response::Parts, mut body: Incoming)
     Response::from_parts(parts, body)
 }
 
+/// A redirect the app built from the Host it was given (`localhost:<port>`) points at the app
+/// itself, which the browser can't reach (a phone, Tailscale, a container): keep only its path,
+/// so the browser stays on the preview's own origin, whatever that is (http, https behind Serve).
+pub fn preview_location(location: &str, host: &str, port: u16) -> String {
+    let lower = location.to_ascii_lowercase();
+    let Some(after) = ["http://", "https://", "//"].iter().find_map(|p| lower.starts_with(p).then(|| &location[p.len()..])) else {
+        return location.to_string();
+    };
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let (authority, rest) = (after[..end].to_ascii_lowercase(), &after[end..]);
+    let host = host.to_ascii_lowercase();
+    let own = if host.contains(':') { format!("[{host}]") } else { host };
+    let ours = ["localhost", "127.0.0.1", "[::1]", "0.0.0.0", own.as_str()]
+        .iter()
+        .any(|n| authority == format!("{n}:{port}") || (port == 80 && authority == *n));
+    if !ours {
+        return location.to_string();
+    }
+    // one leading slash: `//elsewhere` would be another site
+    format!("/{}", rest.trim_start_matches('/'))
+}
+
 async fn proxy(req: Request<Incoming>, own_port: u16, key: String, target: Target) -> Result<Response<Body>, std::convert::Infallible> {
     // preview ports are as reachable as the hub: the same sign-in (the browser's session
     // cookie), or the agents' browser with its pass for this port
@@ -444,7 +472,14 @@ async fn proxy(req: Request<Incoming>, own_port: u16, key: String, target: Targe
         let (parts, _) = res.into_parts();
         return Ok(Response::from_parts(parts, Body::empty()));
     }
-    let (parts, body) = res.into_parts();
+    let (mut parts, body) = res.into_parts();
+    // the app shares the hub's host (cookies ignore the port): it never sets the hub's cookies
+    crate::auth::strip_set_cookies(&mut parts.headers);
+    if let Some(loc) = header(&parts.headers, "location").map(|l| preview_location(l, &host, port))
+        && let Ok(v) = HeaderValue::from_str(&loc)
+    {
+        parts.headers.insert(hyper::header::LOCATION, v);
+    }
     let html = page
         && parts.status != StatusCode::NO_CONTENT
         && parts.status != StatusCode::NOT_MODIFIED
@@ -489,6 +524,34 @@ mod tests {
         assert_eq!(inject_point(b"<p>"), None);
         let once = inject_html(b"<head></head>");
         assert_eq!(inject_html(&once), once, "never twice");
+    }
+
+    #[test]
+    fn an_absolute_redirect_to_the_app_itself_keeps_only_its_path() {
+        for loc in [
+            "http://localhost:8000/items/",
+            "HTTP://LOCALHOST:8000/items/",
+            "http://127.0.0.1:8000/items/",
+            "//localhost:8000/items/",
+            "https://[::1]:8000/items/",
+            "http://0.0.0.0:8000/items/",
+        ] {
+            assert_eq!(preview_location(loc, "127.0.0.1", 8000), "/items/", "{loc}");
+        }
+        assert_eq!(preview_location("http://localhost:8000", "127.0.0.1", 8000), "/");
+        assert_eq!(preview_location("http://localhost:8000?next=1", "127.0.0.1", 8000), "/?next=1");
+        assert_eq!(
+            preview_location("http://localhost:8000//evil.example/x", "127.0.0.1", 8000),
+            "/evil.example/x",
+            "never protocol-relative"
+        );
+        assert_eq!(preview_location("http://172.17.0.2:8000/x", "172.17.0.2", 8000), "/x", "the container address");
+        assert_eq!(preview_location("http://localhost/x", "127.0.0.1", 80), "/x", "port 80 needs no port");
+        for loc in
+            ["http://localhost:9000/x", "https://example.com/login", "/items/", "items/", "http://user@localhost:8000/x", "mailto:a@b"]
+        {
+            assert_eq!(preview_location(loc, "127.0.0.1", 8000), loc, "{loc}");
+        }
     }
 
     #[test]
@@ -615,7 +678,14 @@ mod tests {
         let app_port = app(|head, mut s| async move {
             let body = head.replace("\r\n", "|");
             let _ = s
-                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: hubness_session=planted; Path=/api\r\nSet-Cookie: own=1\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
                 .await;
         })
         .await;
@@ -626,12 +696,15 @@ mod tests {
         assert_eq!(preview_key_by_port(port).as_deref(), Some("t:1"));
 
         let pass = crate::auth::preview_pass(port);
-        let cookies = format!("Cookie: a=1; hubness_session=SECRET-SESSION; hubness_preview={pass}; b=2\r\n");
+        let cookies = format!("Cookie: a=1; hubness_session=SECRET-SESSION; hubness_preview_{port}={pass}; b=2\r\n");
         let out = ask(port, &format!("GET /assets/app.js?x=1 HTTP/1.1\r\nHost: example\r\n{cookies}Connection: close\r\n\r\n")).await;
         assert!(out.contains("GET /assets/app.js?x=1 HTTP/1.1|"), "{out}");
         assert!(out.to_lowercase().contains(&format!("|host: localhost:{app_port}|")), "{out}");
         assert!(out.to_lowercase().contains("|cookie: a=1; b=2|"), "the app's own cookies go through: {out}");
         assert!(!out.contains("SECRET-SESSION") && !out.contains(&pass), "the hub's session and the preview pass do not: {out}");
+        // and back: the app's cookies reach the browser, a cookie of the hub's name does not
+        let head = out.split("\r\n\r\n").next().unwrap_or_default().to_lowercase();
+        assert!(head.contains("set-cookie: own=1") && !head.contains("planted"), "{out}");
 
         // the same on the way to a WebSocket (the handshake is forwarded as a request)
         let ws =

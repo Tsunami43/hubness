@@ -1,17 +1,16 @@
 #!/bin/sh
 # Install hubness: the `hubness` command (the hub with the web app inside, its management
-# commands and the terminal UI), or with --tui-only its client build (no server code).
+# commands and the terminal UI). One build for every machine: one that only uses hubs
+# elsewhere answers "n" to starting the hub (or passes --no-start).
 #
 #   curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/Tsunami43/hubness/main/install.sh | sh -s -- --tui-only
 #
 # Options (or environment variables):
-#   --tui-only            the client build, for a hub elsewhere           HUBNESS_TUI_ONLY=1
 #   --version X           a release instead of the latest one             HUBNESS_VERSION=X
 #   --dir DIR             where the binary goes (default ~/.local/bin)    HUBNESS_INSTALL_DIR=DIR
-#   --from-source         build with cargo (the full build needs Node.js) HUBNESS_FROM_SOURCE=1
+#   --from-source         build with cargo (and Node.js for the web app)  HUBNESS_FROM_SOURCE=1
 #   --data-dir DIR        start the hub service with this data folder
-#   --no-start            only install
+#   --no-start            only install (--tui-only, from when there was a client build, too)
 #   --uninstall           remove the binary and the service (data stays)
 #
 # Re-running it upgrades in place (so does `hubness update`). Pre-0.2 binaries (`hubcli`,
@@ -23,12 +22,20 @@ PNPM_VERSION="11.29.0"
 # Where releases live: $RELEASES/latest/download/VERSION and $RELEASES/download/v<version>/…
 RELEASES="${HUBNESS_RELEASE_URL:-https://github.com/$REPO/releases}"
 SOURCE_REPO="${HUBNESS_SOURCE_REPO:-https://github.com/$REPO}"
-# tests swap systemctl for a fake (the hubness binary honors the same variable)
+# The minisign key a release's SHA256SUMS is signed with (RELEASING.md). This script checks the
+# signature only when minisign is installed: without it a download is checked against the
+# checksum published next to it and nothing more. `hubness update` always checks the signature
+# (the same key is built into the binary).
+RELEASE_KEY="${HUBNESS_RELEASE_PUBKEY:-RWQ2A2s/FLFrSZ6Yve3Txl6ua8DSuOz2BtnqG+WzGZoUT2MKT50RsBHC}"
+# tests swap systemctl for a fake (the hubness binary honors the same variable), and minisign
+# The first release with a signed SHA256SUMS (FIRST_SIGNED in crates/core/src/version.rs): from
+# it on a release without its signature is not installed when minisign is here to check it.
+FIRST_SIGNED="0.5.0"
 SYSTEMCTL="${HUBNESS_SYSTEMCTL:-systemctl}"
+MINISIGN="${HUBNESS_MINISIGN:-minisign}"
 
 INSTALL_DIR="${HUBNESS_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${HUBNESS_VERSION:-}"
-TUI_ONLY="${HUBNESS_TUI_ONLY:-0}"
 FROM_SOURCE="${HUBNESS_FROM_SOURCE:-0}"
 DATA_DIR=""
 START=auto
@@ -56,15 +63,14 @@ Install hubness: the hubness command (hub with the web app inside, terminal UI, 
 
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- [options]
 
-  --tui-only      the client build (terminal UI, webapp) for a hub elsewhere
   --version X     a release instead of the latest one
   --dir DIR       where the binary goes (default ~/.local/bin)
-  --from-source   build with cargo (the full build also needs Node.js 24+)
+  --from-source   build with cargo (also needs Node.js 24+ for the web app)
   --data-dir DIR  where the hub keeps its data; starts the service without asking
-  --no-start      only install; don't offer to start the hub
+  --no-start      only install; don't offer to start the hub (to use hubs elsewhere)
   --uninstall     remove the binary and the service (data stays)
 
-Environment: HUBNESS_VERSION, HUBNESS_INSTALL_DIR, HUBNESS_TUI_ONLY=1, HUBNESS_FROM_SOURCE=1
+Environment: HUBNESS_VERSION, HUBNESS_INSTALL_DIR, HUBNESS_FROM_SOURCE=1
 (with HUBNESS_SOURCE_REF=<branch> to build another branch).
 USAGE
 }
@@ -72,7 +78,11 @@ USAGE
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --tui-only) TUI_ONLY=1 ;;
+      --tui-only)
+        # there is one build now (it has the TUI); for a hub elsewhere it just isn't started
+        warn "--tui-only is gone: hubness is one build with the TUI; installing it without starting a hub"
+        START=no
+        ;;
       --from-source) FROM_SOURCE=1 ;;
       --uninstall) ACTION=uninstall ;;
       --version)
@@ -107,7 +117,29 @@ parse_args() {
     shift
   done
   VERSION="${VERSION#v}"
-  if [ "$TUI_ONLY" = 1 ]; then FLAVOR=client; else FLAVOR=full; fi
+  check_version
+  if [ "${HUBNESS_TUI_ONLY:-0}" = 1 ]; then START=no; fi
+}
+
+# A version goes into URLs and file names: digits, letters, dots, dashes and a plus only.
+check_version() {
+  case "$VERSION" in
+    *[!0-9A-Za-z.+-]*) die "not a version: $VERSION (e.g. 0.5.0)" ;;
+  esac
+}
+
+# signed_release VERSION: is it FIRST_SIGNED or newer (a pre-release of FIRST_SIGNED came before it)?
+signed_release() {
+  awk -v v="$1" -v first="$FIRST_SIGNED" 'BEGIN {
+    pre = (v ~ /-/)
+    sub(/[-+].*/, "", v)
+    if (split(v, a, ".") != 3 || split(first, b, ".") != 3) exit 1
+    for (i = 1; i <= 3; i++) {
+      if (a[i] !~ /^[0-9]+$/) exit 1
+      if (a[i] + 0 != b[i] + 0) exit !(a[i] + 0 > b[i] + 0)
+    }
+    exit pre
+  }'
 }
 
 # ---------------------------------------------------------------- downloads
@@ -145,6 +177,31 @@ target_triple() {
   esac
 }
 
+# check_release DIR_URL FILE: $TMP/FILE matches its line of the release's SHA256SUMS, and
+# SHA256SUMS carries the release signature — checked only when minisign is installed. Releases
+# before FIRST_SIGNED have no signature; a later one without it is refused (with minisign).
+check_release() {
+  fetch "$1/SHA256SUMS" "$TMP/SHA256SUMS" || die "can't download the checksums $1/SHA256SUMS"
+  if ! have "$MINISIGN"; then
+    warn "minisign is not installed: the release signature is NOT checked. The download is only compared"
+    warn "with the checksum published next to it, which proves it arrived intact, not who made it."
+    warn "To check it: install minisign and run this again (or run: hubness update, which always checks)."
+  elif fetch "$1/SHA256SUMS.minisig" "$TMP/SHA256SUMS.minisig" 2>/dev/null; then
+    "$MINISIGN" -V -q -P "$RELEASE_KEY" -m "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" >/dev/null 2>&1 ||
+      die "the signature of SHA256SUMS doesn't match the hubness release key: not installing"
+    ok "signature verified"
+  elif signed_release "$VERSION"; then
+    die "hubness $VERSION has no signature ($1/SHA256SUMS.minisig): releases from $FIRST_SIGNED on are signed, not installing"
+  else
+    warn "hubness $VERSION is not signed (a release made before $FIRST_SIGNED): only its checksum is checked"
+  fi
+  want=$(awk -v f="$2" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")
+  [ -n "$want" ] || die "$2 is not listed in SHA256SUMS"
+  got=$(sha256_of "$TMP/$2")
+  [ "$want" = "$got" ] || die "checksum mismatch for $2 (expected $want, got $got)"
+  ok "checksum verified"
+}
+
 install_release() {
   target=$(target_triple)
   if [ -z "$VERSION" ]; then
@@ -155,17 +212,15 @@ install_release() {
     VERSION=$(tr -d ' \r\n' <"$TMP/VERSION")
     VERSION="${VERSION#v}"
     [ -n "$VERSION" ] || die "the release has an empty VERSION file"
+    check_version
   fi
-  name="hubness-$VERSION-$target-$FLAVOR"
+  # "-full": the name from when there was also a client build
+  name="hubness-$VERSION-$target-full"
   url="$RELEASES/download/v$VERSION/$name.tar.gz"
-  step "Downloading hubness $VERSION for $target ($FLAVOR build)"
+  step "Downloading hubness $VERSION for $target"
   fetch "$url" "$TMP/$name.tar.gz" || die "can't download $url
   (is $VERSION a released version? Or try --from-source)"
-  fetch "$url.sha256" "$TMP/$name.tar.gz.sha256" || die "can't download the checksum $url.sha256"
-  want=$(cut -d' ' -f1 <"$TMP/$name.tar.gz.sha256")
-  got=$(sha256_of "$TMP/$name.tar.gz")
-  [ "$want" = "$got" ] || die "checksum mismatch for $name.tar.gz (expected $want, got $got)"
-  ok "checksum verified"
+  check_release "$RELEASES/download/v$VERSION" "$name.tar.gz"
   tar -xzf "$TMP/$name.tar.gz" -C "$TMP"
   BUILT="$TMP/$name"
 }
@@ -178,26 +233,20 @@ install_source() {
   step "Fetching the source ($SOURCE_REPO, $ref)"
   git clone -q --depth 1 --branch "$ref" "$SOURCE_REPO" "$TMP/src" || die "can't clone $SOURCE_REPO at $ref"
   BUILT="$TMP/root/bin"
-  if [ "$FLAVOR" = full ]; then
-    have node || die "the full build embeds the web app, which needs Node.js 24+ to build (or use --tui-only)"
-    have npx || die "npx (from Node.js) is needed to run pnpm"
-    step "Building the web app (pnpm $PNPM_VERSION via npx)"
-    (cd "$TMP/src" && npx -y "pnpm@$PNPM_VERSION" install --frozen-lockfile --silent &&
-      npx -y "pnpm@$PNPM_VERSION" --filter @hubness/web run build >/dev/null) || die "the web build failed"
-    features="--features embed-web"
-  else
-    features="--no-default-features"
-  fi
-  step "Building hubness ($FLAVOR, cargo release; this takes a few minutes)"
-  # shellcheck disable=SC2086 # $features is two words on purpose
-  cargo install --quiet --locked $features --root "$TMP/root" --path "$TMP/src/crates/hubness" || die "cargo failed to build hubness"
+  have node || die "hubness embeds the web app, which needs Node.js 24+ to build"
+  have npx || die "npx (from Node.js) is needed to run pnpm"
+  step "Building the web app (pnpm $PNPM_VERSION via npx)"
+  (cd "$TMP/src" && npx -y "pnpm@$PNPM_VERSION" install --frozen-lockfile --silent &&
+    npx -y "pnpm@$PNPM_VERSION" --filter @hubness/web run build >/dev/null) || die "the web build failed"
+  step "Building hubness (cargo release; this takes a few minutes)"
+  cargo install --quiet --locked --features embed-web --root "$TMP/root" --path "$TMP/src/crates/hubness" || die "cargo failed to build hubness"
 }
 
 # ---------------------------------------------------------------- install / uninstall
 
 do_install() {
   upgraded=0
-  if [ "$FLAVOR" = full ] && [ -x "$INSTALL_DIR/hubness" ]; then upgraded=1; fi
+  if [ -x "$INSTALL_DIR/hubness" ]; then upgraded=1; fi
   check_old
   if [ "$FROM_SOURCE" = 1 ]; then install_source; else install_release; fi
   mkdir -p "$INSTALL_DIR"
@@ -224,11 +273,7 @@ do_install() {
       say ""
     fi
   fi
-  if [ "$FLAVOR" = client ]; then
-    say "${B}Next:${N}"
-    say "  hubness tui                 ${D}asks for the hub's address on the first run${N}"
-    say "  hubness webapp --url ADDR   ${D}open the hub's web app in the browser${N}"
-  elif [ "$MIGRATED" = 1 ]; then
+  if [ "$MIGRATED" = 1 ]; then
     :
   elif [ "$upgraded" = 1 ]; then
     if service_active; then
@@ -240,8 +285,8 @@ do_install() {
   elif ! setup_hub; then
     say "${B}Next:${N}"
     say "  hubness server start        ${D}run the hub in the background (http://127.0.0.1:8787)${N}"
-    say "  hubness user add <name>     ${D}an account: needed to reach the hub from elsewhere${N}"
-    say "  hubness tui                 ${D}terminal UI (or: hubness webapp)${N}"
+    say "  hubness user add <name>     ${D}the hub's account (or create it at the first visit)${N}"
+    say "  hubness tui                 ${D}terminal UI, for this hub or one elsewhere (or: hubness webapp)${N}"
   fi
 }
 
@@ -266,14 +311,10 @@ check_old() {
 migrate_old() {
   for b in hubcli hubtui; do
     [ -e "$INSTALL_DIR/$b" ] || continue
-    if [ "$b" = hubcli ] && [ "$OLD_SERVICE" = 1 ] && [ "$FLAVOR" = client ]; then
-      warn "kept $INSTALL_DIR/hubcli: the hub service still runs it and the client build has no server"
-      continue
-    fi
     rm -f "${INSTALL_DIR:?}/${b:?}"
     ok "removed the old $INSTALL_DIR/$b (hubness replaces it)"
   done
-  [ "$OLD_SERVICE" = 1 ] && [ "$FLAVOR" = full ] || return 0
+  [ "$OLD_SERVICE" = 1 ] || return 0
   MIGRATED=1
   if [ "$OLD_ACTIVE" = 1 ]; then
     step "Moving the running hub service from hubcli to hubness"
@@ -308,7 +349,7 @@ setup_hub() {
   if [ -z "$DATA_DIR" ]; then
     has_tty || return 1 # no terminal (CI, provisioning): pass --data-dir to start
     say ""
-    ask "Start the hub now as a background service?" "Y/n"
+    ask "Run a hub on this machine (a background service)? No: only use hubs elsewhere (hubness tui)" "Y/n"
     case "$answer" in [nN]*) return 1 ;; esac
     # shellcheck disable=SC2088 # shown to the user as typed; expanded just below
     ask "Where should the hub keep its data (database, logs, keys)?" "~/.local/share/hubness"
@@ -321,7 +362,8 @@ setup_hub() {
   esac
   step "Starting the hub (data: $DATA_DIR)"
   "$hub" server start --data-dir "$DATA_DIR" </dev/null || return 1
-  if has_tty && [ -z "$("$hub" user list 2>/dev/null)" ]; then
+  # `user show` prints the account on stdout, and nothing there when the hub has none
+  if has_tty && [ -z "$("$hub" user show 2>/dev/null)" ]; then
     ask "Create an account now? Username, empty to skip" ""
     if [ -n "$answer" ]; then
       "$hub" user add "$answer" </dev/tty || warn "no account created: run hubness user add $answer"
@@ -335,7 +377,7 @@ setup_hub() {
 }
 
 do_uninstall() {
-  # the full build (or a pre-0.2 hubcli) removes the service; the client build has none
+  # hubness (or a pre-0.2 hubcli) removes the service; an old client build has none
   for b in hubness hubcli; do
     if [ -x "$INSTALL_DIR/$b" ] && "$INSTALL_DIR/$b" server uninstall </dev/null 2>/dev/null; then break; fi
   done

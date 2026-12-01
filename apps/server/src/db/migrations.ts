@@ -285,6 +285,85 @@ ALTER TABLE git_credentials ADD COLUMN avatar_type TEXT NOT NULL DEFAULT '';
 `);
 }
 
+/**
+ * v9 — several git logins per host. A login is its own row (`git_logins`, the secret still
+ * encrypted with the host as its context, so rows of v8 move over as they are); one of a host's
+ * logins is its default, and a project or group may pick another one per host
+ * (`git_login_bindings`, `agents` — the agent's own git in that project may use it too).
+ */
+export function gitLogins(db: DatabaseSync) {
+  db.exec(`
+CREATE TABLE IF NOT EXISTS git_logins (
+  id TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  secret TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  author_name TEXT NOT NULL DEFAULT '',
+  author_email TEXT NOT NULL DEFAULT '',
+  check_status TEXT NOT NULL DEFAULT '',
+  checked_at TEXT,
+  check_error TEXT NOT NULL DEFAULT '',
+  account TEXT NOT NULL DEFAULT '',
+  avatar BLOB,
+  avatar_type TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_logins_default ON git_logins(host) WHERE is_default = 1;
+INSERT INTO git_logins (id, host, username, kind, secret, is_default, check_status, checked_at, check_error, account, avatar, avatar_type, created_at, updated_at)
+  SELECT lower(hex(randomblob(16))), host, username, kind, secret, 1, check_status, checked_at, check_error, account, avatar, avatar_type, updated_at, updated_at
+  FROM git_credentials;
+DROP TABLE git_credentials;
+CREATE TABLE IF NOT EXISTS git_login_bindings (
+  login_id TEXT NOT NULL REFERENCES git_logins(id) ON DELETE CASCADE,
+  host TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  agents INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_project ON git_login_bindings(project_id, host) WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS git_login_bindings_group ON git_login_bindings(group_id, host) WHERE group_id IS NOT NULL;
+`);
+}
+
+/**
+ * v10 — MCP servers the hub keeps for projects and groups (Grafana for one project): the
+ * definition with its variables and headers encrypted (secrets.ts, the server and the name as
+ * the context), attached to projects and groups with a note on what it is for there. The
+ * hub hands them to agent sessions there for each turn; they are not written to the agents'
+ * own configs.
+ */
+export function projectMcpServers(db: DatabaseSync) {
+  db.exec(`
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  transport TEXT NOT NULL,
+  command TEXT NOT NULL DEFAULT '',
+  args TEXT NOT NULL DEFAULT '[]',
+  url TEXT NOT NULL DEFAULT '',
+  env TEXT NOT NULL DEFAULT '{}',
+  headers TEXT NOT NULL DEFAULT '{}',
+  description TEXT NOT NULL DEFAULT '',
+  catalog TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_bindings (
+  server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  group_id TEXT REFERENCES project_groups(id) ON DELETE CASCADE,
+  note TEXT NOT NULL DEFAULT '',
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS mcp_bindings_project ON mcp_bindings(project_id);
+CREATE INDEX IF NOT EXISTS mcp_bindings_group ON mcp_bindings(group_id);
+`);
+}
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'baseline schema', up: baseline },
   { version: 2, name: 'legacy groups (projects.kind = group) → project_groups', up: migrateLegacyGroups },
@@ -294,12 +373,22 @@ export const MIGRATIONS: Migration[] = [
   { version: 6, name: 'SSH connections and their project / group bindings', up: sshConnections },
   { version: 7, name: 'one account: the first one stays', up: singleAccount },
   { version: 8, name: 'git logins: the last check and the account picture', up: gitLoginChecks },
+  { version: 9, name: 'several git logins per host and their project / group bindings', up: gitLogins },
+  { version: 10, name: 'MCP servers kept by the hub and their project / group bindings', up: projectMcpServers },
 ];
+
+/** Shared with the Rust server word for word (`db/migrations.rs`). */
+export const newerDatabase = (at: number, known: number) =>
+  `The database is at schema version ${at}, newer than this hubness knows (${known}): a newer hubness has used this data folder. Update hubness, or start it with another data folder.`;
 
 export const schemaVersion = (db: DatabaseSync) => Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
 
 /** Bring the database up to the latest version. Returns the migrations applied. */
 export function migrate(db: DatabaseSync, list: Migration[] = MIGRATIONS): Migration[] {
+  // a newer hubness (either server) has used this file: its new columns would break our inserts
+  const known = Math.max(0, ...list.map((m) => m.version));
+  const at = schemaVersion(db);
+  if (at > known) throw new Error(newerDatabase(at, known));
   const applied: Migration[] = [];
   for (const m of [...list].sort((a, b) => a.version - b.version)) {
     if (m.version <= schemaVersion(db)) continue;

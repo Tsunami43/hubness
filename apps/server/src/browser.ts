@@ -13,13 +13,14 @@
  * helper) as the user. The browser closes after BROWSER_IDLE_MS without use.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, statSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import type { BrowserRequest, BrowserResult, PreviewLog } from '@hubness/shared';
 import { childEnv, config } from './config.ts';
 import { HttpError } from './errors.ts';
+import { which } from './proc.ts';
 import { AGENT_UA_MARK, previewKeyByPort, previewLogs } from './preview.ts';
 
 const BROWSER_IDLE_MS = 10 * 60_000;
@@ -32,12 +33,11 @@ const CANDIDATES = ['chromium', 'chromium-browser', 'google-chrome', 'google-chr
 export function findChrome(): string | null {
   const env = process.env.HUBNESS_CHROME;
   if (env) return env;
-  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean))
-    for (const name of CANDIDATES) {
-      try {
-        if (statSync(join(dir, name)).isFile()) return join(dir, name);
-      } catch {}
-    }
+  // PATH order first, then the order of the candidates
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    const found = CANDIDATES.map((name) => which(name, dir)).find(Boolean);
+    if (found) return found;
+  }
   return null;
 }
 
@@ -511,9 +511,6 @@ export async function closeSessionBrowser(hubSession: string) {
   pages.delete(hubSession);
   await chrome?.cdp.send('Target.closeTarget', { targetId: p.targetId }).catch(() => {});
 }
-
-/** How many pages the agents have open (tests). */
-export const openPages = () => pages.size;
 
 export function shutdownBrowser() {
   pages.clear();

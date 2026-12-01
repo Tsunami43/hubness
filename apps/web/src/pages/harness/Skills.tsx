@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { Eye, GitBranch, Plus, Trash2 } from 'lucide-react';
 import type { AgentKind, SkillAgentInfo, SkillContent, SkillImportPreview, SkillRow, SkillsResponse } from '@hubness/shared';
 import { api } from '../../lib/api';
-import { useApi } from '../../lib/query';
+import { useAction, useApi } from '../../lib/query';
+import { fmtSize } from '../../lib/format';
 import { AgentIcon } from '../../components/AgentIcon';
 import { ScopeBadge } from '../../components/HarnessExtensions';
 import { confirmDialog } from '../../components/Confirm';
@@ -226,7 +227,7 @@ function SkillViewer({ target, project, onClose }: { target: { name: string; age
               {shown.files.map((f) => (
                 <li key={f.path} className="flex gap-3">
                   <span className="min-w-0 flex-1 truncate">{f.path}</span>
-                  <span>{f.size < 1024 ? `${f.size} B` : `${(f.size / 1024).toFixed(1)} KB`}</span>
+                  <span>{fmtSize(f.size)}</span>
                 </li>
               ))}
             </ul>
@@ -272,21 +273,11 @@ function NewSkill({ agents, project, onDone }: { agents: SkillAgentInfo[]; proje
   const [description, setDescription] = useState('');
   const [body, setBody] = useState('');
   const [picked, setPicked] = useState<AgentKind[]>(agents.filter((a) => a.supported).map((a) => a.kind));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async () => {
-    setError(null);
-    setBusy(true);
-    try {
-      const kinds = picked.filter((k) => agents.find((a) => a.kind === k)?.supported);
-      const r = await withReplace((replace) => api.skillCreate({ name: name.trim(), description, body, agents: kinds, replace }, project));
-      if (r) onDone(r);
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { run: submit, busy, error } = useAction(async () => {
+    const kinds = picked.filter((k) => agents.find((a) => a.kind === k)?.supported);
+    const r = await withReplace((replace) => api.skillCreate({ name: name.trim(), description, body, agents: kinds, replace }, project));
+    if (r) onDone(r);
+  });
   return (
     <form
       className="space-y-3"
@@ -318,34 +309,21 @@ function ImportSkills({ agents, project, onDone }: { agents: SkillAgentInfo[]; p
   const [preview, setPreview] = useState<SkillImportPreview | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const [picked, setPicked] = useState<AgentKind[]>(agents.filter((a) => a.supported).map((a) => a.kind));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const lookUp = async () => {
-    setError(null);
-    setBusy(true);
-    try {
+  // looking the repository up and importing from it share one busy flag and one error line
+  const { run: act, busy, error } = useAction((fn: () => Promise<void>) => fn());
+  const lookUp = () =>
+    act(async () => {
       const r = await api.skillImportPreview(url.trim());
       setPreview(r);
       setChosen([]);
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const run = async () => {
+    });
+  const run = () => {
     if (!preview) return;
-    setError(null);
-    setBusy(true);
-    try {
+    return act(async () => {
       const kinds = picked.filter((k) => agents.find((a) => a.kind === k)?.supported);
       const r = await withReplace((replace) => api.skillImport({ id: preview.id, skills: chosen, agents: kinds, replace }, project));
       if (r) onDone(r);
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
   if (!preview)
     return (

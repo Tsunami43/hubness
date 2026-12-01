@@ -190,7 +190,7 @@ impl Screen for Services {
             ("s", Some(u)) if u["scope"] == "user" => self.act(&u, "start", ctx),
             ("S", Some(u)) if u["scope"] == "user" => {
                 let name = s(&u["name"], "").to_string();
-                ctx.confirm(&format!("stop:{name}"), "Stop", format!("Stop {name}?"), true);
+                ctx.confirm(format!("stop:{name}"), "Stop", format!("Stop {name}?"), true);
             }
             ("a", Some(u)) => self.ask_about(&u, ctx),
             _ => {}

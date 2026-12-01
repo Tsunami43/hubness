@@ -48,6 +48,7 @@ pub fn api() -> Router<AppState> {
         .merge(crate::environments::routes())
         .merge(crate::voice::routes())
         .merge(crate::ssh::routes())
+        .merge(crate::project_mcp::routes())
         .fallback(|| async { HttpError::not_found("Not found") })
 }
 
@@ -121,8 +122,16 @@ struct CloneBody {
     url: String,
     name: Option<String>,
     group_id: Option<String>,
+    /// Absent — the host's default; null — no login; a login id — that one (kept by the project).
+    #[serde(default, deserialize_with = "present")]
+    login_id: Option<Option<String>>,
     #[serde(flatten)]
     size: crate::runs::TermSize,
+}
+
+/// A field that may be given as null: `Some(None)`, unlike a missing one (`None`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 async fn clone_project(
@@ -136,7 +145,8 @@ async fn clone_project(
     if b.name.as_ref().is_some_and(|n| n.encode_utf16().count() > 200) {
         return Err(HttpError::bad_request("name: at most 200 characters"));
     }
-    let job = catalog::clone_repo(&s, &b.url, b.name.as_deref(), b.group_id.as_deref(), &b.size)?;
+    let login = b.login_id.as_ref().map(|l| l.as_deref());
+    let job = catalog::clone_repo(&s, &b.url, b.name.as_deref(), b.group_id.as_deref(), login, &b.size)?;
     Ok((axum::http::StatusCode::CREATED, Json(job)))
 }
 
@@ -146,6 +156,7 @@ async fn clone_project(
 async fn delete_project(State(s): State<AppState>, Path(id): Path<String>, Query(q): Q) -> ApiResult<Json<Value>> {
     let with_files = q.get("files").map(String::as_str) == Some("1");
     let is_active = |sid: &str| s.runtime.is_active(sid);
+    let mut sessions: Vec<String> = vec![];
     let dir = s
         .with(|db, cfg| {
             let p = catalog::assert_removable(db, &id, &is_active)?;
@@ -157,30 +168,44 @@ async fn delete_project(State(s): State<AppState>, Path(id): Path<String>, Query
             }
             // stop its Run commands, shells and previews
             crate::runs::stop_project_processes(db, &id)?;
-            // agents that only linger after their answer (background tasks) go with the project
-            for x in crate::db::sessions::list(
+            sessions = crate::db::sessions::list(
                 db,
                 crate::db::sessions::Filter { project_id: Some(&id), archived: crate::db::sessions::Archived::All, ..Default::default() },
-            )? {
-                s.runtime.stop(&x.id);
-            }
+            )?
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
             Ok(dir)
         })?
         .0;
+    // agents that only linger after their answer (background tasks) go with the project (stopped
+    // without the database lock: an agent's reader may be waiting for it)
+    for sid in &sessions {
+        s.runtime.stop(sid);
+    }
     // the container is removed off the async threads
     let pid = id.clone();
     let _ = tokio::task::spawn_blocking(move || crate::environments::stop_container(&pid)).await;
     // a repository folder can be large: delete it off the async threads, without the database
     if let Some(d) = dir.clone() {
+        // a compose stop reads its file from the folder: let it end before the folder goes
+        crate::runs::compose_stops_done(None, Some(&id)).await;
         let _ = crate::http::blocking(move || {
             std::fs::remove_dir_all(&d).map_err(|e| HttpError::new(500, format!("Could not delete {}: {e}", d.display())))
         })
         .await?;
     }
-    s.with(|db, cfg| {
+    let done = s.with(|db, cfg| {
         catalog::remove_project(db, cfg, &id, &is_active)?;
         Ok(json!({ "ok": true, "deleted": dir.as_ref().map(|d| crate::paths::to_string(d)) }))
-    })
+    });
+    if done.is_ok() {
+        // the sessions went with the project: so does their raw agent output
+        for sid in &sessions {
+            crate::runtime::remove_session_log(s.config(), sid);
+        }
+    }
+    done
 }
 
 // ---------- settings ----------
@@ -262,16 +287,21 @@ async fn group_context(State(s): State<AppState>, Path(id): Path<String>) -> Api
 }
 
 async fn delete_group(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    s.with(|db, cfg| {
+    let mut lingering = vec![];
+    let done = s.with(|db, cfg| {
         // read before the group's sessions are gone; agents lingering after their answer go with it
-        let lingering = crate::db::sessions::list(
+        let sessions = crate::db::sessions::list(
             db,
             crate::db::sessions::Filter { group_id: Some(&id), archived: crate::db::sessions::Archived::All, ..Default::default() },
         )?;
         catalog::delete_group(db, cfg, &id, &|sid| s.runtime.is_active(sid))?;
-        for x in lingering {
-            s.runtime.stop(&x.id);
-        }
+        lingering = sessions;
         Ok(json!({ "ok": true }))
-    })
+    });
+    // (stopped without the database lock: an agent's reader may be waiting for it)
+    for x in lingering {
+        s.runtime.stop(&x.id);
+        crate::runtime::remove_session_log(s.config(), &x.id);
+    }
+    done
 }

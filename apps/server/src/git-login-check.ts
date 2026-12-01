@@ -8,17 +8,17 @@
  * other host the known APIs are tried in turn: GitLab, Gitea / Forgejo, GitHub Enterprise.
  * The Rust server does the same in `git_login_check.rs`.
  */
-import type { GitCredentialInfo, GitCredentialKind } from '@hubness/shared';
-import { gitCredentialRows, type GitCheckResult } from './db/credentials.ts';
+import type { GitLoginInfo, GitLoginKind } from '@hubness/shared';
+import { gitLoginRows, type GitCheckResult } from './db/credentials.ts';
 import { HttpError } from './errors.ts';
-import { listGitCredentials, normalizeHost, secretOf } from './git-auth.ts';
+import { gitLoginInfo, gitLoginOr404, secretOf } from './git-auth.ts';
 
 const TIMEOUT_MS = 8000;
 const MAX_AVATAR = 512 * 1024;
 
 export interface Login {
   username: string;
-  kind: GitCredentialKind;
+  kind: GitLoginKind;
   secret: string;
 }
 
@@ -62,15 +62,41 @@ export function probes(host: string, l: Login): Probe[] {
   return [gitlab, gitea, github(`${apiRoot(host)}/api/v3`)];
 }
 
-/** The account in a "who am I" answer: its name on the host and its picture. */
-export function account(api: Probe['api'], body: unknown): { name: string; avatarUrl: string } | null {
+/**
+ * The account in a "who am I" answer: its name on the host, its picture, and the commit author
+ * it suggests (its display name and e-mail; on GitHub the private no-reply address when the
+ * e-mail is hidden).
+ */
+export function account(api: Probe['api'], body: unknown, host = ''): { name: string; avatarUrl: string; author: { name: string; email: string } } | null {
   if (!body || typeof body !== 'object') return null;
   const b = body as Record<string, any>;
-  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
   const name = api === 'gitlab' ? str(b.username) : api === 'bitbucket' ? str(b.username) || str(b.nickname) || str(b.display_name) : str(b.login) || str(b.username);
   if (!name) return null;
-  return { name: name.slice(0, 200), avatarUrl: api === 'bitbucket' ? str(b.links?.avatar?.href) : str(b.avatar_url) };
+  let authorName = '';
+  let authorEmail = '';
+  if (api === 'github') {
+    authorName = str(b.name);
+    const id = typeof b.id === 'number' ? b.id : null;
+    authorEmail = str(b.email) || (id !== null && host ? `${id}+${name}@users.noreply.${host}` : '');
+  } else if (api === 'gitlab') {
+    authorName = str(b.name);
+    authorEmail = str(b.commit_email) || str(b.public_email) || str(b.email);
+  } else if (api === 'gitea') {
+    authorName = str(b.full_name);
+    authorEmail = str(b.email);
+  } else authorName = str(b.display_name);
+  const one = (v: string, max: number) => (/[\r\n\0]/.test(v) ? '' : cut(v, max));
+  const email = one(authorEmail, 254);
+  return {
+    name: cut(name, 200),
+    avatarUrl: api === 'bitbucket' ? str(b.links?.avatar?.href) : str(b.avatar_url),
+    author: { name: one(authorName || name, 200), email: /^[^\s@<>]+@[^\s@<>]+$/.test(email) ? email : '' },
+  };
 }
+
+/** At most `max` characters, never half of one (a surrogate pair stays whole). */
+const cut = (v: string, max: number) => Array.from(v).slice(0, max).join('');
 
 async function get(url: string, headers: Record<string, string>): Promise<Response> {
   return fetch(url, { headers: { 'user-agent': 'hubness', ...headers }, redirect: 'follow', signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -88,7 +114,9 @@ async function avatar(host: string, probe: Probe, raw: string): Promise<{ type: 
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   // the login goes with the request only to the host that just accepted it — never to a
   // picture server (avatars.githubusercontent.com, gravatar)
-  const own = apiHostOf(url) === apiHostOf(new URL(probe.url)) || apiHostOf(url) === host;
+  // … and never over plain http when the API itself was asked over https
+  const safe = url.protocol === 'https:' || url.protocol === new URL(probe.url).protocol;
+  const own = safe && (apiHostOf(url) === apiHostOf(new URL(probe.url)) || apiHostOf(url) === host);
   try {
     const res = await get(url.href, own ? probe.headers : {});
     const type = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
@@ -118,9 +146,9 @@ export async function checkLogin(host: string, l: Login): Promise<GitCheckResult
       continue;
     }
     if (!res.ok) continue;
-    const who = account(probe.api, await res.json().catch(() => null));
+    const who = account(probe.api, await res.json().catch(() => null), host);
     if (!who) continue;
-    return { status: 'ok', error: '', account: who.name, avatar: who.avatarUrl ? await avatar(host, probe, who.avatarUrl) : null };
+    return { status: 'ok', error: '', account: who.name, avatar: who.avatarUrl ? await avatar(host, probe, who.avatarUrl) : null, author: who.author };
   }
   // a refusal keeps the picture: it is still that account, it only has to sign in again
   if (refused) {
@@ -132,24 +160,21 @@ export async function checkLogin(host: string, l: Login): Promise<GitCheckResult
   return { status: 'unknown', error: `${host} has no API hubness knows: the login is checked by the first fetch or push.`, account: '' };
 }
 
-/** `POST /git-credentials/:host/check`: check the stored login and remember the answer. */
-export async function checkGitCredential(hostInput: string): Promise<GitCredentialInfo[]> {
-  const host = normalizeHost(hostInput);
-  const row = host ? gitCredentialRows.list().find((r) => r.host === host) : undefined;
-  if (!host || !row) throw new HttpError(404, 'No login for this host');
+/** `POST /git-logins/:id/check`: check the stored login and remember the answer. */
+export async function checkGitLogin(id: string): Promise<GitLoginInfo> {
+  const row = gitLoginOr404(id);
   const secret = secretOf(row);
   if (secret === null) throw new HttpError(409, 'The stored login can’t be decrypted (the secret key changed): save it again');
-  const result = await checkLogin(host, { username: row.username, kind: row.kind as GitCredentialKind, secret });
+  const result = await checkLogin(row.host, { username: row.username, kind: row.kind as GitLoginKind, secret });
   // the login may have been replaced or removed while the host was thinking
-  const now = gitCredentialRows.list().find((r) => r.host === host);
-  if (now && now.updatedAt === row.updatedAt) gitCredentialRows.checked(host, result);
-  return listGitCredentials();
+  const now = gitLoginRows.get(id);
+  if (now && now.updatedAt === row.updatedAt) gitLoginRows.checked(id, result);
+  return gitLoginInfo(id);
 }
 
-/** `GET /git-credentials/:host/avatar`. */
-export function gitCredentialAvatar(hostInput: string): { type: string; data: Uint8Array } {
-  const host = normalizeHost(hostInput);
-  const a = host ? gitCredentialRows.avatar(host) : null;
+/** `GET /git-logins/:id/avatar`. */
+export function gitLoginAvatar(id: string): { type: string; data: Uint8Array } {
+  const a = gitLoginRows.avatar(id);
   if (!a) throw new HttpError(404, 'No picture');
   return a;
 }
