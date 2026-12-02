@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
 ### Changed
 
 - A host no longer has a default git login. A login is used only where it was picked: by the
