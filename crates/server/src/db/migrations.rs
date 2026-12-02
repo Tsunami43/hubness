@@ -24,6 +24,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 8, name: "git logins: the last check and the account picture", up: git_login_checks },
     Migration { version: 9, name: "several git logins per host and their project / group bindings", up: git_logins },
     Migration { version: 10, name: "MCP servers kept by the hub and their project / group bindings", up: project_mcp_servers },
+    Migration { version: 11, name: "git logins: no default login", up: no_default_git_login },
 ];
 
 const BASELINE_SQL: &str = r#"
@@ -390,6 +391,17 @@ CREATE INDEX IF NOT EXISTS mcp_bindings_group ON mcp_bindings(group_id);
     )
 }
 
+/// v11 — a host has no default login any more: a login is used only where a project or a group
+/// picked it. Projects that relied on the default are left without a login.
+fn no_default_git_login(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "
+DROP INDEX IF EXISTS git_logins_default;
+ALTER TABLE git_logins DROP COLUMN is_default;
+",
+    )
+}
+
 pub fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
@@ -435,21 +447,21 @@ mod tests {
         migrate(&db, MIGRATIONS).unwrap();
         db.execute_batch("PRAGMA user_version = 99").unwrap();
         let err = migrate(&db, MIGRATIONS).unwrap_err().to_string();
-        assert!(err.contains("schema version 99, newer than this hubness knows (10)"), "{err}");
+        assert!(err.contains("schema version 99, newer than this hubness knows (11)"), "{err}");
         assert_eq!(schema_version(&db).unwrap(), 99, "left as it is");
     }
 
     #[test]
     fn fresh_database_reaches_the_latest_version_once() {
         let db = Connection::open_in_memory().unwrap();
-        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        assert_eq!(schema_version(&db).unwrap(), 10);
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(schema_version(&db).unwrap(), 11);
         assert!(migrate(&db, MIGRATIONS).unwrap().is_empty());
         assert!(has_column(&db, "sessions", "archived_at").unwrap());
     }
 
     #[test]
-    fn git_logins_of_v8_become_their_hosts_defaults() {
+    fn git_logins_of_v8_move_over_and_lose_the_default() {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db, &MIGRATIONS[..8]).unwrap();
         db.execute_batch(
@@ -457,14 +469,13 @@ mod tests {
                ('github.com', 'me', 'token', 'v1:x', '2026-01-01T00:00:00Z', 'octo');",
         )
         .unwrap();
-        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![9, 10]);
-        let row: (String, String, i64, String, String) = db
-            .query_row("SELECT id, host, is_default, account, created_at FROM git_logins", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
+        assert_eq!(migrate(&db, MIGRATIONS).unwrap(), vec![9, 10, 11]);
+        assert!(!has_column(&db, "git_logins", "is_default").unwrap());
+        let row: (String, String, String, String) = db
+            .query_row("SELECT id, host, account, created_at FROM git_logins", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap();
         assert_eq!(row.0.len(), 32);
-        assert_eq!((row.1.as_str(), row.2, row.3.as_str(), row.4.as_str()), ("github.com", 1, "octo", "2026-01-01T00:00:00Z"));
+        assert_eq!((row.1.as_str(), row.2.as_str(), row.3.as_str()), ("github.com", "octo", "2026-01-01T00:00:00Z"));
         assert!(db.prepare("SELECT 1 FROM git_credentials").is_err(), "the old table is gone");
     }
 

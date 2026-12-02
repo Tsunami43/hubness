@@ -29,7 +29,6 @@ export interface GitLoginRow {
   username: string;
   kind: string;
   secret: string;
-  isDefault: boolean;
   authorName: string;
   authorEmail: string;
   createdAt: string;
@@ -53,7 +52,7 @@ export interface GitCheckResult {
 }
 
 const LOGIN_COLS =
-  'id, host, name, username, kind, secret, is_default, author_name, author_email, created_at, updated_at, check_status, checked_at, check_error, account, avatar IS NOT NULL AS has_avatar';
+  'id, host, name, username, kind, secret, author_name, author_email, created_at, updated_at, check_status, checked_at, check_error, account, avatar IS NOT NULL AS has_avatar';
 
 const toLogin = (r: Record<string, unknown>): GitLoginRow => ({
   id: r.id as string,
@@ -62,7 +61,6 @@ const toLogin = (r: Record<string, unknown>): GitLoginRow => ({
   username: r.username as string,
   kind: r.kind as string,
   secret: r.secret as string,
-  isDefault: Boolean(r.is_default),
   authorName: r.author_name as string,
   authorEmail: r.author_email as string,
   createdAt: r.created_at as string,
@@ -81,16 +79,12 @@ const toLogin = (r: Record<string, unknown>): GitLoginRow => ({
 const authorClearedKey = (id: string) => `git-login.author-cleared.${id}`;
 
 export const gitLoginRows = {
-  /** By host, the default first, then in the order they were added. */
+  /** By host, in the order they were added. */
   list(): GitLoginRow[] {
-    return db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins ORDER BY host, is_default DESC, created_at, id`).all().map(toLogin);
+    return db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins ORDER BY host, created_at, id`).all().map(toLogin);
   },
   get(id: string): GitLoginRow | null {
     const r = db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins WHERE id = ?`).get(id);
-    return r ? toLogin(r) : null;
-  },
-  defaultOf(host: string): GitLoginRow | null {
-    const r = db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins WHERE host = ? AND is_default = 1`).get(host);
     return r ? toLogin(r) : null;
   },
   insert(r: { id: string; host: string; name: string; username: string; kind: string; secret: string; authorName: string; authorEmail: string }) {
@@ -113,17 +107,6 @@ export const gitLoginRows = {
     db.prepare(
       "UPDATE git_logins SET username = ?, kind = ?, secret = ?, updated_at = ?, check_status = '', checked_at = NULL, check_error = '', account = '', avatar = NULL, avatar_type = '' WHERE id = ?",
     ).run(username, kind, secret, now(), id);
-  },
-  /** Make it the host's default (the previous one stops being it). */
-  makeDefault(id: string, host: string) {
-    db.prepare('UPDATE git_logins SET is_default = 0 WHERE host = ? AND id != ?').run(host, id);
-    db.prepare('UPDATE git_logins SET is_default = 1 WHERE id = ?').run(id);
-  },
-  /** A host with logins always has a default: the oldest one when none is. */
-  ensureDefault(host: string) {
-    if (gitLoginRows.defaultOf(host)) return;
-    const r = db.prepare('SELECT id FROM git_logins WHERE host = ? ORDER BY created_at, id LIMIT 1').get(host) as { id: string } | undefined;
-    if (r) db.prepare('UPDATE git_logins SET is_default = 1 WHERE id = ?').run(r.id);
   },
   delete(id: string) {
     db.prepare('DELETE FROM git_logins WHERE id = ?').run(id);

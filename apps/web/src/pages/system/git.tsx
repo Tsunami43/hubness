@@ -49,7 +49,7 @@ function Status({ c, checking }: { c: GitLoginInfo; checking: boolean }) {
 
 /**
  * System → Git access: logins for git over HTTPS, by host (secrets are never shown). A host may
- * have several; its default serves the projects that have not picked one (project → Git access).
+ * have several; a project or a group uses the one it picked (project → Git access), else none.
  */
 export function GitSection() {
   const [list, setList] = useState<GitLoginInfo[] | null>(null);
@@ -93,12 +93,6 @@ export function GitSection() {
     api.deleteGitLogin(c.id).then(setList, (e) => setError((e as Error).message));
   };
 
-  const makeDefault = (c: GitLoginInfo) => {
-    setError(null);
-    // the previous default of the host changes too: the whole list
-    api.updateGitLogin(c.id, { isDefault: true }).then(() => void reload(), (e) => setError((e as Error).message));
-  };
-
   /** A saved login is checked at once when its secret changed: its state and picture show without another click. */
   const saved = (l: GitLoginInfo) => {
     const before = list?.find((x) => x.id === l.id);
@@ -137,7 +131,6 @@ export function GitSection() {
                     <div className="min-w-0 flex-1">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="truncate text-sm font-medium">{loginLabel(c)}</span>
-                        {own.length > 1 && c.isDefault ? <span className="shrink-0 border border-accent/40 px-1.5 text-[11px] text-accent">{t('gitauth.default')}</span> : null}
                       </div>
                       <div className="truncate text-xs text-muted">
                         <span className="font-mono">{c.username}</span> · {c.kind === 'token' ? t('gitauth.kindToken') : t('gitauth.kindPassword')}
@@ -148,11 +141,6 @@ export function GitSection() {
                       </div>
                     </div>
                     <div className="flex items-center gap-1">
-                      {!c.isDefault ? (
-                        <Button size="sm" variant="ghost" onClick={() => makeDefault(c)}>
-                          {t('gitauth.makeDefault')}
-                        </Button>
-                      ) : null}
                       <IconButton label={t('gitauth.check')} className="size-8" disabled={checking.has(c.id)} onClick={() => void check(c.id)}>
                         <RefreshCw className={`size-3.5 ${checking.has(c.id) ? 'animate-spin' : ''}`} />
                       </IconButton>

@@ -1717,7 +1717,7 @@ test('group context preview refreshes repository info', async () => {
   await call('DELETE', `/groups/${g.id}`);
 });
 
-test('git logins: several per host, one of them the default; the secret never leaves the server', async () => {
+test('git logins: several per host, none of them a default; the secret never leaves the server', async () => {
   assert.deepEqual((await call('GET', '/git-logins')).json, []);
   const body = { host: 'GitLab.Example.com', username: ' me ', kind: 'token', secret: 'glpat-s3cr3t' };
   assert.equal((await call('POST', '/git-logins', { ...body, host: 'bad_host' })).status, 400);
@@ -1740,7 +1740,6 @@ test('git logins: several per host, one of them the default; the secret never le
       name: '',
       username: 'me',
       kind: 'token',
-      isDefault: true,
       authorName: '',
       authorEmail: '',
       createdAt: undefined,
@@ -1759,12 +1758,12 @@ test('git logins: several per host, one of them the default; the secret never le
   assert.deepEqual((await call('GET', `/git-logins/${c.id}`)).json, c);
   assert.equal((await call('GET', '/git-logins/missing')).status, 404);
 
-  // a second login for the same host: not the default unless asked
+  // a second login for the same host; no login is a host's default (`isDefault` is gone)
   const work = (await call('POST', '/git-logins', { host: 'gitlab.example.com', name: ' Work ', username: 'me-work', kind: 'password', secret: 'pw', authorName: 'Me At Work', authorEmail: 'me@work.example' })).json;
-  assert.deepEqual([work.name, work.isDefault, work.authorName, work.authorEmail], ['Work', false, 'Me At Work', 'me@work.example']);
+  assert.deepEqual([work.name, 'isDefault' in work, work.authorName, work.authorEmail], ['Work', false, 'Me At Work', 'me@work.example']);
   const cb = (await call('POST', '/git-logins', { host: 'codeberg.org', username: 'u', kind: 'password', secret: 'pw' })).json;
   const listed = (await call('GET', '/git-logins')).json;
-  assert.deepEqual(listed.map((x: any) => [x.host, x.username, x.isDefault]), [['codeberg.org', 'u', true], ['gitlab.example.com', 'me', true], ['gitlab.example.com', 'me-work', false]]);
+  assert.deepEqual(listed.map((x: any) => [x.host, x.username, 'isDefault' in x]), [['codeberg.org', 'u', false], ['gitlab.example.com', 'me', false], ['gitlab.example.com', 'me-work', false]]);
   assert.ok(!JSON.stringify(listed).includes('s3cr3t') && !JSON.stringify(listed).includes('"pw"'));
 
   // name and author change without the secret; the check stays. Another username or kind needs it.
@@ -1774,17 +1773,16 @@ test('git logins: several per host, one of them the default; the secret never le
   assert.equal((await call('PATCH', `/git-logins/${c.id}`, { username: 'other' })).status, 400, 'a new username needs its secret');
   assert.equal((await call('PATCH', `/git-logins/${c.id}`, { kind: 'password' })).status, 400);
   assert.equal((await call('PATCH', `/git-logins/${c.id}`, { host: 'github.com' })).status, 400, 'the host never changes');
-  assert.equal((await call('PATCH', `/git-logins/${c.id}`, { isDefault: false })).status, 400, 'a host keeps a default');
   assert.equal((await call('PATCH', '/git-logins/missing', { name: 'x' })).status, 404);
   const relogged = (await call('PATCH', `/git-logins/${c.id}`, { username: 'other', secret: 'glpat-2' })).json;
   assert.equal(relogged.username, 'other');
   assert.notEqual(relogged.updatedAt, c.updatedAt);
 
-  // the default moves to another login of the host; deleting it hands it on
-  assert.equal((await call('PATCH', `/git-logins/${work.id}`, { isDefault: true })).json.isDefault, true);
-  assert.equal((await call('GET', `/git-logins/${c.id}`)).json.isDefault, false);
+  // a request of an older client that still names a default is taken, the mark is not
+  const marked = await call('PATCH', `/git-logins/${work.id}`, { name: 'Work', isDefault: true });
+  assert.deepEqual([marked.status, 'isDefault' in marked.json], [200, false]);
   const left = (await call('DELETE', `/git-logins/${work.id}`)).json;
-  assert.deepEqual(left.map((x: any) => [x.username, x.isDefault]), [['u', true], ['other', true]]);
+  assert.deepEqual(left.map((x: any) => x.username), ['u', 'other']);
   assert.equal((await call('DELETE', '/git-logins/missing')).status, 200, 'nothing to delete');
   await call('DELETE', `/git-logins/${c.id}`);
   assert.deepEqual((await call('DELETE', `/git-logins/${cb.id}`)).json, []);
@@ -1915,7 +1913,7 @@ async function waitForProject(path: string): Promise<any> {
   throw new Error(`no project at ${path}`);
 }
 
-test('git logins of projects and groups: per host, the project’s own → its group’s → the default; the author follows', async () => {
+test('git logins of projects and groups: per host, the project’s own → its group’s → none; the author follows', async () => {
   const project = (await call('POST', '/projects/new-repo', { name: 'login-pick' })).json;
   sh(project.path, 'remote', 'add', 'origin', 'https://github.com/acme/app.git');
   sh(project.path, 'remote', 'add', 'mirror', 'git@gitlab.com:acme/app.git');
@@ -1929,8 +1927,8 @@ test('git logins of projects and groups: per host, the project’s own → its g
     assert.deepEqual((await call('GET', url)).json, {
       bindings: [],
       effective: [
-        { host: 'github.com', loginId: home.id, agents: false, source: 'default', groupId: null },
-        { host: 'gitlab.com', loginId: lab.id, agents: false, source: 'default', groupId: null },
+        { host: 'github.com', loginId: null, agents: false, source: 'none', groupId: null },
+        { host: 'gitlab.com', loginId: null, agents: false, source: 'none', groupId: null },
       ],
     });
     assert.equal((await call('GET', '/projects/missing/git-logins')).status, 404);
@@ -1944,7 +1942,7 @@ test('git logins of projects and groups: per host, the project’s own → its g
     assert.deepEqual(g.json.bindings, [{ host: 'github.com', loginId: work.id, agents: true }]);
     assert.deepEqual(g.json.effective, [
       { host: 'github.com', loginId: work.id, agents: true, source: 'group', groupId: group.id },
-      { host: 'gitlab.com', loginId: lab.id, agents: false, source: 'default', groupId: null },
+      { host: 'gitlab.com', loginId: null, agents: false, source: 'none', groupId: null },
     ]);
     assert.deepEqual((await call('GET', url)).json.effective[0], { host: 'github.com', loginId: work.id, agents: true, source: 'group', groupId: group.id });
     // its author signs the commits of the repository from now on
@@ -1958,15 +1956,15 @@ test('git logins of projects and groups: per host, the project’s own → its g
     // a login without an author: the author the hub wrote for the other login is taken back
     assert.equal(localConfig(project.path, '^(user|hubness)[.]'), '');
 
-    // a deleted login leaves its bindings: back to the group's, then the default
+    // a deleted login leaves its bindings: back to the group's, then none (the host's other login is not taken)
     await call('DELETE', `/git-logins/${home.id}`);
     assert.deepEqual((await call('GET', url)).json.bindings, []);
     assert.equal((await call('GET', url)).json.effective[0].source, 'group');
     await call('DELETE', `/git-logins/${work.id}`);
     assert.deepEqual((await call('GET', url)).json.effective, [
-      { host: 'gitlab.com', loginId: lab.id, agents: false, source: 'default', groupId: null },
       { host: 'github.com', loginId: null, agents: false, source: 'none', groupId: null },
-    ].sort((a, b) => a.host.localeCompare(b.host)));
+      { host: 'gitlab.com', loginId: null, agents: false, source: 'none', groupId: null },
+    ]);
     assert.equal((await call('GET', '/groups/missing/git-logins')).status, 404);
   } finally {
     for (const l of (await call('GET', '/git-logins')).json) await call('DELETE', `/git-logins/${l.id}`);
@@ -1995,9 +1993,10 @@ test('clone with a chosen git login: it clones, it stays the project’s login, 
     assert.equal((await call('POST', '/projects/clone', { url: remote, loginId: 'missing' })).status, 404);
     assert.equal((await call('POST', '/projects/clone', { url: remote, loginId: other.id })).status, 400, 'a login of another host');
 
-    // without a choice the host's default goes: refused
-    const refused = await call('POST', '/projects/clone', { url: remote, name: 'team-default' });
-    assert.equal((await readJob(refused.json.id, undefined, 30_000)).exit?.code !== 0, true);
+    // without a choice no login goes, though the host has two: git asks in the terminal
+    const asked = await call('POST', '/projects/clone', { url: remote, name: 'team-nobody' });
+    assert.match((await readJob(asked.json.id, /Username for/, 30_000)).output, /Username for 'http:\/\/127\.0\.0\.1/);
+    await call('POST', `/jobs/${asked.json.id}/kill`, undefined);
 
     const job = await call('POST', '/projects/clone', { url: remote, name: 'team-alice', loginId: right.id, cols: 100, rows: 30 });
     assert.equal(job.status, 201);
@@ -2012,7 +2011,7 @@ test('clone with a chosen git login: it clones, it stays the project’s login, 
     for (let i = 0; i < 100 && !readFileSync(join(project.path, '.git/config'), 'utf8').includes('Alice Doe <alice@example.com>'); i++) await new Promise((r) => setTimeout(r, 20));
     assert.equal(sh(project.path, 'config', '--local', 'user.email'), 'alice@example.com');
 
-    // the Git panel commits as the login's author and pushes with the project's login, not the default
+    // the Git panel commits as the login's author and pushes with the project's login
     writeFileSync(join(project.path, 'b.txt'), 'b\n');
     const committed = await call('POST', `/projects/${project.id}/git/commit`, { message: 'second', all: true });
     assert.equal(committed.json.ok, true, committed.json.output);
@@ -2020,10 +2019,14 @@ test('clone with a chosen git login: it clones, it stays the project’s login, 
     const pushed = await call('POST', `/projects/${project.id}/git/push`, {});
     assert.equal(pushed.json.ok, true, pushed.json.output);
     assert.equal(sh(join(root, 'team.git'), 'log', '-1', '--format=%s', 'main'), 'second');
-    // the project's own login gone: the default (refused) — said so
-    await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [] });
+    // another login of the host picked: that one goes (refused) — said so
+    await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [{ loginId: wrong.id }] });
     const denied = await call('POST', `/projects/${project.id}/git/fetch`, {});
     assert.deepEqual([denied.json.ok, denied.json.auth], [false, { host: '127.0.0.1', protocol: 'https', reason: 'rejected' }]);
+    // the project's own login gone: none at all, the host's logins stay unused
+    await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [] });
+    const none = await call('POST', `/projects/${project.id}/git/fetch`, {});
+    assert.deepEqual([none.json.ok, none.json.auth], [false, { host: '127.0.0.1', protocol: 'https', reason: 'missing' }]);
     await call('DELETE', `/git-logins/${wrong.id}`);
   } finally {
     server.close();
@@ -2044,16 +2047,18 @@ test('git logins in a turn: only a binding marked for agents reaches the agent, 
   };
   const login = (await call('POST', '/git-logins', { host: 'gitlab.com', username: 'bot', kind: 'token', secret: 'glpat-agent', authorName: 'Bot', authorEmail: 'bot@acme.example' })).json;
   try {
-    // the host's default is the hub's, not the agent's
+    // a login nobody picked for the project: neither the agent's nor the author's
     await turn();
     assert.equal(lastEnv().HUB_GIT_PASS_0, undefined);
     assert.ok(!readFileSync(join(tmp, 'claude-last-env'), 'utf8').includes('glpat-agent'));
-    // the author is written before the agent starts
-    assert.equal(sh(project.path, 'config', '--local', 'user.name'), 'Bot');
+    assert.equal(localConfig(project.path, '^(user|hubness)[.]'), '');
 
     await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [{ loginId: login.id, agents: false }] });
     await turn();
     assert.equal(lastEnv().HUB_GIT_PASS_0, undefined, 'bound, but not for agents');
+    assert.ok(!readFileSync(join(tmp, 'claude-last-env'), 'utf8').includes('glpat-agent'));
+    // the author is written before the agent starts
+    assert.equal(sh(project.path, 'config', '--local', 'user.name'), 'Bot');
 
     await call('PUT', `/projects/${project.id}/git-logins`, { bindings: [{ loginId: login.id, agents: true }] });
     await turn();
@@ -3261,7 +3266,7 @@ test('git logins: sign-in with the GitHub CLI saves its token and drops its conf
   assert.match(args, /--insecure-storage/, 'the token stays out of the system keyring');
   assert.match(args, /--git-protocol ssh --skip-ssh-key/, 'gh keeps away from the git config');
   const list = (await call('GET', '/git-logins')).json;
-  assert.deepEqual(list.map((c: any) => [c.host, c.username, c.kind, c.isDefault]), [['github.com', 'octocat', 'token', true]]);
+  assert.deepEqual(list.map((c: any) => [c.host, c.username, c.kind]), [['github.com', 'octocat', 'token']]);
   assert.ok(!existsSync(join(tmp, 'data', 'gh', 'config')), 'the throwaway gh config is removed');
   assert.ok(!output.includes('gho_fake'), 'the token never shows in the output');
   // the same account again renews its login instead of adding one

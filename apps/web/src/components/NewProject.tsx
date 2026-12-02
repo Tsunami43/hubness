@@ -11,7 +11,7 @@ import { useHubSettings } from '../lib/hubSettings';
 import { Button, ErrorLine, Field, inputCls, Sheet, Spinner } from './ui';
 import { Select } from './Select';
 import { GitLoginSheet, hostOf } from './GitLogin';
-import { cloneLogin, loginLabel, loginsOf } from '../lib/gitLogins';
+import { loginLabel, loginsOf } from '../lib/gitLogins';
 
 /** The clone's login picker: no login at all. */
 const NO_LOGIN = '-';
@@ -51,8 +51,8 @@ export function NewProject({
   const urlHost = /^(https?:\/\/|[\w.-]+@|ssh:\/\/)/i.test(url.trim()) ? hostOf(url) : '';
   const hostLogins = urlHost ? loginsOf(logins, urlHost) : [];
   const https = /^https?:\/\//i.test(url.trim());
-  // the person's pick for this host, else the host's default
-  const loginId = loginPick?.host === urlHost ? loginPick.id : (cloneLogin(logins, urlHost) ?? NO_LOGIN);
+  // the person's pick for this host, else none: a login is used only where it was picked
+  const loginId = loginPick?.host === urlHost ? loginPick.id : NO_LOGIN;
   const folder = (name.trim() || (mode === 'clone' ? derived : '')) || '…';
 
   useEffect(() => {
@@ -140,7 +140,7 @@ export function NewProject({
                     label={t('projects.cloneAs')}
                     className="w-full"
                     options={[
-                      ...hostLogins.map((l) => ({ value: l.id, label: `${loginLabel(l)} · ${l.username}${l.isDefault && hostLogins.length > 1 ? ` (${t('gitauth.default')})` : ''}` })),
+                      ...hostLogins.map((l) => ({ value: l.id, label: `${loginLabel(l)} · ${l.username}` })),
                       { value: NO_LOGIN, label: t('projects.cloneNoLogin') },
                     ]}
                     onChange={(v) => setLoginPick({ host: urlHost, id: v })}

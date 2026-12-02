@@ -122,7 +122,7 @@ struct CloneBody {
     url: String,
     name: Option<String>,
     group_id: Option<String>,
-    /// Absent — the host's default; null — no login; a login id — that one (kept by the project).
+    /// Absent or null — no login; a login id — that one (kept by the project).
     #[serde(default, deserialize_with = "present")]
     login_id: Option<Option<String>>,
     #[serde(flatten)]

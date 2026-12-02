@@ -66,36 +66,41 @@ test('a database from a newer hubness is refused, not half-used', () => {
   assert.equal(schemaVersion(db), 99, 'left as it is');
 });
 
-test('v9: the single login of each host (v8) becomes that host’s default login, as it was', () => {
+test('v9 → v11: the single login of each host (v8) becomes a login of its own; no login is a default', () => {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
   migrate(db, MIGRATIONS.filter((m) => m.version <= 8));
   const add = db.prepare('INSERT INTO git_credentials (host, username, kind, secret, updated_at, check_status, checked_at, check_error, account, avatar, avatar_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   add.run('github.com', 'me', 'token', 'v1:aaa', '2026-01-01T00:00:00.000Z', 'ok', '2026-01-02T00:00:00.000Z', '', 'octocat', new Uint8Array([1, 2, 3]), 'image/png');
   add.run('git.example.com', 'alice', 'password', 'v1:bbb', '2026-02-01T00:00:00.000Z', '', null, '', '', null, '');
-  assert.deepEqual(migrate(db).map((m) => m.version), MIGRATIONS.filter((m) => m.version > 8).map((m) => m.version));
+  migrate(db, MIGRATIONS.filter((m) => m.version <= 10));
+  assert.deepEqual(db.prepare('SELECT is_default FROM git_logins ORDER BY host').all().map((r) => r.is_default), [1, 1], 'v9 marked them as defaults');
+  assert.deepEqual(migrate(db).map((m) => m.version), MIGRATIONS.filter((m) => m.version > 10).map((m) => m.version));
 
   const rows = db.prepare('SELECT * FROM git_logins ORDER BY host').all();
   assert.deepEqual(
-    rows.map((r) => [r.host, r.username, r.kind, r.secret, r.is_default, r.name, r.author_name, r.author_email, r.check_status, r.checked_at, r.account, r.avatar_type, r.created_at, r.updated_at]),
+    rows.map((r) => [r.host, r.username, r.kind, r.secret, r.name, r.author_name, r.author_email, r.check_status, r.checked_at, r.account, r.avatar_type, r.created_at, r.updated_at]),
     [
-      ['git.example.com', 'alice', 'password', 'v1:bbb', 1, '', '', '', '', null, '', '', '2026-02-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'],
-      ['github.com', 'me', 'token', 'v1:aaa', 1, '', '', '', 'ok', '2026-01-02T00:00:00.000Z', 'octocat', 'image/png', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
+      ['git.example.com', 'alice', 'password', 'v1:bbb', '', '', '', '', null, '', '', '2026-02-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'],
+      ['github.com', 'me', 'token', 'v1:aaa', '', '', '', 'ok', '2026-01-02T00:00:00.000Z', 'octocat', 'image/png', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
     ],
   );
   assert.deepEqual([...(rows[1]!.avatar as Uint8Array)], [1, 2, 3]);
   assert.ok(rows.every((r) => /^[0-9a-f]{32}$/.test(r.id as string)) && rows[0]!.id !== rows[1]!.id, 'each login got its own id');
   assert.throws(() => db.prepare('SELECT 1 FROM git_credentials').get(), /no such table/);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM git_login_bindings').get()?.n, 0);
-  // one default per host, and a binding goes with its login
-  assert.throws(() => db.prepare("INSERT INTO git_logins (id, host, username, kind, secret, is_default, created_at, updated_at) VALUES ('x', 'github.com', 'b', 'token', 's', 1, 't', 't')").run(), /UNIQUE/);
+  // v11: the default mark is gone (the logins stay, nothing is bound for the projects that relied on it)
+  assert.ok(!db.prepare('PRAGMA table_info(git_logins)').all().some((c) => c.name === 'is_default'));
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'git_logins_default'").get()?.n, 0);
+  db.prepare("INSERT INTO git_logins (id, host, username, kind, secret, created_at, updated_at) VALUES ('x', 'github.com', 'b', 'token', 's', 't', 't')").run();
+  // a binding goes with its login
   db.exec("INSERT INTO projects (id, name, path, created_at, updated_at) VALUES ('p1', 'p', '/r/p', 't', 't')");
   db.prepare("INSERT INTO git_login_bindings (login_id, host, project_id, agents) VALUES (?, 'github.com', 'p1', 1)").run(rows[1]!.id as string);
   db.prepare('DELETE FROM git_logins WHERE id = ?').run(rows[1]!.id as string);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM git_login_bindings').get()?.n, 0);
 });
 
-test('the Rust server’s v9 and v10 are the same SQL, statement for statement', () => {
+test('the Rust server’s v9, v10 and v11 are the same SQL, statement for statement', () => {
   const rs = readFileSync(join(import.meta.dirname, '../../../crates/server/src/db/migrations.rs'), 'utf8');
   const ts = readFileSync(join(import.meta.dirname, '../src/db/migrations.ts'), 'utf8');
   const sql = (text: string, from: string, to: string) =>

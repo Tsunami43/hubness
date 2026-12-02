@@ -1,9 +1,8 @@
 //! Git logins — a port of `git-auth.ts` and `git-credential-helper.ts`.
 //!
-//! Several logins (token or login + password over https) per host. One of a host's logins is
-//! its default; a project or a group may pick another one for a host (its binding), and the
-//! login a project uses for a host is: the project's own → one of its groups' → the host's
-//! default → none. The hub's own git runs (fetch / pull / push from the Git panel, clone) get
+//! Several logins (token or login + password over https) per host. A login is used only where
+//! it was picked: a project or a group binds one to a host, and the login a project uses for a
+//! host is: the project's own → one of its groups' → none. The hub's own git runs (fetch / pull / push from the Git panel, clone) get
 //! it through our credential helper (`hubness git-credential-helper`) via the environment of
 //! that one git process — never via argv. An agent gets a project's login only when its
 //! binding says so (`agents`), and then only for that host (`agent_git_access`). The secret
@@ -64,7 +63,6 @@ pub(crate) struct Row {
     pub username: String,
     pub kind: String,
     pub secret: String,
-    pub is_default: bool,
     pub author_name: String,
     pub author_email: String,
     pub created_at: String,
@@ -77,7 +75,7 @@ pub(crate) struct Row {
     has_avatar: bool,
 }
 
-const COLS: &str = "id, host, name, username, kind, secret, is_default, author_name, author_email, created_at, updated_at, check_status, checked_at, check_error, account, avatar IS NOT NULL";
+const COLS: &str = "id, host, name, username, kind, secret, author_name, author_email, created_at, updated_at, check_status, checked_at, check_error, account, avatar IS NOT NULL";
 
 fn to_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -87,31 +85,26 @@ fn to_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         username: r.get(3)?,
         kind: r.get(4)?,
         secret: r.get(5)?,
-        is_default: r.get(6)?,
-        author_name: r.get(7)?,
-        author_email: r.get(8)?,
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
-        check_status: r.get(11)?,
-        checked_at: r.get(12)?,
-        check_error: r.get(13)?,
-        account: r.get(14)?,
-        has_avatar: r.get(15)?,
+        author_name: r.get(6)?,
+        author_email: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        check_status: r.get(10)?,
+        checked_at: r.get(11)?,
+        check_error: r.get(12)?,
+        account: r.get(13)?,
+        has_avatar: r.get(14)?,
     })
 }
 
-/// By host, the default first, then in the order they were added.
+/// By host, in the order they were added.
 pub(crate) fn rows(db: &Connection) -> rusqlite::Result<Vec<Row>> {
-    let mut st = db.prepare(&format!("SELECT {COLS} FROM git_logins ORDER BY host, is_default DESC, created_at, id"))?;
+    let mut st = db.prepare(&format!("SELECT {COLS} FROM git_logins ORDER BY host, created_at, id"))?;
     st.query_map([], to_row)?.collect()
 }
 
 pub(crate) fn get(db: &Connection, id: &str) -> rusqlite::Result<Option<Row>> {
     db.query_row(&format!("SELECT {COLS} FROM git_logins WHERE id = ?"), [id], to_row).optional()
-}
-
-fn default_of(db: &Connection, host: &str) -> rusqlite::Result<Option<Row>> {
-    db.query_row(&format!("SELECT {COLS} FROM git_logins WHERE host = ? AND is_default = 1"), [host], to_row).optional()
 }
 
 pub(crate) fn login_or_404(db: &Connection, id: &str) -> ApiResult<Row> {
@@ -134,7 +127,6 @@ fn info(r: Row) -> GitLoginInfo {
         host: r.host,
         name: r.name,
         username: r.username,
-        is_default: r.is_default,
         author_name: r.author_name,
         author_email: r.author_email,
         created_at: r.created_at,
@@ -221,27 +213,7 @@ fn set_author_cleared(db: &Connection, id: &str, cleared: bool) -> rusqlite::Res
     Ok(())
 }
 
-/// Make it the host's default (the previous one stops being it).
-fn make_default(db: &Connection, id: &str, host: &str) -> rusqlite::Result<()> {
-    db.execute("UPDATE git_logins SET is_default = 0 WHERE host = ? AND id != ?", (host, id))?;
-    db.execute("UPDATE git_logins SET is_default = 1 WHERE id = ?", [id])?;
-    Ok(())
-}
-
-/// A host with logins always has a default: the oldest one when none is.
-fn ensure_default(db: &Connection, host: &str) -> rusqlite::Result<()> {
-    if default_of(db, host)?.is_some() {
-        return Ok(());
-    }
-    let first: Option<String> =
-        db.query_row("SELECT id FROM git_logins WHERE host = ? ORDER BY created_at, id LIMIT 1", [host], |r| r.get(0)).optional()?;
-    if let Some(id) = first {
-        db.execute("UPDATE git_logins SET is_default = 1 WHERE id = ?", [id])?;
-    }
-    Ok(())
-}
-
-/// `POST /git-logins`: a host's first login becomes its default.
+/// `POST /git-logins`: a new login is used nowhere until a project or a group picks it.
 pub fn create(db: &Connection, data_dir: &Path, b: &GitLoginInput) -> ApiResult<GitLoginInfo> {
     let host = normalize_host(b.host.as_deref().unwrap_or(""))
         .ok_or_else(|| HttpError::bad_request("Host: a domain name like gitlab.example.com"))?;
@@ -259,10 +231,6 @@ pub fn create(db: &Connection, data_dir: &Path, b: &GitLoginInput) -> ApiResult<
             "INSERT INTO git_logins (id, host, name, username, kind, secret, author_name, author_email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![id, host, name, username, kind.as_str(), blob, author_name, author_email, t, t],
         )?;
-        if b.is_default == Some(true) {
-            make_default(db, &id, &host)?;
-        }
-        ensure_default(db, &host)?;
         Ok(())
     })?;
     login_info(db, &id)
@@ -285,9 +253,6 @@ pub fn update(db: &Connection, data_dir: &Path, id: &str, b: &GitLoginInput) -> 
     let username = if b.username.is_some() { username_of(b.username.as_deref())? } else { row.username.clone() };
     let changed = b.secret.is_some() || kind.as_str() != row.kind || username != row.username;
     let secret = if changed { Some(secret_in(b.secret.as_deref(), kind)?) } else { None };
-    if b.is_default == Some(false) && row.is_default {
-        return Err(HttpError::bad_request("A host keeps a default login: make another one the default"));
-    }
     let blob = match &secret {
         Some(s) => Some(secrets::encrypt(&secrets::keys(data_dir)?, NS, &row.host, s)?),
         None => None,
@@ -310,21 +275,17 @@ pub fn update(db: &Connection, data_dir: &Path, id: &str, b: &GitLoginInput) -> 
                 rusqlite::params![username, kind.as_str(), blob, now(), id],
             )?;
         }
-        if b.is_default == Some(true) {
-            make_default(db, id, &row.host)?;
-        }
         Ok(())
     })?;
     login_info(db, id)
 }
 
-/// `DELETE /git-logins/:id`: its bindings go with it; another login of the host becomes the default.
+/// `DELETE /git-logins/:id`: its bindings go with it.
 pub fn delete(db: &Connection, id: &str) -> ApiResult<Vec<GitLoginInfo>> {
-    if let Some(row) = get(db, id)? {
+    if get(db, id)?.is_some() {
         crate::db::tx(db, || -> ApiResult<()> {
             db.execute("DELETE FROM git_logins WHERE id = ?", [id])?;
             db.execute("DELETE FROM kv WHERE key = ?", [author_cleared_key(id)])?;
-            ensure_default(db, &row.host)?;
             Ok(())
         })?;
     }
@@ -384,7 +345,7 @@ pub(crate) struct Resolved {
     pub group_id: Option<String>,
 }
 
-/// The login of an owner for a host: the project's own → one of its groups' → the host's default.
+/// The login of an owner for a host: the project's own → one of its groups' → none.
 pub(crate) fn resolve_login(db: &Connection, owner: Option<Owner>, host: &str) -> rusqlite::Result<Resolved> {
     if let Some(o) = owner {
         let own = bindings_of(db, o)?.into_iter().find(|b| b.host == host);
@@ -403,10 +364,7 @@ pub(crate) fn resolve_login(db: &Connection, owner: Option<Owner>, host: &str) -
             return Ok(Resolved { login: Some(login), agents: b.agents, source, group_id: b.group_id });
         }
     }
-    Ok(match default_of(db, host)? {
-        Some(d) => Resolved { login: Some(d), agents: false, source: GitLoginSource::Default, group_id: None },
-        None => Resolved { login: None, agents: false, source: GitLoginSource::None, group_id: None },
-    })
+    Ok(Resolved { login: None, agents: false, source: GitLoginSource::None, group_id: None })
 }
 
 /// `GET /projects/:id/git-logins` and the group's: the bindings and, per host, what is used.
@@ -495,8 +453,8 @@ pub struct GitAuth {
     pub env: Vec<(String, String)>,
 }
 
-/// Which logins a git run uses: the owner's (see `resolve_login`, `None` — the hosts'
-/// defaults), or exactly one login for its host / none at all (a clone with a chosen login).
+/// Which logins a git run uses: the owner's (see `resolve_login`, `None` — no login), or
+/// exactly one login for its host / none at all (a clone with a chosen login).
 pub(crate) enum Pick<'a> {
     Owner(Option<Owner<'a>>),
     Login(Option<&'a Row>),
@@ -661,7 +619,7 @@ static KEY_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.~%
 pub fn agent_git_access(db: &Connection, data_dir: &Path, owners: &[Owner]) -> ApiResult<AgentAccess> {
     let allowed = |o: Owner, host: &str| -> rusqlite::Result<Option<Row>> {
         let r = resolve_login(db, Some(o), host)?;
-        Ok(r.login.filter(|_| r.agents && r.source != GitLoginSource::Default))
+        Ok(r.login.filter(|_| r.agents))
     };
     let mut picked: Vec<(String, Row)> = vec![];
     for o in owners {
@@ -873,7 +831,6 @@ struct LoginBody {
     secret: Option<String>,
     author_name: Option<String>,
     author_email: Option<String>,
-    is_default: Option<bool>,
 }
 
 impl LoginBody {
@@ -894,7 +851,6 @@ impl LoginBody {
             secret: self.secret,
             author_name: self.author_name,
             author_email: self.author_email,
-            is_default: self.is_default,
         })
     }
 }
@@ -1324,6 +1280,58 @@ mod tests {
                 "credential.https://git.example.com:8443/acme/docs.git.helper",
             ]
         );
+    }
+
+    #[test]
+    fn a_login_is_used_only_where_it_was_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        crate::db::init(&db).unwrap();
+        let login = |username: &str| {
+            let b = GitLoginInput {
+                host: Some("github.com".into()),
+                username: Some(username.into()),
+                kind: Some(GitLoginKind::Token),
+                secret: Some(format!("tok-{username}")),
+                ..Default::default()
+            };
+            create(&db, tmp.path(), &b).unwrap().id
+        };
+        let (first, second) = (login("first"), login("second"));
+        assert_eq!(list(&db).unwrap().iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), [&first, &second], "in the order they were added");
+        for p in ["p", "q"] {
+            db.execute(
+                "INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, 't', 't')",
+                (p, p, format!("/r/{p}")),
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO project_groups (id, name, created_at, updated_at) VALUES ('g', 'G', 't', 't')", []).unwrap();
+        db.execute("INSERT INTO group_members (group_id, project_id) VALUES ('g', 'q')", []).unwrap();
+        let urls = ["https://github.com/acme/api.git".to_string()];
+
+        // the host has logins, nobody picked one: no login, with a project and without
+        for owner in [None, Some(Owner::Project("p")), Some(Owner::Project("q")), Some(Owner::Group("g"))] {
+            let r = resolve_login(&db, owner, "github.com").unwrap();
+            assert!(r.login.is_none() && !r.agents && r.source == GitLoginSource::None && r.group_id.is_none());
+            assert!(git_auth_for(&db, tmp.path(), &urls, Pick::Owner(owner)).unwrap().args.is_empty());
+        }
+        let of = logins_of(&db, Owner::Project("p"), &["github.com".to_string()]).unwrap();
+        assert_eq!(of.effective.len(), 1);
+        assert_eq!((of.effective[0].login_id.as_deref(), of.effective[0].source), (None, GitLoginSource::None));
+
+        // the project's own, and the group's for its members
+        bind_login(&db, "p", &second).unwrap();
+        set_bindings(&db, Owner::Group("g"), &[BindingInput { login_id: first.clone(), agents: None }]).unwrap();
+        let r = resolve_login(&db, Some(Owner::Project("p")), "github.com").unwrap();
+        assert_eq!((r.login.map(|l| l.id), r.source), (Some(second.clone()), GitLoginSource::Project));
+        let r = resolve_login(&db, Some(Owner::Project("q")), "github.com").unwrap();
+        assert_eq!((r.login.map(|l| l.id), r.source, r.group_id.as_deref()), (Some(first.clone()), GitLoginSource::Group, Some("g")));
+        assert!(resolve_login(&db, None, "github.com").unwrap().login.is_none(), "a run without a project still has none");
+
+        // a deleted login leaves its project without one: nothing takes its place
+        delete(&db, &second).unwrap();
+        assert!(resolve_login(&db, Some(Owner::Project("p")), "github.com").unwrap().login.is_none());
     }
 
     #[test]

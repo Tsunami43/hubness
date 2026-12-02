@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Changed
+
+- A host no longer has a default git login. A login is used only where it was picked: by the
+  project, else by its group; a project that picked none runs git without a login of the hub,
+  even when the host has several. Cloning uses the login chosen in the dialog, and none when
+  "No login" is left there. `isDefault` is gone from `/git-logins`, and `source` of a
+  project's login is `project`, `group` or `none`.
+- Projects that relied on a host's default login have no login after the update: pick one in
+  the project's Git access tab (or in its group's).
+
 ## [0.5.1] - 2026-12-01
 
 ### Fixed

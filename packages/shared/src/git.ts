@@ -91,8 +91,6 @@ export interface GitLoginInfo {
   name: string;
   username: string;
   kind: GitLoginKind;
-  /** Used by every project on the host that has no login of its own (one per host). */
-  isDefault: boolean;
   /**
    * The commit author of the repositories this login pushes: written to their `.git/config`
    * (`user.name`, `user.email`). Empty — the hub leaves the author alone. Filled from the
@@ -126,7 +124,6 @@ export interface GitLoginInput {
   secret?: string;
   authorName?: string;
   authorEmail?: string;
-  isDefault?: boolean;
 }
 
 /** A project's or group's own login for one host. */
@@ -143,8 +140,8 @@ export interface GitLoginChoice {
   /** null — none: git asks, or the host lets anyone read. */
   loginId: string | null;
   agents: boolean;
-  /** project / group — bound there; default — the host's default login; none — nothing stored. */
-  source: 'project' | 'group' | 'default' | 'none';
+  /** project / group — picked there; none — no login is used (a host has no default one). */
+  source: 'project' | 'group' | 'none';
   /** The group it comes from (source = group). */
   groupId: string | null;
 }

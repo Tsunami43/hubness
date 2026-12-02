@@ -1261,39 +1261,53 @@ mod tests {
         };
         let data = state.config.data_dir.clone();
         let id = git_auth::create(&state.db().unwrap(), &data, &login("Me", "")).unwrap().id;
+        state
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, name, path, created_at, updated_at) VALUES ('p', 'author', ?, 't', 't')",
+                [dir.to_string_lossy()],
+            )
+            .unwrap();
         let author = |name: &str, email: &str| {
             let b = hubness_core::GitLoginInput { author_name: Some(name.into()), author_email: Some(email.into()), ..Default::default() };
             git_auth::update(&state.db().unwrap(), &data, &id, &b).unwrap();
         };
         let now = || ["user.name", "user.email", "hubness.author"].map(|k| sh(&dir, &["config", "--local", "--get", k]));
 
-        sync_author(&state, &dir, None).await;
+        // a login the project did not pick writes no author
+        author("Me", "me@home.example");
+        sync_author(&state, &dir, Some("p")).await;
+        assert_eq!(now(), ["", "", ""], "a login nobody picked is not used");
+        git_auth::bind_login(&state.db().unwrap(), "p", &id).unwrap();
+        author("Me", "");
+        sync_author(&state, &dir, Some("p")).await;
         assert_eq!(now(), ["", "", ""], "half an author is not written");
         author("--global", "me@home.example");
-        sync_author(&state, &dir, None).await;
+        sync_author(&state, &dir, Some("p")).await;
         assert_eq!(now(), ["--global", "me@home.example", "--global <me@home.example>"], "a name that starts with a dash is a value");
         author("Me", "me@home.example");
-        sync_author(&state, &dir, None).await;
+        sync_author(&state, &dir, Some("p")).await;
         assert_eq!(now(), ["Me", "me@home.example", "Me <me@home.example>"]);
 
         // a folder inside the repository is not a repository of its own
         let inner = dir.join("packages/inner");
         std::fs::create_dir_all(&inner).unwrap();
         author("Other", "other@example.com");
-        sync_author(&state, &inner, None).await;
+        sync_author(&state, &inner, Some("p")).await;
         assert_eq!(now()[0], "Me", "the outer repository is left alone");
         author("Me", "me@home.example");
 
         // no login with an author any more: what the hub wrote is taken back
         author("", "");
-        sync_author(&state, &dir, None).await;
+        sync_author(&state, &dir, Some("p")).await;
         assert_eq!(now(), ["", "", ""]);
         // … but not what was changed by hand since
         author("Me", "me@home.example");
-        sync_author(&state, &dir, None).await;
+        sync_author(&state, &dir, Some("p")).await;
         sh(&dir, &["config", "user.email", "by-hand@example.com"]);
         git_auth::delete(&state.db().unwrap(), &id).unwrap();
-        sync_author(&state, &dir, None).await;
+        sync_author(&state, &dir, Some("p")).await;
         assert_eq!(now(), ["Me", "by-hand@example.com", ""]);
     }
 }

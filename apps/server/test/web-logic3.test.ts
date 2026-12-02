@@ -229,18 +229,15 @@ test('composer: drafts and transcripts join the typed text; Enter, Shift+Enter a
   assert.equal(composerKey(key('a'), desk), null);
 });
 
-test('git logins: labels, a clone’s own pick, per-host bindings', async () => {
-  const { authorLine, cloneLogin, loginLabel, loginsOf, withBinding } = await import('../../web/src/lib/gitLogins.ts');
-  const l = (id: string, host: string, extra: Partial<{ name: string; account: string; username: string; isDefault: boolean; authorName: string; authorEmail: string }> = {}) =>
-    ({ id, host, name: '', account: '', username: 'u', isDefault: false, authorName: '', authorEmail: '', ...extra }) as never;
+test('git logins: labels, per-host bindings', async () => {
+  const { authorLine, loginLabel, loginsOf, withBinding } = await import('../../web/src/lib/gitLogins.ts');
+  const l = (id: string, host: string, extra: Partial<{ name: string; account: string; username: string; authorName: string; authorEmail: string }> = {}) =>
+    ({ id, host, name: '', account: '', username: 'u', authorName: '', authorEmail: '', ...extra }) as never;
   assert.equal(loginLabel({ name: 'Work', account: 'octo', username: 'u' }), 'Work');
   assert.equal(loginLabel({ name: '', account: 'octo', username: 'u' }), 'octo');
   assert.equal(loginLabel({ name: '', account: '', username: 'u' }), 'u');
-  const all = [l('a', 'github.com'), l('b', 'github.com', { isDefault: true }), l('c', 'gitlab.com')];
+  const all = [l('a', 'github.com'), l('b', 'github.com'), l('c', 'gitlab.com')];
   assert.deepEqual(loginsOf(all, 'github.com').map((x: any) => x.id), ['a', 'b']);
-  assert.equal(cloneLogin(all, 'github.com'), 'b', 'the default');
-  assert.equal(cloneLogin(all, 'gitlab.com'), 'c', 'the only one');
-  assert.equal(cloneLogin(all, 'codeberg.org'), null);
   const list = [{ host: 'gitlab.com', loginId: 'c', agents: true }];
   assert.deepEqual(withBinding(list, 'github.com', 'a'), [{ host: 'github.com', loginId: 'a', agents: false }, ...list]);
   assert.deepEqual(withBinding(list, 'gitlab.com', 'x', true), [{ host: 'gitlab.com', loginId: 'x', agents: true }]);
