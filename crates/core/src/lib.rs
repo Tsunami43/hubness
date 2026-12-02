@@ -554,9 +554,6 @@ pub struct GitLoginInfo {
     pub name: String,
     pub username: String,
     pub kind: GitLoginKind,
-    /// Used by every project on the host that has no login of its own (one per host).
-    #[serde(default)]
-    pub is_default: bool,
     /// The commit author of the repositories this login pushes ('' — the hub leaves it alone).
     #[serde(default)]
     pub author_name: String,
@@ -600,8 +597,6 @@ pub struct GitLoginInput {
     pub author_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_default: Option<bool>,
 }
 
 /// A project's or group's own login for one host.
@@ -621,7 +616,6 @@ pub struct GitLoginBinding {
 pub enum GitLoginSource {
     Project,
     Group,
-    Default,
     None,
 }
 

@@ -470,7 +470,6 @@ async fn context(state: &AppState, session_id: &str, a: &Args) -> ApiResult<Stri
         let from = match c.source {
             GitLoginSource::Project => "its own",
             GitLoginSource::Group => "the group's",
-            GitLoginSource::Default => "the host's default",
             GitLoginSource::None => "",
         };
         out.push(match l {

@@ -68,7 +68,6 @@ const GitLoginNew = z.object({
   secret: z.string(),
   authorName: z.string().optional(),
   authorEmail: z.string().optional(),
-  isDefault: z.boolean().optional(),
 });
 const GitLoginPatch = GitLoginNew.partial();
 const GitLoginBindings = z.object({ bindings: z.array(z.object({ loginId: z.string(), agents: z.boolean().nullish() })).max(100) });

@@ -105,7 +105,7 @@ export const api = {
   settings: () => req<HubSettings>('GET', '/settings'),
   saveSettings: (patch: { defaultPermission?: PermissionMode; defaultInstructions?: string; sessionInstructions?: string }) => req<HubSettings>('PUT', '/settings', patch),
   newRepo: (input: { name: string; groupId?: string }) => req<Project>('POST', '/projects/new-repo', input),
-  /** `loginId`: clone (and later push) with this login; null — with none; left out — the host's default. */
+  /** `loginId`: clone (and later push) with this login; null or left out — with none. */
   cloneRepo: (input: { url: string; name?: string; groupId?: string; loginId?: string | null; cols?: number; rows?: number }) => req<JobInfo>('POST', '/projects/clone', input),
   discoverRepos: (path?: string) => req<{ root: string; repos: { path: string; name: string }[] }>('GET', `/projects/discover${q({ path })}`),
   importProjects: (input: { paths: string[]; groupId?: string }) => req<Project[]>('POST', '/projects/import', input),

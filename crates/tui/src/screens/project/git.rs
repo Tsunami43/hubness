@@ -848,7 +848,7 @@ impl Screen for GitTab {
                 self.load_rest(ctx);
             }
             "login-which" => {
-                // the login the project uses for the host (its own, its group's or the default); none — a new one
+                // the login the project uses for the host (its own or its group's); none — a new one
                 let Some(host) = self.login.as_ref().map(|l| l.0.clone()) else { return };
                 let used = result.ok().and_then(|v| {
                     v["effective"].as_array()?.iter().find(|c| c["host"] == host.as_str())?["loginId"].as_str().map(str::to_string)

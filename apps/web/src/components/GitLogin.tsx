@@ -6,7 +6,7 @@ import type { GitAuthProblem, GitLoginInfo, GitLoginKind, GitLoginsOf, JobInfo }
 import { api } from '../lib/api';
 import { useAction } from '../lib/query';
 import { t } from '../i18n';
-import { Button, Checkbox, ErrorLine, Field, Layer, Sheet, Spinner, inputCls } from './ui';
+import { Button, ErrorLine, Field, Layer, Sheet, Spinner, inputCls } from './ui';
 import { loginLabel, loginsOf, withBinding } from '../lib/gitLogins';
 import { hostOf, hostingOf, tokenPages } from '../lib/gitHost';
 import { sheetTermSize } from './Terminal';
@@ -20,7 +20,7 @@ const POPULAR_HOSTS = ['github.com', 'gitlab.com', 'codeberg.org', 'bitbucket.or
 
 /**
  * Add or change a git login for HTTPS: token (recommended) or login + password, a name to tell
- * the host's logins apart, the commit author, and whether it is the host's default. The
+ * the host's logins apart, and the commit author. The
  * secret goes to the server once and is never shown again (left empty on a change: kept).
  */
 export function GitLoginSheet({
@@ -46,7 +46,6 @@ export function GitLoginSheet({
   const [secret, setSecret] = useState('');
   const [authorName, setAuthorName] = useState('');
   const [authorEmail, setAuthorEmail] = useState('');
-  const [makeDefault, setMakeDefault] = useState(false);
   const [all, setAll] = useState<GitLoginInfo[]>([]);
   // hosts of the projects' remotes first (the ones likely to need a login), then public hostings
   const [suggested, setSuggested] = useState<string[]>(POPULAR_HOSTS);
@@ -74,16 +73,13 @@ export function GitLoginSheet({
     setSecret('');
     setAuthorName(existing?.authorName ?? '');
     setAuthorEmail(existing?.authorEmail ?? '');
-    setMakeDefault(false);
     setError(null);
   }, [open, fixedHost, existing]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const h = hostOf(existing?.host ?? fixedHost ?? host);
   const pages = tokenPages(h);
   const github = hostingOf(h) === 'github';
-  // a host's first login is its default by itself: the choice shows once there is another
   const others = all.filter((l) => l.host === h && l.id !== existing?.id);
-  const canDefault = others.length > 0 && !existing?.isDefault;
   const [ghJob, setGhJob] = useState<JobInfo | null>(null);
   const signInWithGh = () => {
     setError(null);
@@ -101,7 +97,6 @@ export function GitLoginSheet({
       authorName: authorName.trim(),
       authorEmail: authorEmail.trim(),
       ...(secret ? { secret: kind === 'token' ? secret.trim() : secret } : {}),
-      ...(canDefault && makeDefault ? { isDefault: true } : {}),
     };
     onSaved(existing ? await api.updateGitLogin(existing.id, body) : await api.createGitLogin({ host: h, ...body }));
   });
@@ -244,12 +239,6 @@ export function GitLoginSheet({
           </div>
           <p className="text-xs text-muted">{t('gitauth.authorHint')}</p>
         </fieldset>
-        {canDefault ? (
-          <Checkbox checked={makeDefault} onChange={setMakeDefault}>
-            <span className="text-sm">{t('gitauth.isDefault', { host: h })}</span>
-            <span className="block text-xs text-muted">{t('gitauth.isDefaultHint')}</span>
-          </Checkbox>
-        ) : null}
         <ErrorLine error={error} />
         <button type="submit" hidden />
       </form>
@@ -476,7 +465,6 @@ export function GitAuthSheet({ open, projectId, host, onClose, onDone }: { open:
                       </span>
                       <span className="block truncate font-mono text-xs text-muted">
                         {l.username}
-                        {l.isDefault ? ` · ${t('gitauth.default')}` : ''}
                         {l.status === 'failed' ? ` · ${t('gitauth.refused')}` : ''}
                       </span>
                     </span>

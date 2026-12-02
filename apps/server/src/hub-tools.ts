@@ -123,7 +123,7 @@ async function context(sessionId: string, a: Args): Promise<string> {
   if (of.effective.length)
     for (const c of of.effective) {
       const l = c.loginId ? logins.find((x) => x.id === c.loginId) : undefined;
-      const from = { project: 'its own', group: "the group's", default: "the host's default", none: '' }[c.source];
+      const from = { project: 'its own', group: "the group's", none: '' }[c.source];
       out.push(l ? `- ${c.host} — ${loginLabel(l)} (${l.account || l.username}), ${from}${c.agents ? '; agents may push with it' : ''}` : `- ${c.host} — no login`);
     }
   else out.push('- no remotes or logins');
