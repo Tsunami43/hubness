@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Git logins of a host added within the same millisecond are listed in the order they were
+  added, not by their ids.
+
 ## [0.6.0] - 2026-12-02
 
 ### Changed

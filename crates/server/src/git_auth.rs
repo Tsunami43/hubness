@@ -99,7 +99,7 @@ fn to_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 
 /// By host, in the order they were added.
 pub(crate) fn rows(db: &Connection) -> rusqlite::Result<Vec<Row>> {
-    let mut st = db.prepare(&format!("SELECT {COLS} FROM git_logins ORDER BY host, created_at, id"))?;
+    let mut st = db.prepare(&format!("SELECT {COLS} FROM git_logins ORDER BY host, created_at, rowid"))?;
     st.query_map([], to_row)?.collect()
 }
 
