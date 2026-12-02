@@ -81,7 +81,7 @@ const authorClearedKey = (id: string) => `git-login.author-cleared.${id}`;
 export const gitLoginRows = {
   /** By host, in the order they were added. */
   list(): GitLoginRow[] {
-    return db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins ORDER BY host, created_at, id`).all().map(toLogin);
+    return db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins ORDER BY host, created_at, rowid`).all().map(toLogin);
   },
   get(id: string): GitLoginRow | null {
     const r = db.prepare(`SELECT ${LOGIN_COLS} FROM git_logins WHERE id = ?`).get(id);
