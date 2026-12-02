@@ -521,7 +521,7 @@ pub fn clone_repo(
     if !crate::git_providers::is_clone_url(&url) {
         return Err(HttpError::bad_request("Use an https://, ssh:// or git@host:path repository URL"));
     }
-    // the login chosen (null: none), else the host's default (System → Git access); without one git asks in the terminal
+    // the login chosen; absent or null — none (git asks in the terminal, or the host lets anyone read)
     let login = match login_id {
         Some(Some(id)) => {
             let l = crate::git_auth::login_or_404(&*s.db()?, id)?;

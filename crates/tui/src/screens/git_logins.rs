@@ -2,7 +2,8 @@
 //! host — for fetch, pull and push from the Git tab and as the commits' author — and whether
 //! its agents may push with it (the web app's Git access tab). Hosts come from the remotes
 //! (of the members, for a group) and from the bindings. Without a login of its own a project
-//! takes its group's, else the host's default (System → Git access, Settings → Git access here).
+//! takes its group's, else none: a login (System → Git access, Settings → Git access here) is
+//! used only where it was picked.
 use crossterm::event::{KeyCode, KeyEvent};
 use hubness_client::Method;
 use ratatui::Frame;
@@ -41,7 +42,6 @@ fn source_text(source: &str) -> &'static str {
     match source {
         "project" => "own",
         "group" => "from the group",
-        "default" => "host default",
         _ => "no login",
     }
 }
@@ -121,18 +121,14 @@ impl GitLogins {
 
     /// Pick the login for a host: its logins, or nothing of its own.
     fn pick(&self, host: &str, ctx: &mut Ctx) {
-        let mut items: Vec<(String, String)> = vec![(
-            INHERIT.into(),
-            if self.group {
-                "No login of its own (the host's default)".into()
-            } else {
-                "No login of its own (the group's, else the host's default)".into()
-            },
-        )];
-        items.extend(self.logins.iter().filter(|l| l["host"] == host).map(|l| {
-            let mark = if l["isDefault"] == true { "  (default)" } else { "" };
-            (s(&l["id"], "").to_string(), format!("{} · {}{mark}", login_label(l), s(&l["username"], "")))
-        }));
+        let mut items: Vec<(String, String)> =
+            vec![(INHERIT.into(), if self.group { "No login" } else { "No login of its own (the group's, else none)" }.into())];
+        items.extend(
+            self.logins
+                .iter()
+                .filter(|l| l["host"] == host)
+                .map(|l| (s(&l["id"], "").to_string(), format!("{} · {}", login_label(l), s(&l["username"], "")))),
+        );
         if items.len() == 1 {
             ctx.info(format!("No login for {host} yet — add one in Settings → Git access"));
             return;
@@ -266,7 +262,7 @@ impl Screen for GitLogins {
         let text = if self.group {
             " Which login the group's projects use for each host (fetch, pull, push, the commits' author), unless a project picked its own."
         } else {
-            " Which login git uses here for each host: fetch, pull and push, and the commits' author. Without its own: the group's, else the host's default."
+            " Which login git uses here for each host: fetch, pull and push, and the commits' author. Without its own: the group's, else no login."
         };
         f.render_widget(Paragraph::new(Span::styled(text, t.muted_style())).wrap(Wrap { trim: true }), hint);
         let hosts = self.hosts();

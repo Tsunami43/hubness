@@ -112,13 +112,9 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
   const inherited = (host: string): string => {
     const c = effective.find((x) => x.host === host);
     const was = JSON.parse(saved) as GitLoginBinding[];
-    if (!c || was.some((b) => b.host === host)) {
-      const d = loginsOf(logins, host).find((l) => l.isDefault);
-      return group ? (d ? t('gitauth.inheritDefault', { login: loginLabel(d) }) : t('gitauth.inheritNone')) : t('gitauth.inheritAny');
-    }
+    if (!c || was.some((b) => b.host === host)) return group ? t('gitauth.inheritNone') : t('gitauth.inheritAny');
     const l = c.loginId ? byId.get(c.loginId) : undefined;
     if (c.source === 'group' && l) return t('gitauth.inheritGroup', { login: loginLabel(l) });
-    if (c.source === 'default' && l) return t('gitauth.inheritDefault', { login: loginLabel(l) });
     return t('gitauth.inheritNone');
   };
 
@@ -208,8 +204,6 @@ export function GitLoginsPanel({ scope }: { scope: Scope }) {
         onSaved={(l) => {
           setAdding(null);
           setLogins([...logins, l]);
-          // a host's first login becomes its default: what "inherit" means has changed
-          refresh();
         }}
       />
     </div>

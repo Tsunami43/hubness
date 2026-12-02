@@ -298,8 +298,8 @@ export async function createRepo(b: { name?: unknown; groupId?: unknown }): Prom
 export function cloneRepo(b: { url?: unknown; name?: unknown; groupId?: unknown; loginId?: unknown; cols?: number; rows?: number }): JobInfo {
   const url = typeof b.url === 'string' ? b.url.trim() : '';
   if (!isCloneUrl(url)) throw new HttpError(400, 'Use an https://, ssh:// or git@host:path repository URL');
-  // the login chosen (null: none), else the host's default (System → Git access); without one git asks in the terminal
-  const login = typeof b.loginId === 'string' ? gitLoginOr404(b.loginId) : b.loginId === null ? null : undefined;
+  // the login chosen (System → Git access), else none: git asks in the terminal
+  const login = typeof b.loginId === 'string' ? gitLoginOr404(b.loginId) : null;
   if (login && login.host !== parseRemote(url)?.host) throw new HttpError(400, `The login is for ${login.host}, the repository is on another host`);
   const name = (typeof b.name === 'string' && b.name.trim()) || repoNameFromUrl(url);
   if (!name) throw new HttpError(400, 'Couldn’t derive a folder name from the URL');

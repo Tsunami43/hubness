@@ -364,6 +364,17 @@ CREATE INDEX IF NOT EXISTS mcp_bindings_group ON mcp_bindings(group_id);
 `);
 }
 
+/**
+ * v11 — a host has no default login any more: a login is used only where a project or a group
+ * picked it. Projects that relied on the default are left without a login.
+ */
+function noDefaultGitLogin(db: DatabaseSync) {
+  db.exec(`
+DROP INDEX IF EXISTS git_logins_default;
+ALTER TABLE git_logins DROP COLUMN is_default;
+`);
+}
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'baseline schema', up: baseline },
   { version: 2, name: 'legacy groups (projects.kind = group) → project_groups', up: migrateLegacyGroups },
@@ -375,6 +386,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 8, name: 'git logins: the last check and the account picture', up: gitLoginChecks },
   { version: 9, name: 'several git logins per host and their project / group bindings', up: gitLogins },
   { version: 10, name: 'MCP servers kept by the hub and their project / group bindings', up: projectMcpServers },
+  { version: 11, name: 'git logins: no default login', up: noDefaultGitLogin },
 ];
 
 /** Shared with the Rust server word for word (`db/migrations.rs`). */

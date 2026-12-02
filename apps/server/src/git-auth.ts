@@ -12,10 +12,10 @@ import { execSync, shq, shqAlways } from './proc.ts';
 import { startJob } from './terminal.ts';
 
 /**
- * Git logins (token or login + password over https), several per host. One of a host's logins
- * is its default; a project or a group may pick another one for a host (its binding), and the
- * login a project uses for a host is: the project's own → one of its groups' → the host's
- * default → none. The hub's own git runs (fetch / pull / push from the Git panel, clone) get
+ * Git logins (token or login + password over https), several per host. A login is used only
+ * where it was picked: a project or a group picks one for a host (its binding), and the login
+ * a project uses for a host is: the project's own → one of its groups' → none (a host has no
+ * default login). The hub's own git runs (fetch / pull / push from the Git panel, clone) get
  * it through our credential helper (git-credential-helper.ts) via the environment of that one
  * git process. An agent gets a project's login only when its binding says so (`agents`), and
  * then only for that host (agentGitAccess). The secret is encrypted like project secrets
@@ -41,7 +41,6 @@ const info = (r: GitLoginRow): GitLoginInfo => ({
   name: r.name,
   username: r.username,
   kind: r.kind as GitLoginKind,
-  isDefault: r.isDefault,
   authorName: r.authorName,
   authorEmail: r.authorEmail,
   createdAt: r.createdAt,
@@ -104,7 +103,7 @@ function secretIn(v: unknown, kind: GitLoginKind): string {
   return secret;
 }
 
-/** `POST /git-logins`: a host's first login becomes its default. */
+/** `POST /git-logins`. */
 export function createGitLogin(b: GitLoginInput): GitLoginInfo {
   const host = normalizeHost(typeof b.host === 'string' ? b.host : '');
   if (!host) throw new HttpError(400, 'Host: a domain name like gitlab.example.com');
@@ -113,11 +112,7 @@ export function createGitLogin(b: GitLoginInput): GitLoginInfo {
   const secret = secretIn(b.secret, kind);
   const id = randomUUID();
   const fields = { name: text(b.name, 'Name', 100), authorName: text(b.authorName, 'Author name', 200), authorEmail: email(b.authorEmail) };
-  tx(() => {
-    gitLoginRows.insert({ id, host, username, kind, secret: encrypt(NS, host, secret), ...fields });
-    if (b.isDefault === true) gitLoginRows.makeDefault(id, host);
-    gitLoginRows.ensureDefault(host);
-  });
+  gitLoginRows.insert({ id, host, username, kind, secret: encrypt(NS, host, secret), ...fields });
   return gitLoginInfo(id);
 }
 
@@ -136,26 +131,19 @@ export function updateGitLogin(id: string, b: GitLoginInput): GitLoginInfo {
   const username = b.username === undefined ? row.username : usernameOf(b.username);
   const loginChanged = b.secret !== undefined || kind !== row.kind || username !== row.username;
   const secret = loginChanged ? secretIn(b.secret, kind) : null;
-  if (b.isDefault === false && row.isDefault) throw new HttpError(400, 'A host keeps a default login: make another one the default');
   tx(() => {
     gitLoginRows.describe(id, name, authorName, authorEmail);
     // an author the person emptied is not filled again by the next check
     if (authorName || authorEmail) gitLoginRows.setAuthorCleared(id, false);
     else if (row.authorName || row.authorEmail) gitLoginRows.setAuthorCleared(id, true);
     if (secret !== null) gitLoginRows.setLogin(id, username, kind, encrypt(NS, row.host, secret));
-    if (b.isDefault === true) gitLoginRows.makeDefault(id, row.host);
   });
   return gitLoginInfo(id);
 }
 
-/** `DELETE /git-logins/:id`: its bindings go with it; another login of the host becomes the default. */
+/** `DELETE /git-logins/:id`: its bindings go with it (the projects that used it are left without a login). */
 export function deleteGitLogin(id: string): GitLoginInfo[] {
-  const row = gitLoginRows.get(id);
-  if (row)
-    tx(() => {
-      gitLoginRows.delete(id);
-      gitLoginRows.ensureDefault(row.host);
-    });
+  tx(() => gitLoginRows.delete(id));
   return listGitLogins();
 }
 
@@ -168,7 +156,7 @@ interface Resolved {
   groupId: string | null;
 }
 
-/** The login of an owner for a host: the project's own → one of its groups' → the host's default. */
+/** The login of an owner for a host: the project's own → one of its groups' → none. */
 export function resolveLogin(owner: GitOwner | null, host: string): Resolved {
   if (owner) {
     const own = gitBindingRows.of(owner).find((b) => b.host === host);
@@ -177,8 +165,7 @@ export function resolveLogin(owner: GitOwner | null, host: string): Resolved {
     const login = b ? gitLoginRows.get(b.loginId) : null;
     if (b && login) return { login, agents: b.agents, source: own ? ('project' in owner ? 'project' : 'group') : 'group', groupId: b.groupId };
   }
-  const d = gitLoginRows.defaultOf(host);
-  return d ? { login: d, agents: false, source: 'default', groupId: null } : { login: null, agents: false, source: 'none', groupId: null };
+  return { login: null, agents: false, source: 'none', groupId: null };
 }
 
 /** `GET /projects/:id/git-logins` and the group's: the bindings and, per host, what is used. */
@@ -262,7 +249,7 @@ const HELPER = fileURLToPath(new URL('./git-credential-helper.ts', import.meta.u
 
 /**
  * `-c` options and environment that make git use the stored logins for these remote
- * URLs: the owner's (see resolveLogin), else the hosts' defaults; `login` — this one login for
+ * URLs: the owner's (see resolveLogin), none without an owner; `login` — this one login for
  * its host (a clone with a chosen login), null — none at all. The first empty
  * `credential.helper` clears helpers from every config level (including the repository's
  * own), so the login isn't also passed to them on `store`. A login goes only to the address a
@@ -333,7 +320,7 @@ const KEY_PATH = /^[\w.~%+-]+(\/[\w.~%+-]+)*$/;
 export function agentGitAccess(owners: GitOwner[], remoteUrls: (projectId: string) => string[] = projectRemoteUrls): { env: Record<string, string>; context: string } {
   const allowed = (o: GitOwner, host: string): GitLoginRow | null => {
     const r = resolveLogin(o, host);
-    return r.login && r.agents && r.source !== 'default' ? r.login : null;
+    return r.login && r.agents ? r.login : null;
   };
   const picked = new Map<string, GitLoginRow>();
   for (const o of owners) {

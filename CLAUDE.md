@@ -60,8 +60,8 @@ crates/         Rust server, API client and terminal UI (Cargo workspace)
   page per session, `HUBNESS_CHROME`, `HUBNESS_CHROME_ARGS`), driven by the hub MCP `preview_*` tools through
   `POST /sessions/:id/browser`; `localhost:<port>` of a project goes through its preview.
 - `git*.ts` — git operations, credentials helper and provider (GitHub/GitLab…) logins.
-  A host may have several logins, one its default; projects and groups pick theirs per host
-  (`git-auth.ts` `resolveLogin`: project → group → default), and that login's author is
+  A host may have several logins and no default one; projects and groups pick theirs per host
+  (`git-auth.ts` `resolveLogin`: project → group → none), and that login's author is
   written to the repository (`git.ts` `syncAuthor`). An agent gets a login only from a
   binding marked `agents` (`agentGitAccess`).
   `git-login-check.ts` asks a host's API who a stored login is (status, account, picture kept
